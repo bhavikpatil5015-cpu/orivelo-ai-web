@@ -32,6 +32,8 @@ import {
   recordFailureAndCheckLoop,
 } from "./engine/self-heal.ts";
 import { LINUX_TOOL_NAMES, type LinuxToolName } from "./linux-actions.ts";
+import { selectAdaptiveRuntime } from "./linux-engine/adaptive-runtime.ts";
+import { detectMissingDependenciesFromOutput } from "./linux-engine/dependency-resolver.ts";
 import { getOrCreateLinuxRuntime } from "./linux-engine/runtime.ts";
 
 interface ToolCallMsg {
@@ -119,12 +121,12 @@ export async function runLinuxChatAgent(
   const maxErrorRetries = Math.min(4, Math.max(1, options.maxErrorRetries ?? 3));
 
   const timeline: ExecutionTimelineStep[] = [
-    { id: "analyze", label: "Analyzing prompt & plan", status: "running", startedAt: Date.now() },
-    { id: "workspace", label: "Starting Orivelo Linux", status: "pending" },
+    { id: "analyze", label: "Analyzing project", status: "running", startedAt: Date.now() },
+    { id: "workspace", label: "Preparing environment", status: "pending" },
     { id: "files", label: "Creating & syncing IDE files", status: "pending" },
-    { id: "deps", label: "Installing packages", status: "pending" },
-    { id: "build", label: "Verifying & building", status: "pending" },
-    { id: "tests", label: "Running tests", status: "pending" },
+    { id: "deps", label: "Installing required dependencies", status: "pending" },
+    { id: "build", label: "Running project", status: "pending" },
+    { id: "tests", label: "Testing changes", status: "pending" },
     { id: "fix", label: "Fixing errors", status: "skipped" },
     { id: "preview", label: "Preparing IDE preview", status: "pending" },
   ];
@@ -177,10 +179,7 @@ export async function runLinuxChatAgent(
     });
   };
 
-  emit("Analyzing request");
-  setStep("analyze", "done");
-  setStep("workspace", "running");
-  emit("Connecting to Orivelo Linux");
+  emit("Analyzing project");
 
   // Load any existing IDE files for follow-up modifications.
   let existingContextNote = "";
@@ -207,10 +206,25 @@ export async function runLinuxChatAgent(
     }
   }
 
-  // Ensure the browser-native Orivelo Linux Engine is booted and connected.
+  // Ensure the browser-native Orivelo Linux Engine is selected adaptively and connected.
   const rt =
     options.runtimeOverride ??
     getOrCreateLinuxRuntime({ userId: options.userId, projectId });
+
+  const schedule = selectAdaptiveRuntime({
+    prompt: options.prompt,
+    files: existingFiles,
+    existingSnapshot: rt.getSnapshot(),
+  });
+  const autoInstalledAlpine = new Set<string>();
+  const analysisDetail = `${schedule.analysis.projectKind} · ${schedule.target}${
+    schedule.analysis.requiredAlpinePackages.length
+      ? ` · needs ${schedule.analysis.requiredAlpinePackages.join(", ")}`
+      : " · no extra toolchain"
+  } (${schedule.analysis.analysisDurationMs}ms)`;
+  setStep("analyze", "done", analysisDetail);
+  setStep("workspace", "running");
+  emit("Preparing environment");
 
   const ensureReady = async () => {
     const state = rt.getSnapshot().state;
@@ -236,12 +250,42 @@ export async function runLinuxChatAgent(
   }
 
   const snap = rt.getSnapshot();
+  const warmLabel = schedule.reuseExistingSession ? "warm" : "cold";
   setStep(
     "workspace",
     "done",
-    `Linux ready (${snap.metrics.allocatedMemoryMb} MB · ${snap.storageBackend})`,
+    `${schedule.target} ready (${warmLabel} · ${snap.metrics.allocatedMemoryMb} MB · ${snap.storageBackend})`,
   );
   emit("Orivelo Linux ready");
+
+  // Prepare detected Alpine toolchains upfront only when genuinely required.
+  if (schedule.analysis.needsAlpine && schedule.analysis.resolvedInstallOrder.length > 0) {
+    const pkgsToPrepare = schedule.analysis.resolvedInstallOrder.filter(
+      (p) => !autoInstalledAlpine.has(p),
+    );
+    if (pkgsToPrepare.length > 0) {
+      setStep("deps", "running", `Preparing ${pkgsToPrepare.join(", ")}`);
+      emit("Installing required dependencies");
+      const prepCmd = `alpine add ${pkgsToPrepare.join(" ")}`;
+      const prepRes = await rt.exec(prepCmd, { approved: true, signal: options.signal });
+      logEntries.push({
+        id: makeId("log"),
+        command: prepCmd,
+        cwd: workspaceRoot,
+        stdout: prepRes.stdout,
+        stderr: prepRes.stderr || prepRes.error || "",
+        exitCode: prepRes.exitCode,
+        durationMs: prepRes.durationMs,
+        timestamp: Date.now(),
+      });
+      if (prepRes.ok && prepRes.exitCode === 0) {
+        for (const p of pkgsToPrepare) autoInstalledAlpine.add(p);
+        setStep("deps", "done", `Prepared ${pkgsToPrepare.join(", ")}`);
+      } else {
+        setStep("deps", "pending", "Will retry if needed during execution");
+      }
+    }
+  }
 
   const messages: AgentTurnMessage[] = [
     {
@@ -469,7 +513,7 @@ export async function runLinuxChatAgent(
         );
       } else if (toolName === "install_deps") {
         setStep("deps", "running");
-        emit("Installing packages in Alpine");
+        emit("Installing required dependencies");
         commandsExecuted += 1;
         const pkgs = Array.isArray(parsedInput.packages)
           ? parsedInput.packages.map(String).filter(Boolean)
@@ -491,6 +535,7 @@ export async function runLinuxChatAgent(
           timestamp: Date.now(),
         });
         if (res.ok && res.exitCode === 0) {
+          for (const p of pkgs) autoInstalledAlpine.add(p);
           setStep("deps", "done", pkgs.length ? pkgs.join(", ") : "Ready");
           toolResults.push(`[install_deps] OK ${res.stdout.slice(-600)}`);
         } else {
@@ -500,7 +545,7 @@ export async function runLinuxChatAgent(
         }
       } else if (toolName === "run_tests") {
         setStep("tests", "running");
-        emit("Running tests");
+        emit("Testing changes");
         commandsExecuted += 1;
         const cmd =
           typeof parsedInput.command === "string" && parsedInput.command.trim()
@@ -530,19 +575,62 @@ export async function runLinuxChatAgent(
           timestamp: entry.timestamp,
         };
         setStep("tests", res.exitCode === 0 ? "done" : "failed", `Exit ${res.exitCode ?? "?"}`);
-        if (res.exitCode !== 0) errorRetriesUsed += 1;
-        toolResults.push(
-          `[run_tests] exit=${res.exitCode ?? "?"} stdout=${entry.stdout.slice(0, 1200)} stderr=${entry.stderr.slice(0, 1200)}`,
-        );
+        if (res.exitCode !== 0) {
+          errorRetriesUsed += 1;
+          const missing = detectMissingDependenciesFromOutput(`${entry.stderr}\n${entry.stdout}`);
+          const hint = missing.length
+            ? ` Missing dependency hint: ${missing.map((d) => `${d.missing} -> ${d.ecosystem}:${d.suggestedPackages.join(",")}`).join("; ")}`
+            : "";
+          toolResults.push(
+            `[run_tests] exit=${res.exitCode ?? "?"} stdout=${entry.stdout.slice(0, 1200)} stderr=${entry.stderr.slice(0, 1200)}${hint}`,
+          );
+        } else {
+          toolResults.push(
+            `[run_tests] exit=${res.exitCode ?? "?"} stdout=${entry.stdout.slice(0, 1200)} stderr=${entry.stderr.slice(0, 1200)}`,
+          );
+        }
       } else if (toolName === "exec") {
         const command = String(parsedInput.command ?? "");
-        emit(`Running ${command.slice(0, 60)}`);
+        emit("Running project");
         commandsExecuted += 1;
-        const res = await rt.exec(command, {
+        let res = await rt.exec(command, {
           cwd: typeof parsedInput.cwd === "string" ? parsedInput.cwd : undefined,
           approved: true,
           signal: options.signal,
         });
+
+        // Autonomous missing-command recovery: if a command fails with a known
+        // approved Alpine tool missing, install once and retry the command.
+        let missingHint = "";
+        if (!res.ok || res.exitCode !== 0) {
+          const signals = detectMissingDependenciesFromOutput(`${res.stderr}\n${res.stdout}`);
+          const alpineMissing = signals
+            .filter((s) => s.ecosystem === "alpine")
+            .flatMap((s) => s.suggestedPackages)
+            .filter((p) => !autoInstalledAlpine.has(p));
+          const uniqueMissing = [...new Set(alpineMissing)];
+          if (uniqueMissing.length > 0 && !command.trim().startsWith("alpine ")) {
+            setStep("deps", "running", `Auto-installing ${uniqueMissing.join(", ")}`);
+            emit("Installing required dependencies");
+            const fixRes = await rt.exec(`alpine add ${uniqueMissing.join(" ")}`, {
+              approved: true,
+              signal: options.signal,
+            });
+            if (fixRes.ok && fixRes.exitCode === 0) {
+              for (const p of uniqueMissing) autoInstalledAlpine.add(p);
+              setStep("deps", "done", `Installed ${uniqueMissing.join(", ")}`);
+              emit("Running project");
+              res = await rt.exec(command, {
+                cwd: typeof parsedInput.cwd === "string" ? parsedInput.cwd : undefined,
+                approved: true,
+                signal: options.signal,
+              });
+            }
+          } else if (signals.length > 0) {
+            missingHint = ` Missing dependency hint: ${signals.map((d) => `${d.missing} -> ${d.ecosystem}:${d.suggestedPackages.join(",")}`).join("; ")}`;
+          }
+        }
+
         const entry: TerminalLogEntry = {
           id: makeId("log"),
           command,
@@ -596,7 +684,7 @@ export async function runLinuxChatAgent(
         }
 
         toolResults.push(
-          `[exec] exit=${res.exitCode ?? "?"} stdout=${entry.stdout.slice(0, 1200)} stderr=${entry.stderr.slice(0, 1200)}`,
+          `[exec] exit=${res.exitCode ?? "?"} stdout=${entry.stdout.slice(0, 1200)} stderr=${entry.stderr.slice(0, 1200)}${missingHint}`,
         );
       } else if (toolName === "start_dev_server" || toolName === "preview_url") {
         setStep("preview", "running");

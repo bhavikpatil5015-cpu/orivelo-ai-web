@@ -32,13 +32,24 @@ try{
   });
   await page.reload();
   const loaded=await page.evaluate(async()=>{
-    const {AlpineDiskStore}=await import("/src/lib/linux-engine/disk.ts");
+    const {AlpineDiskStore,DISK_CHUNK_BYTES}=await import("/src/lib/linux-engine/disk.ts");
     const disk=new AlpineDiskStore("browser-qa","opfs");
     const t=performance.now(),snap=await disk.snapshot();let count=0;
     for await(const chunk of snap.chunks()){if(new Uint8Array(chunk)[0]!==count++)throw Error("Incorrect chunk after reload");}
     await disk.saveChunks(9*1024*1024,async(offset,length)=>{if(offset)throw Error("interrupted");return new ArrayBuffer(length);}).then(()=>{throw Error("unexpected success");},()=>{});
     if((await disk.snapshot()).bytes!==snap.bytes)throw Error("Interrupted write replaced snapshot");
-    return {bytes:snap.bytes,chunks:count,ms:performance.now()-t};
+    // Phase 2.5: incremental OPFS checkpoint reuses unchanged chunks.
+    const incBytes=3*DISK_CHUNK_BYTES;
+    const c0=new Uint8Array(DISK_CHUNK_BYTES).fill(1).buffer;
+    const c1=new Uint8Array(DISK_CHUNK_BYTES).fill(2).buffer;
+    const c2a=new Uint8Array(DISK_CHUNK_BYTES).fill(3).buffer;
+    const c2b=new Uint8Array(DISK_CHUNK_BYTES).fill(4).buffer;
+    const inc=new AlpineDiskStore("browser-qa","opfs-inc");
+    await inc.saveChunks(incBytes,async(offset)=>offset===0?c0:offset===DISK_CHUNK_BYTES?c1:c2a);
+    await inc.saveChunks(incBytes,async(offset)=>offset===0?c0:offset===DISK_CHUNK_BYTES?c1:c2b);
+    const incStats=inc.getLastCheckpointStats();
+    if(!incStats||incStats.reusedChunks!==2||incStats.writtenChunks!==1)throw Error("Expected 2 reused and 1 written chunk, got "+JSON.stringify(incStats));
+    return {bytes:snap.bytes,chunks:count,ms:performance.now()-t,incremental:incStats};
   });
   console.log(JSON.stringify({saved,loaded}));
 }finally{await browser?.close();server.close();}
