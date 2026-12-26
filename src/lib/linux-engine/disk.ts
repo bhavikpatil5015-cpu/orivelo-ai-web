@@ -24,12 +24,33 @@ export async function diskDigest(chunks: DiskManifest["chunks"]): Promise<string
   return computeSha256Hex(new TextEncoder().encode(JSON.stringify(chunks)).buffer);
 }
 
+export interface DiskCheckpointStats {
+  totalChunks: number;
+  reusedChunks: number;
+  writtenChunks: number;
+  bytes: number;
+  reusedBytes: number;
+  writtenBytes: number;
+  durationMs: number;
+  backend: "opfs" | "indexeddb";
+}
+
+export interface SaveChunksOptions {
+  signal?: AbortSignal;
+  /** Optional yield between chunks (ms) to keep Android UI thread responsive. */
+  yieldMs?: number;
+}
+
 /** Manifest CAS is the commit point. Incomplete generations never replace a
- * valid checkpoint. OPFS files contain bounded chunks, IDB is the fallback. */
+ * valid checkpoint. OPFS files contain bounded chunks, IDB is the fallback.
+ * Phase 2.5 adds chunk-level SHA-256 deduplication against the previous
+ * committed generation while preserving the v2 manifest format. */
 export class AlpineDiskStore {
   private readonly key: string;
   private revision: string | null | undefined;
+  private lastCheckpointStats: DiskCheckpointStats | null = null;
   constructor(userId: string, projectId: string) { this.key = JSON.stringify([userId, projectId]); }
+  getLastCheckpointStats(): DiskCheckpointStats | null { return this.lastCheckpointStats ? { ...this.lastCheckpointStats } : null; }
   private async transaction<T>(mode: IDBTransactionMode, operation: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
     if (typeof indexedDB === "undefined") throw new Error("Persistent disk requires IndexedDB.");
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -90,29 +111,72 @@ export class AlpineDiskStore {
     for await(const chunk of snapshot.chunks()){ out.set(new Uint8Array(chunk),offset);offset+=chunk.byteLength; }
     return out.buffer;
   }
-  async save(data: ArrayBuffer): Promise<void> {
-    await this.saveChunks(data.byteLength, async (offset, length)=>data.slice(offset,offset+length));
+  async save(data: ArrayBuffer, options?: SaveChunksOptions): Promise<void> {
+    await this.saveChunks(data.byteLength, async (offset, length)=>data.slice(offset,offset+length), options?.signal, options?.yieldMs);
   }
-  async saveChunks(bytes: number, read: (offset:number,length:number)=>Promise<ArrayBuffer>, signal?: AbortSignal): Promise<void> {
+  async saveChunks(bytes: number, read: (offset:number,length:number)=>Promise<ArrayBuffer>, signal?: AbortSignal, yieldMs = 0): Promise<void> {
+    const startWall = performance.now();
     if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > MAX_DISK_BYTES) throw new Error("Invalid disk checkpoint size (256 MiB limit).");
     const previous = await this.record();
     if (this.revision === undefined) this.revision = previous?.sha ?? null;
     if ((previous?.sha ?? null) !== this.revision) throw new Error("Another tab changed the saved Alpine disk. Restart to reconcile.");
     const estimate = await globalThis.navigator?.storage?.estimate?.().catch(() => undefined);
     if (estimate?.quota !== undefined && estimate.usage !== undefined && estimate.quota-estimate.usage < bytes) throw new Error("Not enough browser storage for an atomic checkpoint. Previous checkpoint retained.");
+    const prevManifest = previous && "generation" in previous ? previous : null;
+    const prevChunkIndexBySha = new Map<string, number>();
+    if (prevManifest) {
+      for (let i = 0; i < prevManifest.chunks.length; i++) {
+        const c = prevManifest.chunks[i];
+        if (!prevChunkIndexBySha.has(c.sha)) prevChunkIndexBySha.set(c.sha, i);
+      }
+    }
     const generation=crypto.randomUUID();
     let dir: FileSystemDirectoryHandle | undefined;
     try { dir=await (await this.directory()).getDirectoryHandle(generation,{create:true}); } catch { /* IDB fallback */ }
-    const m: DiskManifest={version:2,generation,sha:"",bytes,backend:dir?"opfs":"indexeddb",chunks:[]};
+    const backend: "opfs" | "indexeddb" = dir ? "opfs" : "indexeddb";
+    const m: DiskManifest={version:2,generation,sha:"",bytes,backend,chunks:[]};
+    let reusedChunks = 0;
+    let writtenChunks = 0;
+    let reusedBytes = 0;
+    let writtenBytes = 0;
     try {
       for(let offset=0;offset<bytes;offset+=DISK_CHUNK_BYTES){
         signal?.throwIfAborted();
         const length=Math.min(DISK_CHUNK_BYTES,bytes-offset), data=await read(offset,length);
         if(data.byteLength!==length) throw new Error("Incomplete disk checkpoint chunk.");
         const index=m.chunks.length;
-        m.chunks.push({sha:await computeSha256Hex(data),bytes:length});
-        if(dir){const writer=await (await dir.getFileHandle(String(index),{create:true})).createWritable(); try {await writer.write(data); await writer.close();} catch(e){await writer.abort().catch(()=>undefined);throw e;}}
-        else await this.transaction("readwrite",s=>s.put(data,this.chunkKey(generation,index)));
+        const chunkSha = await computeSha256Hex(data);
+        m.chunks.push({sha:chunkSha,bytes:length});
+
+        // Incremental reuse: verify whether the previous committed generation
+        // already stores an identical chunk hash & length on the same backend.
+        const prevIdx = prevManifest && prevManifest.backend === backend ? prevChunkIndexBySha.get(chunkSha) : undefined;
+        let reused = false;
+        if (prevManifest && prevIdx !== undefined && prevManifest.chunks[prevIdx].bytes === length) {
+          try {
+            const existing = await this.readChunk(prevManifest, prevIdx);
+            if (dir) {
+              const writer = await (await dir.getFileHandle(String(index), { create: true })).createWritable();
+              try { await writer.write(existing); await writer.close(); } catch (e) { await writer.abort().catch(() => undefined); throw e; }
+            } else {
+              await this.transaction("readwrite", s => s.put(existing, this.chunkKey(generation, index)));
+            }
+            reused = true;
+            reusedChunks += 1;
+            reusedBytes += length;
+          } catch {
+            // Fall through to writing fresh data if previous chunk verification fails.
+          }
+        }
+        if (!reused) {
+          if(dir){const writer=await (await dir.getFileHandle(String(index),{create:true})).createWritable(); try {await writer.write(data); await writer.close();} catch(e){await writer.abort().catch(()=>undefined);throw e;}}
+          else await this.transaction("readwrite",s=>s.put(data,this.chunkKey(generation,index)));
+          writtenChunks += 1;
+          writtenBytes += length;
+        }
+        if (yieldMs > 0 && offset + length < bytes) {
+          await new Promise<void>(resolve => setTimeout(resolve, yieldMs));
+        }
       }
       m.sha=await diskDigest(m.chunks);
       signal?.throwIfAborted();
@@ -122,6 +186,16 @@ export class AlpineDiskStore {
         return req;
       });
       this.revision=m.sha;
+      this.lastCheckpointStats = {
+        totalChunks: m.chunks.length,
+        reusedChunks,
+        writtenChunks,
+        bytes,
+        reusedBytes,
+        writtenBytes,
+        durationMs: Math.round((performance.now() - startWall) * 100) / 100,
+        backend,
+      };
     } catch(e){await this.remove(m).catch(()=>undefined);throw e;}
     if(previous && "generation" in previous) await this.remove(previous).catch(()=>undefined);
   }
