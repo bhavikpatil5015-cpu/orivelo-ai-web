@@ -312,6 +312,36 @@ test("missing static preview asset is not marked ready after loop exit", async (
         }));
       },
     }),
-    /no verification commands were executed/i,
+    /Static preview validation failed: Missing preview assets/i,
   );
+});
+
+test("sequential static files get verified without a model preview action or Linux", async () => {
+  let turns = 0;
+  const never = async () => { throw new Error("Unexpected Linux operation"); };
+  const runtime = {
+    getSnapshot: () => ({ state: "uninitialized", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: never, exec: never, syncFilesToGuest: never, readFileFromGuest: never,
+  };
+  const files = [
+    { path: "index.html", content: '<link rel="stylesheet" href="styles.css"><h1>Counter</h1><button id="increment">0</button><script src="app.js"></script>' },
+    { path: "styles.css", content: "button { color: black; }" },
+    { path: "app.js", content: 'document.getElementById("increment").onclick = (e) => { e.target.textContent = "1"; };' },
+  ];
+  const result = await runLinuxChatAgent({
+    userId: "auto-preview-test", conversationId: "auto-preview", sessionId: "00000000-0000-4000-8000-000000000007",
+    prompt: "Build a static counter website using exactly three files index.html, styles.css, app.js. No dependencies or Linux.", signal: new AbortController().signal,
+    onProgress: () => {}, runtimeOverride: runtime, fetchImpl: async (_url, init) => {
+      if (turns === 1) assert.match(init.body, /Required local preview assets are missing:.*styles.css.*app.js/);
+      const file = files[turns++];
+      return new Response(JSON.stringify({ ok: true, text: file ? "" : "Complete.", toolCalls: file ? [
+        { id: file.path, type: "function", function: { name: "write_file", arguments: JSON.stringify(file) } },
+      ] : [] }));
+    },
+  });
+  assert.equal(turns, 4);
+  assert.equal(result.commandsExecuted, 0);
+  assert.equal(result.changedFiles.length, 3);
+  assert.ok(result.artifacts.some((a) => a.kind === "preview" && a.status === "ready"));
+  assert.match(result.text, /without starting Linux/);
 });

@@ -1,5 +1,5 @@
 import { decode, storageKey } from "./storage.ts";
-import { initialState, type OriveloState } from "./workspace.ts";
+import { initialState, type Message, type OriveloState } from "./workspace.ts";
 
 export type SyncState = "loading" | "synced" | "error" | "saving" | "offline";
 
@@ -35,6 +35,65 @@ export function mergeWorkspaceStates(
     conversations: [...convMap.values()].sort((a, b) => b.updatedAt - a.updatedAt),
     tasks: [...taskMap.values()],
   };
+}
+
+// Agent artifacts contain browser-local project data. The existing database message
+// contract intentionally stores only chat fields. Keep a bounded per-user local cache
+// and reattach metadata only to matching authenticated conversation/message IDs.
+type LocalExecution = { conversationId: string; messageId: string; artifacts?: Message["artifacts"]; executionTimeline?: Message["executionTimeline"] };
+
+export function collectLocalExecution(state: OriveloState): LocalExecution[] {
+  const records = state.conversations.flatMap(c => c.messages
+    .filter(m => m.role === "assistant" && (m.artifacts?.length || m.executionTimeline?.length))
+    .map(m => ({ conversationId: c.id, messageId: m.id, artifacts: m.artifacts, executionTimeline: m.executionTimeline, createdAt: m.createdAt })))
+    .sort((a, b) => b.createdAt - a.createdAt);
+  let remaining = 1_000_000;
+  const result: LocalExecution[] = [];
+  for (const record of records.slice(0, 30)) {
+    const { conversationId, messageId, artifacts, executionTimeline } = record;
+    let entry: LocalExecution = { conversationId, messageId, artifacts, executionTimeline };
+    let size = JSON.stringify(entry).length;
+    if (size > remaining) {
+      entry = { conversationId, messageId, executionTimeline };
+      size = JSON.stringify(entry).length;
+    }
+    if (size > remaining) continue;
+    result.push(entry);
+    remaining -= size;
+  }
+  return result;
+}
+
+export function restoreLocalExecution(state: OriveloState, entries: LocalExecution[]): OriveloState {
+  const byMessage = new Map(entries.map(e => [JSON.stringify([e.conversationId, e.messageId]), e]));
+  return { ...state, conversations: state.conversations.map(c => ({ ...c, messages: c.messages.map(m => {
+    if (m.role !== "assistant") return m;
+    const entry = byMessage.get(JSON.stringify([c.id, m.id]));
+    if (!entry) return m;
+    return { ...m, ...(m.artifacts?.length ? {} : { artifacts: entry.artifacts }),
+      ...(m.executionTimeline?.length ? {} : { executionTimeline: entry.executionTimeline }) };
+  }) })) };
+}
+
+export function stripLocalExecution(state: OriveloState): OriveloState {
+  return { ...state, conversations: state.conversations.map(c => ({ ...c, messages: c.messages.map(m => {
+    const { artifacts: _artifacts, executionTimeline: _timeline, ...rest } = m;
+    void _artifacts; void _timeline;
+    return rest;
+  }) })) };
+}
+
+function localExecutionKey(user: string) { return `forge:chat-execution:${user}`; }
+function cacheLocalExecution(user: string, state: OriveloState) {
+  try {
+    localStorage.setItem(localExecutionKey(user), JSON.stringify(collectLocalExecution(state)));
+  } catch { /* In-memory artifacts and project storage remain available. */ }
+}
+function readLocalExecution(user: string, state: OriveloState): OriveloState {
+  try {
+    const entries = JSON.parse(localStorage.getItem(localExecutionKey(user)) ?? "[]") as LocalExecution[];
+    return Array.isArray(entries) ? restoreLocalExecution(state, entries) : state;
+  } catch { return state; }
 }
 
 function offlineKey(user: string) {
@@ -291,7 +350,7 @@ export class CloudStore {
         next.revision > this.remote.revision &&
         !this.edits.length
       ) {
-        this.remote = next;
+        this.remote = { ...next, state: readLocalExecution(this.user, next.state) };
         this.retryCount = 0;
         this.clearRetry();
         // Reconcile any durably saved offline edits from an earlier session once.
@@ -299,9 +358,9 @@ export class CloudStore {
           this.offlineReconciled = true;
           const offline = readOfflineSnapshot(this.user);
           if (offline && offline.state.conversations.length) {
-            const merged = mergeWorkspaceStates(next.state, offline.state);
+            const merged = mergeWorkspaceStates(this.remote.state, offline.state);
             const changed =
-              JSON.stringify(merged) !== JSON.stringify(next.state);
+              JSON.stringify(merged) !== JSON.stringify(this.remote.state);
             if (changed) {
               this.edits.push(() => merged);
             } else {
@@ -359,6 +418,7 @@ export class CloudStore {
     }
     this.edits.push(edit);
     this.publish("", "saving", "");
+    cacheLocalExecution(this.user, this.snapshot.state);
     return this.flush();
   };
   importLegacy = async () => {
@@ -424,9 +484,10 @@ export class CloudStore {
           return value;
         }, this.remote.state);
         try {
+          cacheLocalExecution(this.user, state);
           const { revision } = await api(this.user, "workspace", "PUT", {
             revision: this.remote.revision,
-            state,
+            state: stripLocalExecution(state),
             importing: this.importing,
           });
           this.remote = {
@@ -455,7 +516,7 @@ export class CloudStore {
             this.edits.shift();
             this.importing = false;
           }
-          this.remote = latest;
+          this.remote = { ...latest, state: readLocalExecution(this.user, latest.state) };
           this.publish("", "saving", "");
         }
       }

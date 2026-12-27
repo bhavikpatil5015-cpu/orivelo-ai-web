@@ -156,7 +156,7 @@ export async function runLinuxChatAgent(
   let buildReport: BuildReport | null = null;
   let testReport: TestReport | null = null;
   let previewReady = false;
-  let previewFailed = false;
+  let previewError: string | undefined;
   let commandsExecuted = 0;
   let errorRetriesUsed = 0;
   let continuationNudges = 0;
@@ -225,7 +225,7 @@ export async function runLinuxChatAgent(
     files: existingFiles,
     existingSnapshot: rt.getSnapshot(),
   });
-  let guestActive = schedule.analysis.needsLinux || schedule.reuseExistingSession;
+  let guestActive = schedule.analysis.needsLinux;
   const autoInstalledAlpine = new Set<string>();
   const analysisDetail = `${schedule.analysis.projectKind} · ${schedule.target}${
     schedule.analysis.requiredAlpinePackages.length
@@ -326,10 +326,36 @@ export async function runLinuxChatAgent(
     },
   ];
 
+  // Static preview validation is an app capability, not a model-dependent tool call.
+  // A model may correctly finish writing files yet omit the optional preview action.
+  const validateLocalPreview = (): boolean => {
+    setStep("preview", "running");
+    try {
+      const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
+      if (result.missing.length) throw new Error(`Missing preview assets: ${result.missing.join(", ")}`);
+      previewReady = true;
+      previewError = undefined;
+      setStep("preview", "done", "Ready in IDE Preview");
+      if (!guestActive) setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
+      emit("IDE preview ready");
+      return true;
+    } catch (err) {
+      previewReady = false;
+      previewError = err instanceof Error ? err.message : "Preview compilation failed";
+      setStep("preview", "failed", previewError);
+      emit("Preview validation failed");
+      return false;
+    }
+  };
+
   const getMissingPhases = (): string[] => {
     const missing: string[] = [];
     if (changedFiles.size === 0) missing.push("write_file (create or update project files)");
-    if (commandsExecuted === 0 && (guestActive || !previewReady)) missing.push(guestActive || !fileContents.has("index.html") ? "exec (verify files in /workspace)" : "preview_url (validate static preview and local assets)");
+    if (commandsExecuted === 0 && (guestActive || !previewReady)) missing.push(
+      guestActive ? "exec (verify files in /workspace)" :
+        !fileContents.has("index.html") ? (schedule.analysis.projectKind === "static-web" ? "write_file (create index.html for static preview)" : "exec (verify files in /workspace)") :
+        previewError ? `write_file (resolve ${previewError}; write each missing file, one per turn)` : "preview_url (validate static preview and local assets)"
+    );
     if (!previewReady && guestActive && fileContents.has("index.html")) {
       missing.push("preview_url (prepare IDE preview)");
     }
@@ -415,6 +441,9 @@ export async function runLinuxChatAgent(
     }
 
     if (!toolCalls.length) {
+      if (!guestActive && !hasPackageJson && changedFiles.size > 0 && fileContents.has("index.html") && actionErrors.length === 0) {
+        if (previewReady || validateLocalPreview()) break;
+      }
       const missing = getMissingPhases();
       if (missing.length > 0 && continuationNudges < 3 && iter < maxIter - 1) {
         continuationNudges += 1;
@@ -480,6 +509,7 @@ export async function runLinuxChatAgent(
         if (sync.ok || sync.synced.includes(path)) {
           previewReady = false;
           changedFiles.add(path);
+          continuationNudges = 0;
           fileContents.set(path, content);
           if (path === "package.json") hasPackageJson = true;
           if (guestActive) syncCloudFilesToLocalProject(
@@ -523,6 +553,7 @@ export async function runLinuxChatAgent(
         if (sync.ok || sync.synced.includes(path)) {
           previewReady = false;
           changedFiles.add(path);
+          continuationNudges = 0;
           fileContents.set(path, updated);
           if (guestActive) syncCloudFilesToLocalProject(
             options.userId,
@@ -767,25 +798,16 @@ export async function runLinuxChatAgent(
       } else if (toolName === "start_dev_server" || toolName === "preview_url") {
         setStep("preview", "running");
         if (fileContents.has("index.html")) {
-          if (!guestActive) {
-            try {
-              const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
-              if (result.missing.length) throw new Error(`Missing preview assets: ${result.missing.join(", ")}`);
-              setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
-            } catch (err) {
-              previewReady = false;
-              previewFailed = true;
-              const message = err instanceof Error ? err.message : "Preview compilation failed";
-              setStep("preview", "failed", message);
-              emit("Preview validation failed");
-              toolResults.push(`[${toolName}] ERROR: ${message}`);
-              continue;
-            }
+          if (!guestActive && !validateLocalPreview()) {
+            toolResults.push(`[${toolName}] ERROR: ${previewError}`);
+            continue;
           }
-          previewFailed = false;
-          previewReady = true;
-          setStep("preview", "done", "Ready in IDE Preview");
-          emit("IDE preview ready");
+          if (guestActive) {
+            previewReady = true;
+            previewError = undefined;
+            setStep("preview", "done", "Ready in IDE Preview");
+            emit("IDE preview ready");
+          }
           toolResults.push(
             `[${toolName}] OK Local preview is ready from synced IDE files (index.html). Open in IDE to view.`,
           );
@@ -806,6 +828,13 @@ export async function runLinuxChatAgent(
     }
 
     if (toolResults.length > 0) {
+      if (!guestActive && !hasPackageJson && fileContents.has("index.html") &&
+          toolResults.some(result => /^\[(?:write_file|patch_file)\] OK/.test(result))) {
+        try {
+          const check = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
+          if (check.missing.length) toolResults.push(`Required local preview assets are missing: ${check.missing.join(", ")}. Write each missing file now, one complete write_file action per turn. Do not summarize until all are written.`);
+        } catch { /* Full validation will report the error before marking preview ready. */ }
+      }
       messages.push({
         role: "user",
         content: `[TOOL_RESULTS]\n${toolResults.join("\n")}\n[/TOOL_RESULTS]\nContinue with the next required step, fix any errors, or summarize once verification is complete.`,
@@ -823,9 +852,16 @@ export async function runLinuxChatAgent(
         : `No project files were created inside Orivelo Linux.${errDetail}`,
     );
   }
-  if (commandsExecuted === 0 && (guestActive || !previewReady)) {
+  // Verify cold static output before the Linux execution gate. Missing assets still
+  // fail closed, and a package-based or guest workload still requires actual commands.
+  if (!guestActive && !hasPackageJson && !previewReady && fileContents.has("index.html")) {
+    validateLocalPreview();
+  }
+  if (commandsExecuted === 0 && (guestActive || hasPackageJson || !previewReady)) {
     throw new Error(
-      "Files were created, but no verification commands were executed in Orivelo Linux. Refusing to report success.",
+      !guestActive && previewError
+        ? `Static preview validation failed: ${previewError}. Saved project files remain in the IDE.`
+        : "Files were created, but no verification commands were executed in Orivelo Linux. Refusing to report success.",
     );
   }
   if (hasPackageJson && !buildSucceeded && buildReport) {
@@ -834,21 +870,7 @@ export async function runLinuxChatAgent(
     );
   }
 
-  if (!previewReady && !previewFailed && fileContents.has("index.html")) {
-    try {
-      const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
-      if (result.missing.length) {
-        previewFailed = true;
-        setStep("preview", "failed", `Missing preview assets: ${result.missing.join(", ")}`);
-      } else {
-        previewReady = true;
-        setStep("preview", "done", "Ready in IDE Preview");
-      }
-    } catch (err) {
-      previewFailed = true;
-      setStep("preview", "failed", err instanceof Error ? err.message : "Preview compilation failed");
-    }
-  }
+  if (!previewReady && fileContents.has("index.html")) validateLocalPreview();
 
   for (const s of timeline) {
     if (s.status === "pending") s.status = "skipped";
