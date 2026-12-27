@@ -48,6 +48,7 @@ export interface AgentExecutionCheckpoint {
   runtime: UnifiedRuntimeKind;
   nodes: AgentTaskNode[];
   completedFileHashes: Record<string, string>;
+  pendingFiles?: string[];
   failedOperation?: {
     phase: AgentPhaseId;
     detail: string;

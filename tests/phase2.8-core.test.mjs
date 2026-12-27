@@ -30,3 +30,26 @@ test("cloud resume uses revision guarded deltas and rejects conflicting edits", 
   local.set("index.html","unsaved");
   await assert.rejects(open, /Conflicting/);
 });
+test("agent recovers empty stop after index and resumes at the missing script", async () => {
+  const { runLinuxChatAgent } = await import("../src/lib/linux-chat-agent.ts");
+  const requests = [];
+  const result = await runLinuxChatAgent({
+    userId: "qa", conversationId: "recovery", sessionId: crypto.randomUUID(),
+    prompt: "Build a static website with index.html and app.js",
+    signal: new AbortController().signal, onProgress: () => {},
+    runtimeOverride: { getSnapshot: () => ({ state: "uninitialized", metrics: {} }) },
+    fetchImpl: async (_, init) => {
+      const req = JSON.parse(init.body);
+      requests.push(req);
+      if (requests.length === 2) return Response.json({error:"Incomplete response from Workers AI (finish_reason=stop). Retry shortly."}, {status:500});
+      const file = requests.length === 1 ? {path:"index.html",content:'<script src="app.js"></script>'}
+        : requests.length === 3 ? {path:"app.js",content:"console.log(1)"} : null;
+      return Response.json({ok:true,text:file ? "" : "Saved",toolCalls:file ? [
+        {id:file.path,type:"function",function:{name:"write_file",arguments:JSON.stringify(file)}}] : []});
+    }
+  });
+  assert.deepEqual(result.changedFiles, ["index.html","app.js"]);
+  assert.equal(requests[0].nativeActions, true);
+  assert.equal(requests[2].nativeActions, false);
+  assert.match(requests[2].messages.at(-1).content,/app\.js/);
+});

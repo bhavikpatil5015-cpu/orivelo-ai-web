@@ -63,3 +63,42 @@ export async function openAgentProject(
     },
   };
 }
+
+// Run only compiled, network-restricted preview markup in an opaque origin.
+// This verifies startup, not user interactions or the truth of generated output.
+export async function checkPreviewStartup(html: string, nonce: string, signal: AbortSignal) {
+  if (typeof document === "undefined" || !document.body) return false;
+  signal.throwIfAborted();
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.referrerPolicy = "no-referrer";
+  await new Promise<void>((resolve, reject) => {
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const timeout = setTimeout(() => finish(new Error("Preview startup timed out")), 4500);
+    function finish(error?: Error) {
+      clearTimeout(timeout);
+      clearTimeout(settle);
+      frame.onload = null;
+      window.removeEventListener("message", onMessage);
+      signal.removeEventListener("abort", cancel);
+      frame.remove();
+      if (error) reject(error);
+      else resolve();
+    }
+    function cancel() { finish(new Error("Preview cancelled")); }
+    function onMessage(event: MessageEvent) {
+      if (event.source !== frame.contentWindow || event.origin !== "null") return;
+      const data = event.data;
+      if (data?.source === "orivelo-preview" && data.nonce === nonce && data.level === "error") {
+        finish(new Error("Preview startup error: " + String(data.text).slice(0, 200)));
+      }
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    window.addEventListener("message", onMessage);
+    frame.onload = () => { settle = setTimeout(() => finish(), 180); };
+    frame.srcdoc = html;
+    document.body.append(frame);
+  });
+  return true;
+}
