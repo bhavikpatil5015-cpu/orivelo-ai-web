@@ -348,7 +348,7 @@ export function buildLivePreview(
   const title = escapeText(titleParts[0] || "Orivelo Preview");
 
   // Inject console + runtime error bridge guarded by a per-render nonce.
-  const bridgeScript = `(function(){
+  const bridgeScript = String.raw`(function(){
   var N=${JSON.stringify(nonce)};
   function fmt(a){
     if(typeof a==="string")return a;

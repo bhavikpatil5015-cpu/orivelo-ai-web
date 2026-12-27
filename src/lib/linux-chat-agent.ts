@@ -34,7 +34,8 @@ import {
   markSelfHealRetest,
   recordFailureAndCheckLoop,
 } from "./engine/self-heal.ts";
-import { LINUX_TOOL_NAMES, linuxToolSchemas, type LinuxToolName } from "./linux-actions.ts";
+import { openAgentProject, pendingFiles, requestedFiles } from "./engine/execution-core.ts";
+import { normalizeSafeRelPath, LINUX_TOOL_NAMES, linuxToolSchemas, type LinuxToolName } from "./linux-actions.ts";
 import { selectAdaptiveRuntime } from "./linux-engine/adaptive-runtime.ts";
 import { selectUnifiedRuntime } from "./engine/runtime-router.ts";
 import {
@@ -259,6 +260,31 @@ export async function runLinuxChatAgent(
     }
   }
 
+  let cloud: Awaited<ReturnType<typeof openAgentProject>> | undefined;
+  let syncWarning = "";
+  const safePath = (path: string) => normalizeSafeRelPath(path) === path &&
+    !["__proto__", "constructor", "prototype"].includes(path);
+  if (typeof window !== "undefined" && !options.fetchImpl) {
+    try {
+      cloud = await openAgentProject(options.userId, projectId, options.sessionId,
+        options.prompt.slice(0, 48) || "Project", options.signal, fileContents, safePath);
+      if (cloud.restored.length) {
+        const restored = syncCloudFilesToLocalProject(options.userId, projectId, "Recovered project", cloud.restored);
+        if (restored.skipped.length) throw new Error("IDE conflict");
+        for (const f of cloud.restored) {
+          fileContents.set(f.path, f.content);
+          existingFiles.push(f);
+          if (f.path === "package.json") hasPackageJson = true;
+        }
+        existingContextNote += "\nRecovered files: " + cloud.restored.map(f => f.path).join(", ");
+      }
+    } catch {
+      options.signal.throwIfAborted();
+      cloud = undefined;
+      syncWarning = "Cloud sync unavailable or conflicting. Check local files before continuing on another device.";
+      emit(syncWarning);
+    }
+  }
   // Ensure the browser-native runtime is selected via the Unified Runtime Router.
   const rt =
     options.runtimeOverride ??
@@ -274,6 +300,19 @@ export async function runLinuxChatAgent(
     files: existingFiles,
   });
   // Restore any matching interrupted checkpoint so we resume without restarting or rewriting identical files.
+  const planned = [...(cloud?.pending ?? []), ...requestedFiles(options.prompt)].filter(safePath);
+  const remaining = () => pendingFiles(fileContents, planned).filter(safePath);
+  const saveCloud = async (complete = false) => {
+    if (!cloud) return;
+    try {
+      await cloud.save(unifiedRoute.runtime, remaining(), complete);
+    } catch {
+      options.signal.throwIfAborted();
+      syncWarning = "Cloud save failed. Local files retained. Check sync before changing devices.";
+      emit(syncWarning);
+      cloud = undefined;
+    }
+  };
   const priorCheckpoint = loadAgentCheckpoint(options.userId, projectId);
   if (priorCheckpoint && priorCheckpoint.prompt.trim() === options.prompt.trim()) {
     Object.assign(completedFileHashes, priorCheckpoint.completedFileHashes);
@@ -421,7 +460,8 @@ export async function runLinuxChatAgent(
     setStep("preview", "running");
     try {
       const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
-      if (result.missing.length) throw new Error(`Missing preview assets: ${result.missing.join(", ")}`);
+      const missing = [...new Set([...result.missing, ...remaining()])];
+      if (missing.length) throw new Error(`Missing preview assets: ${missing.join(", ")}`);
       previewReady = true;
       previewError = undefined;
       setStep("preview", "done", "Ready in IDE Preview");
@@ -451,6 +491,8 @@ export async function runLinuxChatAgent(
     return missing;
   };
 
+  let nativeActions = true;
+  let recoveryAttempts = 0;
   for (let iter = 0; iter < maxIter; iter++) {
     options.signal.throwIfAborted();
     emit(iter === 0 ? "Planning implementation" : `Agent step ${iter + 1}`);
@@ -466,6 +508,14 @@ export async function runLinuxChatAgent(
       requestMessages.splice(1, 0, item);
       budget -= cost;
     }
+    const pending = !guestActive && !hasPackageJson ? remaining() : [];
+    if (pending.length) {
+      emit("Pending files: " + pending.slice(0, 5).join(", "));
+      requestMessages.push({ role: "user", content:
+        "Next action: write_file for " + JSON.stringify(pending[0]) +
+        ". Return the entire file. Do not rewrite completed files or preview yet. Remaining paths: " +
+        JSON.stringify(pending.slice(1, 20)) });
+    }
     const turnSignal = AbortSignal.any([options.signal, AbortSignal.timeout(120_000)]);
     let turn: {
       ok: boolean;
@@ -480,7 +530,7 @@ export async function runLinuxChatAgent(
         : `00000000-0000-4000-8000-${String(Date.now()).slice(-12).padStart(12, "0")}`;
     const turnPayload = JSON.stringify({
       action: "sandbox_model_turn",
-      runtimeTarget: "linux",
+      runtimeTarget: "linux", nativeActions,
       sessionId: options.sessionId,
       turnId,
       prompt: options.prompt,
@@ -538,10 +588,19 @@ export async function runLinuxChatAgent(
         if (err instanceof TypeError) {
           throw new Error("Connection to the model runtime was interrupted. Saved project files are preserved; retry when connected.", { cause: err });
         }
+        if (err instanceof Error && /Incomplete response from Workers AI|model stopped before completing|empty response/i.test(err.message)
+            && recoveryAttempts < 2 && iter + 1 < maxIter) {
+          recoveryAttempts++;
+          nativeActions = false;
+          persistCheckpoint({ phase: "repair", detail: "Incomplete model action" }, iter + 1);
+          emit("Recovering incomplete action from the latest saved file");
+          messages.push({ role: "user", content: "Resume with one small complete <orivelo_action>. Keep saved files intact." });
+          break;
+        }
         throw err;
       }
     }
-    turn = turn!;
+    if (!turn) continue;
     if (turn.modelUsed) lastModelUsed = turn.modelUsed;
     if (turn.text?.trim()) lastText = turn.text.trim();
 
@@ -559,6 +618,7 @@ export async function runLinuxChatAgent(
     }
 
     if (!toolCalls.length) {
+      if (pending.length) nativeActions = false;
       if (!guestActive && !hasPackageJson && changedFiles.size > 0 && fileContents.has("index.html") && actionErrors.length === 0) {
         if (previewReady || validateLocalPreview()) break;
       }
@@ -575,7 +635,7 @@ export async function runLinuxChatAgent(
       break;
     }
 
-    messages.push({ role: "assistant", content: turn.text ?? "" });
+    messages.push({ role: "assistant", content: turn.text || "Requested: " + toolCalls.map(c => c.function.name).join(", ") });
 
     const toolResults: string[] = [];
     for (const call of toolCalls) {
@@ -600,7 +660,7 @@ export async function runLinuxChatAgent(
 
       if (
         toolName === "delete_file" ||
-        (toolName === "exec" && isDestructiveCommand(String(parsedInput.command ?? "")))
+        (["exec", "run_tests", "start_dev_server"].includes(toolName) && isDestructiveCommand(String(parsedInput.command ?? "")))
       ) {
         const detail =
           toolName === "delete_file"
@@ -654,7 +714,12 @@ export async function runLinuxChatAgent(
           taskGraph = transitionTaskNode(taskGraph, "create_files", "done", {
             evidence: `${changedFiles.size} file(s) synced`,
           });
+          if (!guestActive && remaining().length) {
+            setStep("files", "running", changedFiles.size + " saved, " + remaining().length + " pending");
+            taskGraph = transitionTaskNode(taskGraph, "create_files", "running");
+          }
           persistCheckpoint(null, iter + 1);
+          await saveCloud();
           toolResults.push(`[write_file] OK ${path} (${content.length} bytes)`);
         } else {
           const conciseErr = (sync.error ?? "Write failed").slice(0, 180);
@@ -700,6 +765,9 @@ export async function runLinuxChatAgent(
             [{ path, content: updated }],
           );
           setStep("files", "done", `${changedFiles.size} file(s) synced`);
+          completedFileHashes[path] = hashContentFast(updated);
+          persistCheckpoint(null, iter + 1);
+          await saveCloud();
           toolResults.push(`[patch_file] OK ${path}`);
         } else {
           errorRetriesUsed += 1;
@@ -723,6 +791,10 @@ export async function runLinuxChatAgent(
             toolResults.push(`[delete_file] ERROR: Deleted in Linux, but IDE sync failed: ${localDel.error ?? "storage error"}`);
             continue;
           }
+          delete completedFileHashes[path];
+          previewReady = false;
+          persistCheckpoint(null, iter + 1);
+          await saveCloud();
           toolResults.push(`[delete_file] OK ${path}`);
         } else {
           toolResults.push(`[delete_file] ERROR: ${del.error ?? "Delete failed"}`);
@@ -758,6 +830,10 @@ export async function runLinuxChatAgent(
         const pkgs = Array.isArray(parsedInput.packages)
           ? parsedInput.packages.map(String).filter(Boolean)
           : [];
+        if (pkgs.some(p => !/^[a-zA-Z0-9][a-zA-Z0-9+._-]*$/.test(p))) {
+          toolResults.push("Invalid package name. Use plain package names only.");
+          continue;
+        }
         const cmd = pkgs.length
           ? `alpine add ${pkgs.join(" ")}`
           : hasPackageJson
@@ -1006,6 +1082,7 @@ export async function runLinuxChatAgent(
         : "Files were created, but no verification commands were executed in Orivelo Linux. Refusing to report success.",
     );
   }
+  if (testReport && !testReport.success) throw new Error("Tests failed. Repair and rerun tests before completing.");
   if (hasPackageJson && !buildSucceeded && buildReport) {
     throw new Error(
       `Build failed (exit ${buildReport.exitCode ?? "?"}). Error: ${(buildReport.stderr || buildReport.stdout).slice(0, 300)}`,
@@ -1109,10 +1186,11 @@ export async function runLinuxChatAgent(
       evidence: "Ready in IDE Preview",
     });
   }
-  clearAgentCheckpoint(options.userId, projectId);
+  await saveCloud(true);
+  if (!syncWarning) clearAgentCheckpoint(options.userId, projectId);
 
   return {
-    text: guestActive ? summary : `${summary}\n\nStatic preview compiled and local assets checked without starting Linux. JavaScript behavior has not been tested.`,
+    text: (guestActive ? summary : `${summary}\n\nStatic preview compiled and local assets checked without starting Linux. JavaScript behavior has not been tested.`) + (syncWarning ? "\n\n" + syncWarning : ""),
     projectId,
     previewUrl,
     modelUsed: lastModelUsed,

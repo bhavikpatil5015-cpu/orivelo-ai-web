@@ -27,7 +27,7 @@ import {
 import { isFreeOnlyMode } from "@/server/providers";
 import { parseStructuredActions } from "@/lib/sandbox/structured-actions";
 import {
-  LINUX_ACTION_INSTRUCTIONS,
+  LINUX_ACTION_INSTRUCTIONS, LINUX_TOOL_NAMES, linuxToolSchemas,
   parseLinuxStructuredActions,
 } from "@/lib/linux-actions";
 import { buildOriveloSystemPrompt } from "@/lib/system-context";
@@ -63,6 +63,7 @@ const toolDefSchema = z.object({
 
 const actionSchema = z.object({
   action: z.enum(["cancel", "checkpoint", "resume", "tool_result", "sandbox_model_turn"]),
+  nativeActions: z.boolean().optional(),
   runtimeTarget: z.enum(["linux", "browser"]).optional(),
   sessionId: z.uuid(),
   turnId: z.uuid().optional(),
@@ -186,7 +187,14 @@ export const POST = route(async (req) => {
           "No authorized free model is currently available. Verify the Workers AI binding (AI).",
         );
       }
-      const tools = (input.tools ?? []) as ToolDefinition[];
+      const native = input.nativeActions && input.runtimeTarget === "linux";
+      const tools: ToolDefinition[] = native ? LINUX_TOOL_NAMES.map(name => ({
+        type: "function" as const,
+        function: {
+          name, description: "Workspace operation: " + name.replaceAll("_", " "),
+          parameters: z.toJSONSchema(linuxToolSchemas[name], { io: "input", unrepresentable: "any" }),
+        },
+      })) : (input.tools ?? []) as ToolDefinition[];
       const awarenessPrompt = buildOriveloSystemPrompt({
         mode: "cloud-agent",
         prompt: input.prompt ?? baseMessages.at(-1)?.content ?? "",
@@ -210,7 +218,8 @@ export const POST = route(async (req) => {
         : [
             {
               role: "system",
-              content: useLinux
+              content: native ? awarenessPrompt + "\nUse native functions for workspace operations. Make one complete change at a time. Respect the pending file list. Never claim tests without results. Static websites need only files and preview_url. Never emit XML actions when functions are available."
+                : useLinux
                 ? `${awarenessPrompt}\n\n${LINUX_ACTION_INSTRUCTIONS}`
                 : awarenessPrompt,
             },
