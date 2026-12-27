@@ -156,7 +156,7 @@ export async function runLinuxChatAgent(
   let buildReport: BuildReport | null = null;
   let testReport: TestReport | null = null;
   let previewReady = false;
-  let previewFailed = false;
+  let previewError: string | undefined;
   let commandsExecuted = 0;
   let errorRetriesUsed = 0;
   let continuationNudges = 0;
@@ -326,6 +326,28 @@ export async function runLinuxChatAgent(
     },
   ];
 
+  // Static preview validation is an app capability, not a model-dependent tool call.
+  // A model may correctly finish writing files yet omit the optional preview action.
+  const validateLocalPreview = (): boolean => {
+    setStep("preview", "running");
+    try {
+      const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
+      if (result.missing.length) throw new Error(`Missing preview assets: ${result.missing.join(", ")}`);
+      previewReady = true;
+      previewError = undefined;
+      setStep("preview", "done", "Ready in IDE Preview");
+      if (!guestActive) setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
+      emit("IDE preview ready");
+      return true;
+    } catch (err) {
+      previewReady = false;
+      previewError = err instanceof Error ? err.message : "Preview compilation failed";
+      setStep("preview", "failed", previewError);
+      emit("Preview validation failed");
+      return false;
+    }
+  };
+
   const getMissingPhases = (): string[] => {
     const missing: string[] = [];
     if (changedFiles.size === 0) missing.push("write_file (create or update project files)");
@@ -415,6 +437,9 @@ export async function runLinuxChatAgent(
     }
 
     if (!toolCalls.length) {
+      if (!guestActive && !hasPackageJson && changedFiles.size > 0 && fileContents.has("index.html") && actionErrors.length === 0) {
+        if (previewReady || validateLocalPreview()) break;
+      }
       const missing = getMissingPhases();
       if (missing.length > 0 && continuationNudges < 3 && iter < maxIter - 1) {
         continuationNudges += 1;
@@ -767,25 +792,16 @@ export async function runLinuxChatAgent(
       } else if (toolName === "start_dev_server" || toolName === "preview_url") {
         setStep("preview", "running");
         if (fileContents.has("index.html")) {
-          if (!guestActive) {
-            try {
-              const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
-              if (result.missing.length) throw new Error(`Missing preview assets: ${result.missing.join(", ")}`);
-              setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
-            } catch (err) {
-              previewReady = false;
-              previewFailed = true;
-              const message = err instanceof Error ? err.message : "Preview compilation failed";
-              setStep("preview", "failed", message);
-              emit("Preview validation failed");
-              toolResults.push(`[${toolName}] ERROR: ${message}`);
-              continue;
-            }
+          if (!guestActive && !validateLocalPreview()) {
+            toolResults.push(`[${toolName}] ERROR: ${previewError}`);
+            continue;
           }
-          previewFailed = false;
-          previewReady = true;
-          setStep("preview", "done", "Ready in IDE Preview");
-          emit("IDE preview ready");
+          if (guestActive) {
+            previewReady = true;
+            previewError = undefined;
+            setStep("preview", "done", "Ready in IDE Preview");
+            emit("IDE preview ready");
+          }
           toolResults.push(
             `[${toolName}] OK Local preview is ready from synced IDE files (index.html). Open in IDE to view.`,
           );
@@ -823,9 +839,16 @@ export async function runLinuxChatAgent(
         : `No project files were created inside Orivelo Linux.${errDetail}`,
     );
   }
-  if (commandsExecuted === 0 && (guestActive || !previewReady)) {
+  // Verify cold static output before the Linux execution gate. Missing assets still
+  // fail closed, and a package-based or guest workload still requires actual commands.
+  if (!guestActive && !hasPackageJson && !previewReady && fileContents.has("index.html")) {
+    validateLocalPreview();
+  }
+  if (commandsExecuted === 0 && (guestActive || hasPackageJson || !previewReady)) {
     throw new Error(
-      "Files were created, but no verification commands were executed in Orivelo Linux. Refusing to report success.",
+      !guestActive && previewError
+        ? `Static preview validation failed: ${previewError}. Saved project files remain in the IDE.`
+        : "Files were created, but no verification commands were executed in Orivelo Linux. Refusing to report success.",
     );
   }
   if (hasPackageJson && !buildSucceeded && buildReport) {
@@ -834,21 +857,7 @@ export async function runLinuxChatAgent(
     );
   }
 
-  if (!previewReady && !previewFailed && fileContents.has("index.html")) {
-    try {
-      const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
-      if (result.missing.length) {
-        previewFailed = true;
-        setStep("preview", "failed", `Missing preview assets: ${result.missing.join(", ")}`);
-      } else {
-        previewReady = true;
-        setStep("preview", "done", "Ready in IDE Preview");
-      }
-    } catch (err) {
-      previewFailed = true;
-      setStep("preview", "failed", err instanceof Error ? err.message : "Preview compilation failed");
-    }
-  }
+  if (!previewReady && fileContents.has("index.html")) validateLocalPreview();
 
   for (const s of timeline) {
     if (s.status === "pending") s.status = "skipped";

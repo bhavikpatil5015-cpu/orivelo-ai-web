@@ -12,6 +12,7 @@ import {
 import { UnifiedRuntimeController } from "@/lib/engine/unified-runtime";
 import { handleBrowserToolRequest } from "@/lib/sandbox/bridge-client";
 import { getLocalProjectFileSummary } from "@/lib/ide/sync-bridge";
+import { loadProjects } from "@/lib/dev-workspace";
 import { runLinuxChatAgent } from "@/lib/linux-chat-agent";
 import type { ChatArtifact, ExecutionTimelineStep } from "@/lib/artifacts";
 import { AdaptiveStreamBuffer } from "@/lib/stream-buffer";
@@ -430,6 +431,13 @@ export function useConversations(
           const failedTimeline = failed?.timeline?.map((step): ExecutionTimelineStep => ({ ...step, status: step.status === "running" ? "failed" : step.status === "pending" ? "skipped" : step.status }));
           const timestamp = Date.now();
           const artifacts: ChatArtifact[] = failed?.projectId && failed.logs?.length ? [{ id: makeId(), kind: "terminal", title: "Agent execution logs", conversationId: id, projectId: failed.projectId, createdAt: timestamp, updatedAt: timestamp, entries: failed.logs }] : [];
+          if (failed?.projectId) {
+            const project = loadProjects(`forge:dev-projects:${userId}`).find(p => p.id === failed.projectId);
+            if (project?.files.length) {
+              const files = project.files.map(f => ({ path: f.path, content: f.content, size: f.content.length }));
+              artifacts.push({ id: makeId(), kind: "files", title: "Saved source files", conversationId: id, projectId: failed.projectId, createdAt: timestamp, updatedAt: timestamp, files, totalFiles: files.length });
+            }
+          }
           flash((original ? "Original response preserved. " : "") + msg);
           if (!original) {
             const failureAnswer: Message = {

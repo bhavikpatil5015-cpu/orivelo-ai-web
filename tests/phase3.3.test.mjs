@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mergeWorkspaceStates } from "../src/lib/cloud.ts";
+import { mergeWorkspaceStates, collectLocalExecution, restoreLocalExecution, stripLocalExecution } from "../src/lib/cloud.ts";
 import { initialState } from "../src/lib/workspace.ts";
 import {
   canonicalizeUrl,
@@ -163,4 +163,16 @@ test("Deployment version payload returns no-store headers and accurate mismatch 
 
   const dataBad = versionPayload("deadbeef");
   assert.equal(dataBad.mismatch, String(BUILD_META.commit) !== "unknown");
+});
+
+test("chat execution metadata survives the server message schema without uploading local files", () => {
+  const artifacts = [{ kind: "files", id: "files", conversationId: "c", projectId: "p", title: "Files", createdAt: 1, updatedAt: 1, files: [{ path: "index.html", content: "<h1>Hello</h1>", size: 14 }], totalFiles: 1 }];
+  const timeline = [{ id: "preview", label: "Preview", status: "done" }];
+  const state = { ...initialState, conversations: [{ id: "c", title: "Static", mode: "agent", updatedAt: 1, messages: [{ id: "m", role: "assistant", content: "Done", createdAt: 1, artifacts, executionTimeline: timeline }] }] };
+  const local = collectLocalExecution(state);
+  const remote = stripLocalExecution(state);
+  assert.equal(remote.conversations[0].messages[0].artifacts, undefined);
+  assert.equal(remote.conversations[0].messages[0].executionTimeline, undefined);
+  assert.deepEqual(restoreLocalExecution(remote, local), state);
+  assert.deepEqual(restoreLocalExecution({ ...remote, conversations: [] }, local).conversations, []);
 });
