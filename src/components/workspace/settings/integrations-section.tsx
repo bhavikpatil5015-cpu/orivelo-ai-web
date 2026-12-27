@@ -83,6 +83,10 @@ export function IntegrationsSection({ userId: _userId }: { userId: string }) {
     }
   }
 
+  const displayedQuota = status?.workersAi?.accountQuota?.verified
+    ? status.workersAi.accountQuota
+    : status?.workersAi?.quota;
+
   return (
     <div className="settings-section" style={{ gap: 18 }}>
       <div>
