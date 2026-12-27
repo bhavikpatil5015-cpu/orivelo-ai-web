@@ -30,6 +30,7 @@ import {
   parseLinuxStructuredActions,
 } from "@/lib/linux-actions";
 import { buildOriveloSystemPrompt } from "@/lib/system-context";
+import { MODEL_TURN_STREAM, streamModelTurn } from "@/lib/model-turn-stream";
 
 const turnMessageSchema = z.object({
   role: z.enum(["system", "user", "assistant", "tool"]),
@@ -157,155 +158,167 @@ export const POST = route(async (req) => {
     if (!input.messages?.length) {
       throw new Problem(400, "messages are required for sandbox_model_turn.");
     }
-    const freeOnly = isFreeOnlyMode();
-    const activeCatalog = await getActiveModelCatalog(freeOnly, req.signal);
-    const routePlan = await planServerRoute(
-      {
-        prompt: input.prompt ?? input.messages.at(-1)?.content ?? "Build web app",
-        freeOnly,
-      },
-      { catalog: activeCatalog.models, signal: req.signal },
-    );
-    const requested = input.model
-      ? activeCatalog.models.find(
-          (m) => m.id === input.model && m.status === "available",
-        )
-      : undefined;
-    const initialModel =
-      requested ?? routePlan.decision.selectedModel ?? activeCatalog.models[0];
-    if (!initialModel) {
-      throw new Problem(
-        503,
-        "No authorized free model is currently available. Verify the Workers AI binding (AI) or KADO_API_KEY.",
-      );
-    }
-    const tools = (input.tools ?? []) as ToolDefinition[];
     const baseMessages = input.messages as Turn[];
-    const awarenessPrompt = buildOriveloSystemPrompt({
-      mode: "cloud-agent",
-      prompt: input.prompt ?? baseMessages.at(-1)?.content ?? "",
-      timezone: input.timezone,
-      tools: {
-        tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
-        browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
-        supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
-        codeGraphAvailable: true,
-        selfHealAvailable: true,
-        ideAvailable: true,
-      },
-      textOnlyTurn: false,
-    });
-    const useLinux = input.runtimeTarget !== "browser";
-    const hasAwareness = baseMessages.some(
-      (m) => m.role === "system" && m.content.includes("Verified platform status:"),
-    );
-    const messages: Turn[] = hasAwareness
-      ? baseMessages
-      : [
-          {
-            role: "system",
-            content: useLinux
-              ? `${awarenessPrompt}\n\n${LINUX_ACTION_INSTRUCTIONS}`
-              : awarenessPrompt,
-          },
-          ...baseMessages,
-        ];
-    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(90_000)]);
-    const turnRequestId = crypto.randomUUID();
-    await reserve(id, turnRequestId, "agent");
-    let turnOutcome: {
-      result: Awaited<ReturnType<typeof complete>>;
-      modelUsed: { id: string; provider: string };
-      fallbacksUsed: number;
-    };
-    try {
-      turnOutcome = await executeWithRouteFallback({
-        initialModel,
-        classification: {
-          ...routePlan.decision.classification,
-          requiresTools: false,
+    const deadline = AbortSignal.any([req.signal, AbortSignal.timeout(90_000)]);
+    const runTurn = async (signal: AbortSignal) => {
+      const freeOnly = isFreeOnlyMode();
+      const activeCatalog = await getActiveModelCatalog(freeOnly, signal);
+      const routePlan = await planServerRoute(
+        {
+          prompt: input.prompt ?? baseMessages.at(-1)?.content ?? "Build web app",
+          freeOnly,
         },
-        catalog: activeCatalog.models,
-        signal,
-        freeOnly,
-        maxFallbacks: 2,
-        toolCallAttempted: false,
-        run: (model) =>
-          complete(
-            messages,
-            signal,
-            () => {},
-            false,
-            id,
-            model.id,
-            {
-              taskCategory: routePlan.decision.classification.category,
-              ...(model.capabilities.tools && tools.length > 0
-                ? { tools, toolChoice: "auto" as const }
-                : {}),
-            },
-          ),
-      });
-    } catch (err) {
-      await finish(id, turnRequestId, signal.aborted ? "cancelled" : "failed").catch(
-        () => undefined,
+        { catalog: activeCatalog.models, signal: signal },
       );
-      throw err;
-    }
-    const { result, modelUsed, fallbacksUsed } = turnOutcome;
-    await finish(id, turnRequestId, "done").catch(() => undefined);
-    try {
-      await recordUsageRecord({
-        user_id: id,
-        task_id: turnRequestId,
-        step: 0,
-        input_tokens: typeof result.input === "number" ? result.input : null,
-        output_tokens: typeof result.output === "number" ? result.output : null,
-        provider: modelUsed.provider,
-        model_id: modelUsed.id,
+      const requested = input.model
+        ? activeCatalog.models.find(
+            (m) => m.id === input.model && m.status === "available",
+          )
+        : undefined;
+      const initialModel =
+        requested ?? routePlan.decision.selectedModel ?? activeCatalog.models[0];
+      if (!initialModel) {
+        throw new Problem(
+          503,
+          "No authorized free model is currently available. Verify the Workers AI binding (AI) or KADO_API_KEY.",
+        );
+      }
+      const tools = (input.tools ?? []) as ToolDefinition[];
+      const awarenessPrompt = buildOriveloSystemPrompt({
+        mode: "cloud-agent",
+        prompt: input.prompt ?? baseMessages.at(-1)?.content ?? "",
+        timezone: input.timezone,
+        tools: {
+          tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
+          browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
+          supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
+          codeGraphAvailable: true,
+          selfHealAvailable: true,
+          ideAvailable: true,
+        },
+        textOnlyTurn: false,
       });
-    } catch {
-      console.warn("[orivelo:runtime] usage_record_insert_failed");
-    }
-    const parsed = useLinux
-      ? parseLinuxStructuredActions(result.text ?? "", messages.length)
-      : parseStructuredActions(result.text ?? "", messages.length);
-    const structuredToolCalls = parsed.actions.map((a) => ({
-      id: a.id,
-      type: "function" as const,
-      function: {
-        name: a.tool,
-        arguments: JSON.stringify(a.input),
-      },
-    }));
-    const finalToolCalls =
-      result.toolCalls && result.toolCalls.length > 0
-        ? result.toolCalls
-        : structuredToolCalls;
-    console.info("[orivelo:runtime] sandbox_model_turn", {
-      sessionId: input.sessionId,
-      provider: modelUsed.provider,
-      runtimeTarget: useLinux ? "linux" : "browser",
-      modelUsed: modelUsed.id,
-      catalogSource: activeCatalog.source,
-      toolCount: tools.length,
-      toolCallsReturned: finalToolCalls.length,
-      actionParseErrors: parsed.errors.length,
-      fallbacksUsed,
-      kadoKeyConfigured: Boolean(process.env.KADO_API_KEY?.trim()),
-    });
-    return {
-      ok: true,
-      sessionId: input.sessionId,
-      provider: modelUsed.provider,
-      modelUsed: modelUsed.id,
-      catalogSource: activeCatalog.source,
-      fallbacksUsed,
-      text: parsed.cleanText || result.text || "",
-      toolCalls: finalToolCalls,
-      actionErrors: parsed.errors,
-      usage: { input: result.input, output: result.output },
+      const useLinux = input.runtimeTarget !== "browser";
+      const hasAwareness = baseMessages.some(
+        (m) => m.role === "system" && m.content.includes("Verified platform status:"),
+      );
+      const messages: Turn[] = hasAwareness
+        ? baseMessages
+        : [
+            {
+              role: "system",
+              content: useLinux
+                ? `${awarenessPrompt}\n\n${LINUX_ACTION_INSTRUCTIONS}`
+                : awarenessPrompt,
+            },
+            ...baseMessages,
+          ];
+      const turnRequestId = crypto.randomUUID();
+      signal.throwIfAborted();
+      await reserve(id, turnRequestId, "agent");
+      let turnOutcome: {
+        result: Awaited<ReturnType<typeof complete>>;
+        modelUsed: { id: string; provider: string };
+        fallbacksUsed: number;
+      };
+      try {
+        turnOutcome = await executeWithRouteFallback({
+          initialModel,
+          classification: {
+            ...routePlan.decision.classification,
+            requiresTools: false,
+          },
+          catalog: activeCatalog.models,
+          signal,
+          freeOnly,
+          maxFallbacks: 2,
+          toolCallAttempted: false,
+          run: (model) =>
+            complete(
+              messages,
+              signal,
+              () => {},
+              false,
+              id,
+              model.id,
+              {
+                taskCategory: routePlan.decision.classification.category,
+                ...(model.capabilities.tools && tools.length > 0
+                  ? { tools, toolChoice: "auto" as const }
+                  : {}),
+              },
+            ),
+        });
+      } catch (err) {
+        await finish(id, turnRequestId, signal.aborted ? "cancelled" : "failed").catch(
+          () => undefined,
+        );
+        throw err;
+      }
+      const { result, modelUsed, fallbacksUsed } = turnOutcome;
+      await finish(id, turnRequestId, "done").catch(() => undefined);
+      try {
+        await recordUsageRecord({
+          user_id: id,
+          task_id: turnRequestId,
+          step: 0,
+          input_tokens: typeof result.input === "number" ? result.input : null,
+          output_tokens: typeof result.output === "number" ? result.output : null,
+          provider: modelUsed.provider,
+          model_id: modelUsed.id,
+        });
+      } catch {
+        console.warn("[orivelo:runtime] usage_record_insert_failed");
+      }
+      const parsed = useLinux
+        ? parseLinuxStructuredActions(result.text ?? "", messages.length)
+        : parseStructuredActions(result.text ?? "", messages.length);
+      const structuredToolCalls = parsed.actions.map((a) => ({
+        id: a.id,
+        type: "function" as const,
+        function: {
+          name: a.tool,
+          arguments: JSON.stringify(a.input),
+        },
+      }));
+      const finalToolCalls =
+        result.toolCalls && result.toolCalls.length > 0
+          ? result.toolCalls
+          : structuredToolCalls;
+      console.info("[orivelo:runtime] sandbox_model_turn", {
+        provider: modelUsed.provider,
+        runtimeTarget: useLinux ? "linux" : "browser",
+        modelUsed: modelUsed.id,
+        catalogSource: activeCatalog.source,
+        toolCount: tools.length,
+        toolCallsReturned: finalToolCalls.length,
+        actionParseErrors: parsed.errors.length,
+        fallbacksUsed,
+        kadoKeyConfigured: Boolean(process.env.KADO_API_KEY?.trim()),
+      });
+      return {
+        ok: true,
+        sessionId: input.sessionId,
+        provider: modelUsed.provider,
+        modelUsed: modelUsed.id,
+        catalogSource: activeCatalog.source,
+        fallbacksUsed,
+        text: parsed.cleanText || result.text || "",
+        toolCalls: finalToolCalls,
+        actionErrors: parsed.errors,
+        usage: { input: result.input, output: result.output },
+      };
     };
+    if (req.headers.get("Accept")?.includes(MODEL_TURN_STREAM)) {
+      return streamModelTurn(deadline, runTurn, (err) =>
+        err instanceof Problem
+          ? { error: err.message, status: err.status }
+          : deadline.aborted
+            ? { error: "Model runtime timed out or was disconnected. Your saved files are preserved.", status: 504 }
+            : { error: "Model runtime unavailable. Please try again.", status: 503 },
+      );
+    }
+    return runTurn(deadline);
   }
 
   if (input.action === "checkpoint") {

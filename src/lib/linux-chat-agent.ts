@@ -38,6 +38,7 @@ import { LINUX_TOOL_NAMES, linuxToolSchemas, type LinuxToolName } from "./linux-
 import { selectAdaptiveRuntime } from "./linux-engine/adaptive-runtime.ts";
 import { detectMissingDependenciesFromOutput } from "./linux-engine/dependency-resolver.ts";
 import { getOrCreateLinuxRuntime } from "./linux-engine/runtime.ts";
+import { MODEL_TURN_STREAM, readModelTurn } from "./model-turn-stream.ts";
 
 interface ToolCallMsg {
   id: string;
@@ -339,45 +340,53 @@ export async function runLinuxChatAgent(
     options.signal.throwIfAborted();
     emit(iter === 0 ? "Planning implementation" : `Agent step ${iter + 1}`);
 
-    const turnRes = await fetchFn("/api/runtime", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-forge-user": options.userId,
-      },
-      body: JSON.stringify({
-        action: "sandbox_model_turn",
-        runtimeTarget: "linux",
-        sessionId: options.sessionId,
-        prompt: options.prompt,
-        messages,
-        timezone:
-          typeof Intl !== "undefined"
-            ? Intl.DateTimeFormat().resolvedOptions().timeZone
-            : undefined,
-        ...(options.model ? { model: options.model } : {}),
-      }),
-      signal: options.signal,
-    });
-
-    if (!turnRes.ok) {
-      let errMsg = `Model runtime returned HTTP ${turnRes.status}.`;
-      try {
-        const body = (await turnRes.json()) as { error?: string };
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Keep HTTP status.
-      }
-      throw new Error(errMsg);
-    }
-
-    const turn = (await turnRes.json()) as {
+    const turnSignal = AbortSignal.any([options.signal, AbortSignal.timeout(120_000)]);
+    let turn: {
       ok: boolean;
       modelUsed?: string;
       text?: string;
       toolCalls?: ToolCallMsg[];
       actionErrors?: string[];
     };
+    try {
+      const turnRes = await fetchFn("/api/runtime", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: MODEL_TURN_STREAM,
+          "x-forge-user": options.userId,
+        },
+        body: JSON.stringify({
+          action: "sandbox_model_turn",
+          runtimeTarget: "linux",
+          sessionId: options.sessionId,
+          prompt: options.prompt,
+          messages,
+          timezone:
+            typeof Intl !== "undefined"
+              ? Intl.DateTimeFormat().resolvedOptions().timeZone
+              : undefined,
+          ...(options.model ? { model: options.model } : {}),
+        }),
+        signal: turnSignal,
+      });
+      let waitingShown = false;
+      turn = await readModelTurn<typeof turn>(turnRes, turnSignal, () => {
+        if (!waitingShown) {
+          waitingShown = true;
+          emit("Waiting for model response");
+        }
+      });
+    } catch (err) {
+      options.signal.throwIfAborted();
+      if (turnSignal.aborted) {
+        throw new Error("Model request timed out. Saved project files are preserved; retry when connected.");
+      }
+      if (err instanceof TypeError) {
+        throw new Error("Connection to the model runtime was interrupted. Saved project files are preserved; retry when connected.", { cause: err });
+      }
+      throw err;
+    }
     if (turn.modelUsed) lastModelUsed = turn.modelUsed;
     if (turn.text?.trim()) lastText = turn.text.trim();
 

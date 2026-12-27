@@ -26,7 +26,17 @@ try {
         action("write_file", { path: "index.html", content: '<h1>Orivelo fixture</h1><button id="click">Click</button><script>document.getElementById("click").onclick=()=>{document.querySelector("h1").textContent="Working";};</script>' }),
         action("preview_url", { port: 3000 }),
       ] : [];
-      await route.fulfill({ json: { ok: true, text: turns === 1 ? "Building" : "Built the website.", toolCalls } });
+      assert.match(route.request().headers().accept ?? "", /text\/event-stream/);
+      const result = { ok: true, text: turns === 1 ? "Building" : "Built the website.", toolCalls };
+      if (turns === 1) {
+        await route.fulfill({
+          contentType: "text/event-stream",
+          body: `data: ${JSON.stringify({ type: "heartbeat" })}\n\ndata: ${JSON.stringify({ type: "result", result })}\n\n`,
+        });
+      } else {
+        // Older deployed API and deterministic JSON fixtures remain supported.
+        await route.fulfill({ json: result });
+      }
     });
     await page.goto("/auth");
     await page.locator('[name="email"]').fill(`phase26-${width}@example.com`);

@@ -416,7 +416,7 @@ export async function checkAccountWideWorkersAiQuota(
 
     // If the optional `provider` column migration hasn't been applied, fall back
     // conservatively to ALL usage_records created today UTC (over-counting is safer).
-    if (query.error && /column.*provider|does not exist/i.test(query.error.message ?? "")) {
+    if (query.error && isUsageMetadataColumnMissing(query.error)) {
       source = "supabase-all-usage";
       query = await db
         .from("usage_records")
@@ -477,6 +477,14 @@ export async function checkAccountWideWorkersAiQuota(
  * Persists a usage record with optional `provider` and `model_id` columns,
  * gracefully falling back if the additive migration is not applied yet.
  */
+export function isUsageMetadataColumnMissing(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const message = error.message ?? "";
+  return /\b(?:provider|model_id)\b/i.test(message) &&
+    (error.code === "PGRST204" || error.code === "42703" ||
+      /(?:column.*does not exist|column.*schema cache|schema cache.*column)/i.test(message));
+}
+
 export async function recordUsageRecord(record: {
   user_id: string;
   task_id: string;
@@ -508,11 +516,13 @@ export async function recordUsageRecord(record: {
   if (!first.error) return first;
   if (
     (record.provider || record.model_id) &&
-    /column.*(?:provider|model_id)|does not exist/i.test(first.error.message ?? "")
+    isUsageMetadataColumnMissing(first.error)
   ) {
-    return db.from("usage_records").insert(baseRow);
+    const fallback = await db.from("usage_records").insert(baseRow);
+    if (fallback.error) throw new Problem(503, "Usage recording failed.");
+    return fallback;
   }
-  return first;
+  throw new Problem(503, "Usage recording failed.");
 }
 
 /**
@@ -764,6 +774,7 @@ async function runSingleWorkersAiHop(params: {
   enableThinking: boolean;
   reasoningEffort?: "low" | "medium" | "xhigh";
 }): Promise<SingleHopResult> {
+  params.signal.throwIfAborted();
   const estimatedNeurons = estimateWorkersAiNeurons(
     params.estInputTokens,
     params.maxTokens,
@@ -781,7 +792,7 @@ async function runSingleWorkersAiHop(params: {
   const payload: Record<string, unknown> = {
     messages: params.messages,
     stream: true,
-    max_tokens: params.maxTokens,
+    max_completion_tokens: params.maxTokens,
     chat_template_kwargs: {
       enable_thinking: params.enableThinking,
     },
@@ -799,12 +810,35 @@ async function runSingleWorkersAiHop(params: {
 
   let rawResult: unknown;
   try {
-    rawResult = await params.binding.run(params.modelId, payload, {
+    const pending = params.binding.run(params.modelId, payload, {
       returnRawResponse: false,
     });
+    // The binding need not support AbortSignal. Bound our wait, and cancel any
+    // stream that arrives after a disconnect instead of consuming it.
+    let onAbort: (() => void) | undefined;
+    const abort = new Promise<never>((_, reject) => {
+      onAbort = () => reject(params.signal.reason);
+      if (params.signal.aborted) onAbort();
+      else params.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      rawResult = await Promise.race([pending, abort]);
+      params.signal.throwIfAborted();
+    } catch (err) {
+      if (params.signal.aborted) {
+        void pending.then((late) => {
+          if (isReadableStream(late)) return late.cancel();
+        }).catch(() => undefined);
+      }
+      throw err;
+    } finally {
+      if (onAbort) params.signal.removeEventListener("abort", onAbort);
+    }
   } catch (err) {
-    workersAiQuota.release(reservation.reserved);
+    // An aborted binding call may still have consumed neurons. Keep its
+    // reservation rather than treating unconfirmed usage as zero.
     if (params.signal.aborted) throw params.signal.reason;
+    workersAiQuota.release(reservation.reserved);
 
     const quota = isWorkersAiQuotaError(err);
     if (quota.dailyExhausted) {
@@ -1040,7 +1074,7 @@ async function runSingleWorkersAiHop(params: {
     const actualOut = outputTokens ?? Math.ceil((text.length + reasoning.length) / 3.5);
     const actualIn = inputTokens ?? params.estInputTokens;
     const actualNeurons = estimateWorkersAiNeurons(actualIn, actualOut);
-    workersAiQuota.reconcile(reservation.reserved, actualNeurons);
+    workersAiQuota.reconcile(reservation.reserved, params.signal.aborted ? Math.max(reservation.reserved, actualNeurons) : actualNeurons);
   }
 
   const toolCalls = [...toolCallMap.entries()]

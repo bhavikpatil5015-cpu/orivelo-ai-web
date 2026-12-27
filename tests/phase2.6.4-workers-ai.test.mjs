@@ -34,6 +34,7 @@ import {
   estimateWorkersAiNeurons,
   getWorkersAiDailyNeuronCap,
   isWorkersAiQuotaError,
+  isUsageMetadataColumnMissing,
   runWorkersAiCompletion,
   setWorkersAiBindingForTests,
   stripThinkBlocks,
@@ -251,6 +252,8 @@ test("runWorkersAiCompletion parses native SSE, OpenAI SSE tool_calls, strips <t
         run: async (model, payload) => {
           assert.equal(model, "@cf/qwen/qwen3.8-27b");
           assert.equal(payload.stream, true);
+          assert.ok(payload.max_completion_tokens > 0);
+          assert.equal(payload.max_tokens, undefined);
           assert.equal(payload.chat_template_kwargs.enable_thinking, false);
           return sseStream(
             [
@@ -639,4 +642,28 @@ test("Route Engine automatically falls back from Qwen 4006 exhaustion to Kado Ma
   assert.equal(res.modelUsed.id, "kado");
   assert.equal(res.fallbacksUsed, 1);
   assert.equal(res.result, "kado-fallback-ok");
+});
+
+
+test("usage recording recognizes missing optional metadata columns in PostgREST", () => {
+  assert.equal(isUsageMetadataColumnMissing({ code: "PGRST204", message: "Could not find the 'model_id' column of 'usage_records' in the schema cache" }), true);
+  assert.equal(isUsageMetadataColumnMissing({ code: "42703", message: "column usage_records.provider does not exist" }), true);
+  assert.equal(isUsageMetadataColumnMissing({ code: "PGRST204", message: "Could not find the 'task_id' column of 'usage_records' in the schema cache" }), false);
+  assert.equal(isUsageMetadataColumnMissing({ code: "42501", message: "permission denied for provider" }), false);
+});
+
+
+test("Workers AI binding wait aborts even when the provider never responds", async () => {
+  workersAiQuota.reset();
+  const abort = new AbortController();
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const pending = runWorkersAiCompletion(DEFAULT_WORKERS_AI_MODEL, [{role:"user", content:"Write HTML"}], abort.signal, () => {}, {
+    binding: {run: () => { entered(); return new Promise(() => {}); }},
+  });
+  await started;
+  abort.abort(new Error("test disconnect"));
+  await assert.rejects(pending, /test disconnect/);
+  assert.ok(workersAiQuota.snapshot().usedNeurons > 0);
+  workersAiQuota.reset();
 });
