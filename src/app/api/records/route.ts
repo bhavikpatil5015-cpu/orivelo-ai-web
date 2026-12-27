@@ -99,22 +99,30 @@ export const DELETE = route(async (req) => {
     ] as const) {
       checked(await client.from(table).delete().eq("user_id", id));
     }
-    // Remove cloud Studio projects if present via owner-isolated RPC or direct delete.
+    // Remove cloud Studio projects if present via owner-isolated RPC.
     const studioRows = await client
       .from("studio_projects")
       .select("id,name,revision")
       .eq("owner_id", id);
+    let studioFailed = 0;
     if (!studioRows.error && Array.isArray(studioRows.data)) {
       for (const proj of studioRows.data) {
         const p = proj as { id: string; name: string; revision: number };
-        await client.rpc("studio_push", {
+        const rpc = await client.rpc("studio_push", {
           project_id: p.id,
           title: p.name,
           expected: p.revision,
           changes: {},
           remove_project: true,
         });
+        if (rpc.error) studioFailed += 1;
       }
+    }
+    if (studioFailed > 0) {
+      throw new Problem(
+        503,
+        `Could not remove ${studioFailed} Studio cloud project(s). Please retry.`,
+      );
     }
     return { ok: true, scope: "projects" };
   }

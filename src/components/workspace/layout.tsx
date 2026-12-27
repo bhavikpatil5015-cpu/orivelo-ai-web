@@ -120,10 +120,10 @@ export function Workspace({
   );
 
   const remove = useCallback(
-    (id: string) => {
+    async (id: string) => {
       const selected = state.conversations.find((c) => c.id === id);
       onConversationDeletedLocal(userId, id);
-      update((s) =>
+      await update((s) =>
         JSON.stringify(s.conversations.find((c) => c.id === id)) !==
         JSON.stringify(selected)
           ? s
@@ -138,9 +138,9 @@ export function Workspace({
     [discard, update, setCurrentId, state.conversations, userId],
   );
 
-  function clear() {
+  async function clear() {
     clearAllConversationsLocal(userId);
-    void update((s) =>
+    await update((s) =>
       JSON.stringify([s.conversations, s.tasks]) !==
       JSON.stringify([state.conversations, state.tasks])
         ? s

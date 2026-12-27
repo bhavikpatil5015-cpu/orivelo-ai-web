@@ -459,7 +459,7 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
     !isCodeQuestionOnly &&
     (PROJECT_MOD_PATTERNS.some((p) => p.test(prompt)) ||
       (hasActiveProject &&
-        /\b(?:edit|modify|update|rename|add|remove|fix|check|test|run|patch|replace)\b/i.test(prompt)));
+        /\b(?:edit|modify|update|rename|add|remove|fix|check|test|run|patch|replace|improve|enhance|polish|redesign|upgrade|style|extend|expand|revamp)\b/i.test(prompt)));
   const isMultiStep = MULTI_STEP_PATTERNS.some((p) => p.test(prompt)) || (isSoftwareDev && prompt.length > 260);
 
   if (isSoftwareDev && isMultiStep) {

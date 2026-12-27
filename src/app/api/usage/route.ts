@@ -56,6 +56,45 @@ export const GET = route(async (req) => {
     recentCalls: rows.length,
     reportedTokens,
     account,
+    breakdown: {
+      requests: account
+        ? {
+            used24h: account.dailyUsed,
+            limit24h: account.dailyLimit,
+            resetsAt: account.dailyResetsAt,
+            minuteUsed: account.minuteUsed,
+            minuteLimit: account.minuteLimit,
+            concurrentUsed: account.concurrentUsed,
+            concurrentLimit: account.concurrentLimit,
+            limitScope: account.limitScope ?? "global-default",
+          }
+        : null,
+      iterations:
+        account && typeof account.iterationsDailyUsed === "number"
+          ? {
+              used24h: account.iterationsDailyUsed,
+              limit24h: account.iterationsDailyLimit ?? null,
+              resetsAt: account.iterationsDailyResetsAt ?? null,
+              minuteUsed: account.iterationsMinuteUsed ?? 0,
+              minuteLimit: account.iterationsMinuteLimit ?? null,
+            }
+          : null,
+      tasks:
+        account && typeof account.completed24h === "number"
+          ? {
+              completed24h: account.completed24h,
+              failed24h: account.failed24h ?? 0,
+              cancelled24h: account.cancelled24h ?? 0,
+              staleRunning: account.staleRunning ?? 0,
+            }
+          : null,
+      provider: {
+        callsTotal: totalCalls,
+        calls24h: account?.providerCalls24h ?? null,
+        reportedTokensRecent: reportedTokens,
+        reportedTokens24h: account?.reportedTokens24h ?? null,
+      },
+    },
     workersAi: {
       configured: workersAiBound,
       model: DEFAULT_WORKERS_AI_MODEL,

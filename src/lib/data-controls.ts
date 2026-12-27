@@ -255,15 +255,22 @@ export function clearUserArtifactsLocal(userId: string) {
   removeLocalKey(`orivelo:runtime:${userId}`);
 }
 
-export async function clearUserCacheAndRuntimeLocal(userId: string): Promise<{
+function matchesScopedUserKey(rawKey: string, userId: string, safeUser: string): boolean {
+  return (
+    rawKey === safeUser ||
+    rawKey.startsWith(`${safeUser}__`) ||
+    rawKey.includes(`!${safeUser}__`) ||
+    rawKey.includes(`:${userId}:`) ||
+    rawKey.endsWith(`:${userId}`)
+  );
+}
+
+export async function clearUserLocalCacheLocal(userId: string): Promise<{
   cachesDeleted: boolean;
   idbEntriesRemoved: number;
-  opfsEntriesRemoved: number;
 }> {
   const safeUser = safeScopePrefix(userId);
-
-  // Clear local Linux runtime session state & asset cache (never auth cookies).
-  removeLocalKey(`orivelo:runtime:${userId}`);
+  clearOfflineSnapshot(userId);
   let cachesDeleted = false;
   if (typeof caches !== "undefined" && typeof caches.delete === "function") {
     try {
@@ -272,28 +279,47 @@ export async function clearUserCacheAndRuntimeLocal(userId: string): Promise<{
       cachesDeleted = false;
     }
   }
+  const pkgDel = await deleteIdbRecordsByPredicate(
+    "orivelo-linux-pkg-cache-v1",
+    "packages",
+    (k) => matchesScopedUserKey(k, userId, safeUser),
+  );
+  return { cachesDeleted, idbEntriesRemoved: pkgDel };
+}
 
-  const matchUser = (k: string) =>
-    k === safeUser ||
-    k.startsWith(`${safeUser}__`) ||
-    k.includes(`!${safeUser}__`) ||
-    k.includes(`:${userId}:`) ||
-    k.includes(safeUser);
-
-  const [fsDel, pkgDel, diskDel] = await Promise.all([
+export async function clearUserLinuxRuntimeLocal(userId: string): Promise<{
+  idbEntriesRemoved: number;
+  opfsEntriesRemoved: number;
+}> {
+  const safeUser = safeScopePrefix(userId);
+  removeLocalKey(`orivelo:runtime:${userId}`);
+  const matchUser = (k: string) => matchesScopedUserKey(k, userId, safeUser);
+  const [fsDel, diskDel] = await Promise.all([
     deleteIdbRecordsByPredicate("orivelo-linux-fs-v1", "files", matchUser),
-    deleteIdbRecordsByPredicate("orivelo-linux-pkg-cache-v1", "packages", matchUser),
     deleteIdbRecordsByPredicate("orivelo-alpine-disk-v1", "blocks", matchUser),
   ]);
-
   const opfsEntriesRemoved =
     (await clearUserOpfsScopes("orivelo-linux-v1", safeUser)) +
     (await clearUserOpfsScopes("orivelo-disks-v2", safeUser));
-
   return {
-    cachesDeleted,
-    idbEntriesRemoved: fsDel + pkgDel + diskDel,
+    idbEntriesRemoved: fsDel + diskDel,
     opfsEntriesRemoved,
+  };
+}
+
+export async function clearUserCacheAndRuntimeLocal(userId: string): Promise<{
+  cachesDeleted: boolean;
+  idbEntriesRemoved: number;
+  opfsEntriesRemoved: number;
+}> {
+  const [cacheRes, linuxRes] = await Promise.all([
+    clearUserLocalCacheLocal(userId),
+    clearUserLinuxRuntimeLocal(userId),
+  ]);
+  return {
+    cachesDeleted: cacheRes.cachesDeleted,
+    idbEntriesRemoved: cacheRes.idbEntriesRemoved + linuxRes.idbEntriesRemoved,
+    opfsEntriesRemoved: linuxRes.opfsEntriesRemoved,
   };
 }
 

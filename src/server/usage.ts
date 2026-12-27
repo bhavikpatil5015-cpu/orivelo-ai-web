@@ -11,6 +11,19 @@ export interface AccountQuotaStatus {
   concurrentLimit: number;
   uploadDailyUsed: number;
   uploadDailyLimit: number;
+  iterationsDailyUsed?: number;
+  iterationsDailyLimit?: number;
+  iterationsDailyResetsAt?: string | null;
+  iterationsMinuteUsed?: number;
+  iterationsMinuteLimit?: number;
+  iterationsMinuteResetsAt?: string | null;
+  completed24h?: number;
+  failed24h?: number;
+  cancelled24h?: number;
+  staleRunning?: number;
+  providerCalls24h?: number;
+  reportedTokens24h?: number;
+  limitScope?: "per-user" | "global-default";
 }
 
 export async function getQuotaStatus(id: string): Promise<AccountQuotaStatus | null> {
@@ -30,10 +43,30 @@ export async function getQuotaStatus(id: string): Promise<AccountQuotaStatus | n
       concurrentLimit: typeof d.concurrentLimit === "number" ? d.concurrentLimit : 2,
       uploadDailyUsed: typeof d.uploadDailyUsed === "number" ? d.uploadDailyUsed : 0,
       uploadDailyLimit: typeof d.uploadDailyLimit === "number" ? d.uploadDailyLimit : 30,
+      ...(typeof d.iterationsDailyUsed === "number" ? { iterationsDailyUsed: d.iterationsDailyUsed } : {}),
+      ...(typeof d.iterationsDailyLimit === "number" ? { iterationsDailyLimit: d.iterationsDailyLimit } : {}),
+      ...(d.iterationsDailyResetsAt !== undefined ? { iterationsDailyResetsAt: typeof d.iterationsDailyResetsAt === "string" ? d.iterationsDailyResetsAt : null } : {}),
+      ...(typeof d.iterationsMinuteUsed === "number" ? { iterationsMinuteUsed: d.iterationsMinuteUsed } : {}),
+      ...(typeof d.iterationsMinuteLimit === "number" ? { iterationsMinuteLimit: d.iterationsMinuteLimit } : {}),
+      ...(d.iterationsMinuteResetsAt !== undefined ? { iterationsMinuteResetsAt: typeof d.iterationsMinuteResetsAt === "string" ? d.iterationsMinuteResetsAt : null } : {}),
+      ...(typeof d.completed24h === "number" ? { completed24h: d.completed24h } : {}),
+      ...(typeof d.failed24h === "number" ? { failed24h: d.failed24h } : {}),
+      ...(typeof d.cancelled24h === "number" ? { cancelled24h: d.cancelled24h } : {}),
+      ...(typeof d.staleRunning === "number" ? { staleRunning: d.staleRunning } : {}),
+      ...(typeof d.providerCalls24h === "number" ? { providerCalls24h: d.providerCalls24h } : {}),
+      ...(typeof d.reportedTokens24h === "number" ? { reportedTokens24h: d.reportedTokens24h } : {}),
+      ...(d.limitScope === "per-user" || d.limitScope === "global-default" ? { limitScope: d.limitScope } : {}),
     };
   } catch {
     return null;
   }
+}
+
+function secondsUntilIso(iso: string | null | undefined): number | undefined {
+  if (!iso) return undefined;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return undefined;
+  return Math.max(1, Math.ceil((ts - Date.now()) / 1000));
 }
 
 function formatResetEta(iso: string | null): string {
@@ -49,55 +82,171 @@ function formatResetEta(iso: string | null): string {
   return ` Resets in ${hrs}h${remMins > 0 ? ` ${remMins}m` : ""} (${new Date(ts).toISOString().slice(11, 16)} UTC).`;
 }
 
-export async function reserve(id: string, request: string, kind: string) {
-  const status = checked(
-    await database().rpc("forge_reserve", {
+function isMissingRpcError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  return (
+    error.code === "PGRST202" ||
+    error.code === "42883" ||
+    /function.*does not exist|could not find the function/i.test(error.message ?? "")
+  );
+}
+
+export async function reserve(
+  id: string,
+  request: string,
+  kind: string,
+  options?: { parentTaskId?: string },
+) {
+  const db = database();
+  let rpcRes: { data: unknown; error: { code?: string; message?: string } | null };
+  if (kind === "agent_turn" || options?.parentTaskId) {
+    rpcRes = await db.rpc("forge_reserve_v2", {
       u: id,
       request_id: request,
       operation: kind,
-    }),
-  );
+      parent_id: options?.parentTaskId ?? null,
+    });
+    if (rpcRes.error && isMissingRpcError(rpcRes.error)) {
+      // Backward compatibility when hosted Supabase has not applied Phase 2.7.1 migration yet.
+      rpcRes = await db.rpc("forge_reserve", {
+        u: id,
+        request_id: request,
+        operation: kind === "agent_turn" ? "agent" : kind,
+      });
+    }
+  } else {
+    rpcRes = await db.rpc("forge_reserve", {
+      u: id,
+      request_id: request,
+      operation: kind,
+    });
+  }
+  const status = checked(rpcRes);
   if (status === "duplicate")
-    throw new Problem(409, "This request already ran.");
+    throw new Problem(409, "This request already ran.", { code: "duplicate_request" });
   if (status !== "ok") {
     const quota = await getQuotaStatus(id);
     if (status === "busy") {
       const detail = quota
         ? ` (${quota.concurrentUsed}/${quota.concurrentLimit} active)`
         : "";
-      throw new Problem(429, `Too many active requests${detail}. Wait for the current turn to finish.`);
+      throw new Problem(
+        429,
+        `Too many active requests${detail}. Wait for the current turn to finish.`,
+        { code: "internal_limit", scope: "concurrency", retryAfterSeconds: 5 },
+      );
     }
     if (quota) {
       if (kind === "upload" && quota.uploadDailyUsed >= quota.uploadDailyLimit) {
         throw new Problem(
           429,
           `Daily upload limit reached (${quota.uploadDailyUsed}/${quota.uploadDailyLimit}).${formatResetEta(quota.dailyResetsAt)}`,
+          {
+            code: "internal_limit",
+            scope: "internal_limit",
+            resetsAt: quota.dailyResetsAt ?? undefined,
+            retryAfterSeconds: secondsUntilIso(quota.dailyResetsAt),
+          },
+        );
+      }
+      if (
+        kind === "agent_turn" &&
+        typeof quota.iterationsMinuteUsed === "number" &&
+        typeof quota.iterationsMinuteLimit === "number" &&
+        quota.iterationsMinuteUsed >= quota.iterationsMinuteLimit
+      ) {
+        throw new Problem(
+          429,
+          `Agent iteration burst limit reached (${quota.iterationsMinuteUsed}/${quota.iterationsMinuteLimit} per minute).${formatResetEta(quota.iterationsMinuteResetsAt ?? null)}`,
+          {
+            code: "internal_limit",
+            scope: "burst",
+            resetsAt: quota.iterationsMinuteResetsAt ?? undefined,
+            retryAfterSeconds: secondsUntilIso(quota.iterationsMinuteResetsAt),
+          },
+        );
+      }
+      if (
+        kind === "agent_turn" &&
+        typeof quota.iterationsDailyUsed === "number" &&
+        typeof quota.iterationsDailyLimit === "number" &&
+        quota.iterationsDailyUsed >= quota.iterationsDailyLimit
+      ) {
+        throw new Problem(
+          429,
+          `Daily Agent iteration limit reached (${quota.iterationsDailyUsed}/${quota.iterationsDailyLimit} in the last 24h).${formatResetEta(quota.iterationsDailyResetsAt ?? null)}`,
+          {
+            code: "internal_limit",
+            scope: "internal_limit",
+            resetsAt: quota.iterationsDailyResetsAt ?? undefined,
+            retryAfterSeconds: secondsUntilIso(quota.iterationsDailyResetsAt),
+          },
         );
       }
       if (quota.minuteUsed >= quota.minuteLimit) {
         throw new Problem(
           429,
           `Request burst limit reached (${quota.minuteUsed}/${quota.minuteLimit} per minute).${formatResetEta(quota.minuteResetsAt)}`,
+          {
+            code: "internal_limit",
+            scope: "burst",
+            resetsAt: quota.minuteResetsAt ?? undefined,
+            retryAfterSeconds: secondsUntilIso(quota.minuteResetsAt),
+          },
         );
       }
       if (quota.dailyUsed >= quota.dailyLimit) {
         throw new Problem(
           429,
           `Daily request limit reached (${quota.dailyUsed}/${quota.dailyLimit} in the last 24h).${formatResetEta(quota.dailyResetsAt)}`,
+          {
+            code: "internal_limit",
+            scope: "internal_limit",
+            resetsAt: quota.dailyResetsAt ?? undefined,
+            retryAfterSeconds: secondsUntilIso(quota.dailyResetsAt),
+          },
         );
       }
     }
-    throw new Problem(429, "Usage limit reached. Try again later.");
+    throw new Problem(429, "Internal usage limit reached. Try again later.", {
+      code: "internal_limit",
+      scope: "internal_limit",
+      retryAfterSeconds: 60,
+    });
   }
 }
+
+export async function heartbeatTask(id: string, request: string): Promise<void> {
+  try {
+    await database().rpc("forge_heartbeat", { u: id, request_id: request });
+  } catch {
+    // Best-effort heartbeat keeps long-running tasks from being reaped prematurely.
+  }
+}
+
 export async function finish(id: string, request: string, status: string) {
-  checked(
-    await database()
-      .from("agent_tasks")
-      .update({ status, finished_at: new Date().toISOString() })
-      .eq("user_id", id)
-      .eq("id", request),
-  );
+  const now = new Date().toISOString();
+  const db = database();
+  const res = await db
+    .from("agent_tasks")
+    .update({ status, finished_at: now, updated_at: now })
+    .eq("user_id", id)
+    .eq("id", request);
+  if (
+    res.error &&
+    /\bupdated_at\b/i.test(res.error.message ?? "") &&
+    (res.error.code === "PGRST204" || res.error.code === "42703")
+  ) {
+    checked(
+      await db
+        .from("agent_tasks")
+        .update({ status, finished_at: now })
+        .eq("user_id", id)
+        .eq("id", request),
+    );
+    return;
+  }
+  checked(res);
 }
 
 const SEARCH_HOURLY_PER_USER = 20;

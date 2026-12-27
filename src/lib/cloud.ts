@@ -278,6 +278,16 @@ async function confirmAuthExpired(
   });
 }
 
+async function parseJsonSafe(response: Response): Promise<unknown> {
+  try {
+    const text = await response.text();
+    if (!text) return {};
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
 export async function api(
   user: string,
   path: string,
@@ -287,34 +297,84 @@ export async function api(
   options: ApiOptions = {},
 ) {
   const { redirectOnAuthError = true } = options;
-  let response = await fetch("/api/" + path, {
-    method,
-    cache: "no-store",
-    headers: {
-      "x-forge-user": user,
-      "Content-Type": "application/json",
-      ...headers,
-    },
-    body: data === undefined ? undefined : JSON.stringify(data),
-  });
+  const isIdempotentRead = method.toUpperCase() === "GET" || method.toUpperCase() === "HEAD";
+  const maxAttempts = isIdempotentRead ? 2 : 1;
+  let response: Response | undefined;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      response = await fetch("/api/" + path, {
+        method,
+        cache: "no-store",
+        headers: {
+          "x-forge-user": user,
+          "Content-Type": "application/json",
+          ...headers,
+        },
+        body: data === undefined ? undefined : JSON.stringify(data),
+      });
+      if (
+        isIdempotentRead &&
+        attempt + 1 < maxAttempts &&
+        (response.status === 502 || response.status === 503 || response.status === 504)
+      ) {
+        await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
+        continue;
+      }
+      break;
+    } catch (err) {
+      if (isIdempotentRead && attempt + 1 < maxAttempts && err instanceof TypeError) {
+        await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
+        continue;
+      }
+      throw Object.assign(
+        new Error(
+          err instanceof Error && err.message
+            ? "Network error: unable to reach server."
+            : "Request failed.",
+        ),
+        { cause: err },
+      );
+    }
+  }
+  if (!response) throw new Error("Request failed.");
   if (response.status === 412 && redirectOnAuthError) {
     if (typeof window !== "undefined") window.location.replace("/auth");
   } else if (response.status === 401 && redirectOnAuthError) {
     // Retry once after a short delay in case a concurrent request just rotated the refresh cookie.
-    response = await confirmAuthExpired(user, path, method, data, headers);
+    try {
+      response = await confirmAuthExpired(user, path, method, data, headers);
+    } catch {
+      throw Object.assign(new Error("Network error while verifying session."), {
+        status: 401,
+      });
+    }
     if (
-      (response.status === 401 || response.status === 412) &&
+      (response.status === 412 || response.status === 401) &&
       typeof window !== "undefined"
     ) {
       window.location.replace("/auth");
     }
   }
-  const result = await response.json();
-  if (!response.ok)
-    throw Object.assign(new Error(result.error || "Request failed."), {
-      status: response.status,
-    });
-  return result;
+  const result = await parseJsonSafe(response);
+  const errorObj =
+    result && typeof result === "object" && !Array.isArray(result)
+      ? (result as Record<string, unknown>)
+      : {};
+  if (!response.ok) {
+    const fallbackMsg =
+      response.status === 502 || response.status === 504
+        ? `Service temporarily unavailable (HTTP ${response.status}).`
+        : "Request failed.";
+    throw Object.assign(
+      new Error(typeof errorObj.error === "string" ? errorObj.error : fallbackMsg),
+      {
+        status: response.status,
+        ...(typeof errorObj.code === "string" ? { code: errorObj.code } : {}),
+        ...(typeof errorObj.scope === "string" ? { scope: errorObj.scope } : {}),
+      },
+    );
+  }
+  return result as Awaited<ReturnType<Response["json"]>>;
 }
 type Edit = (state: OriveloState) => OriveloState;
 type Remote = { state: OriveloState; revision: number; imported: boolean };

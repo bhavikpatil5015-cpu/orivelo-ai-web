@@ -95,6 +95,14 @@ export async function complete(
     reasoningEffort?: "low" | "medium" | "xhigh";
     allowContinuation?: boolean;
     actionTurn?: boolean;
+    onUsage?: (usage: {
+      input: number | null;
+      output: number | null;
+      estimatedInput: number;
+      estimatedOutput: number;
+      estimatedNeurons: number;
+      partial: boolean;
+    }) => void;
   },
 ) {
   void userId;

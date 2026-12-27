@@ -53,7 +53,11 @@ export async function generateText(
   const response = await fetch("/api/run", {
     method: "POST",
     signal,
-    headers: { "Content-Type": "application/json", "x-forge-user": user },
+    headers: {
+      "Content-Type": "application/json",
+      "x-forge-user": user,
+      "x-request-id": requestId,
+    },
     body: JSON.stringify({
       ...input,
       request: requestId,
@@ -63,8 +67,26 @@ export async function generateText(
       },
     }),
   });
-  if (!response.ok || !response.body)
-    throw Error((await response.json()).error || "Unable to start generation.");
+  if (!response.ok || !response.body) {
+    let message =
+      response.status === 502 || response.status === 504
+        ? `Service temporarily unavailable (HTTP ${response.status}). Please retry.`
+        : response.status === 429
+          ? "Usage limit reached. Try again later."
+          : `Unable to start generation (HTTP ${response.status}).`;
+    try {
+      const raw = await response.text();
+      if (raw) {
+        const parsed = JSON.parse(raw) as { error?: string };
+        if (typeof parsed?.error === "string" && parsed.error.trim()) {
+          message = parsed.error;
+        }
+      }
+    } catch {
+      // Non-JSON gateway body (e.g. HTML 502/504 page); keep clean status message.
+    }
+    throw Object.assign(new Error(message), { status: response.status });
+  }
   const dedupe = createEventDeduplicator(0);
   let content = "",
     stage = "Starting";
@@ -73,12 +95,18 @@ export async function generateText(
     persistenceMode: "supabase" | "isolate-memory" | undefined;
   const steps: string[] = [];
   for await (const line of events(response.body, signal)) {
-    const event = JSON.parse(line) as RuntimeSSEEvent & {
+    if (!line) continue;
+    let event: RuntimeSSEEvent & {
       site?: string;
       image?: string;
       persistenceMode?: "supabase" | "isolate-memory";
       toolRequest?: unknown;
     };
+    try {
+      event = JSON.parse(line);
+    } catch {
+      throw new Error("Stream received a corrupted event. Retry the request.");
+    }
     if (!dedupe.accept(event)) continue;
     if (event.persistenceMode) persistenceMode = event.persistenceMode;
     options?.onEvent?.(event);
@@ -187,8 +215,19 @@ export function upload(
     signal.addEventListener("abort", abort, { once: true });
     req.upload.onprogress = (e) =>
       progress(Math.round((100 * e.loaded) / file.size));
+    let failureReason = "";
+    req.onerror = () => {
+      failureReason = "Network error during upload.";
+    };
+    req.ontimeout = () => {
+      failureReason = "Upload timed out. Check your connection and retry.";
+    };
     req.onloadend = () => {
       signal.removeEventListener("abort", abort);
+      if (failureReason) {
+        reject(Error(failureReason));
+        return;
+      }
       try {
         const data = JSON.parse(req.responseText);
         if (req.status === 200 && data.id) resolve(data.id);

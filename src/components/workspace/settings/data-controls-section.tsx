@@ -9,6 +9,8 @@ import {
   clearAllConversationsLocal,
   clearUserArtifactsLocal,
   clearUserCacheAndRuntimeLocal,
+  clearUserLinuxRuntimeLocal,
+  clearUserLocalCacheLocal,
   deleteAllUserProjectsLocal,
   onConversationDeletedLocal,
   resetUserPreferencesLocal,
@@ -22,6 +24,7 @@ type ConfirmKind =
   | { type: "all_projects" }
   | { type: "artifacts" }
   | { type: "cache" }
+  | { type: "linux_runtime" }
   | { type: "preferences" }
   | { type: "all_data" };
 
@@ -36,8 +39,8 @@ export function DataControlsSection({
   user: string;
   state: OriveloState;
   update: Update;
-  onDeleteConversation?: (id: string) => void;
-  onClearConversations?: () => void;
+  onDeleteConversation?: (id: string) => void | Promise<void>;
+  onClearConversations?: () => void | Promise<void>;
   onProjectsDeleted?: () => void;
 }) {
   const [confirm, setConfirm] = useState<ConfirmKind>(null);
@@ -60,7 +63,7 @@ export function DataControlsSection({
         const id = confirm.conversation.id;
         onConversationDeletedLocal(user, id);
         if (onDeleteConversation) {
-          onDeleteConversation(id);
+          await onDeleteConversation(id);
         } else {
           await update((s) => ({
             ...s,
@@ -71,7 +74,7 @@ export function DataControlsSection({
       } else if (confirm.type === "all_chats") {
         clearAllConversationsLocal(user);
         if (onClearConversations) {
-          onClearConversations();
+          await onClearConversations();
         } else {
           await update((s) => ({ ...s, conversations: [], tasks: [] }));
         }
@@ -102,10 +105,16 @@ export function DataControlsSection({
         }));
         setStatus({ kind: "ok", text: "Generated artifacts and execution history cleared. AI usage quotas are unchanged." });
       } else if (confirm.type === "cache") {
-        const result = await clearUserCacheAndRuntimeLocal(user);
+        const result = await clearUserLocalCacheLocal(user);
         setStatus({
           kind: "ok",
-          text: `Local cache & runtime data cleared (${result.idbEntriesRemoved} IndexedDB, ${result.opfsEntriesRemoved} OPFS entries).`,
+          text: `Local cache cleared (${result.cachesDeleted ? "asset cache removed" : "no asset cache"} · ${result.idbEntriesRemoved} package cache entries).`,
+        });
+      } else if (confirm.type === "linux_runtime") {
+        const result = await clearUserLinuxRuntimeLocal(user);
+        setStatus({
+          kind: "ok",
+          text: `Linux runtime data cleared (${result.idbEntriesRemoved} IndexedDB, ${result.opfsEntriesRemoved} OPFS entries).`,
         });
       } else if (confirm.type === "preferences") {
         resetUserPreferencesLocal(user);
@@ -203,10 +212,12 @@ export function DataControlsSection({
                     : confirm.type === "artifacts"
                       ? "Clear generated artifacts and execution history?"
                       : confirm.type === "cache"
-                        ? "Clear local cache and runtime data?"
-                        : confirm.type === "preferences"
-                          ? "Reset application preferences?"
-                          : "Clear all application data?"}
+                        ? "Clear local cache?"
+                        : confirm.type === "linux_runtime"
+                          ? "Clear Linux runtime data?"
+                          : confirm.type === "preferences"
+                            ? "Reset application preferences?"
+                            : "Clear all application data?"}
             </strong>
           </div>
           <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
@@ -341,8 +352,8 @@ export function DataControlsSection({
 
         <div className="settings-row">
           <div className="settings-row-info">
-            <strong>Clear local cache &amp; runtime data</strong>
-            <span>Clears Linux asset cache, IndexedDB, and OPFS runtime files scoped to this account.</span>
+            <strong>Clear local cache</strong>
+            <span>Clears offline sync snapshot, Linux asset cache, and package download cache for this account.</span>
           </div>
           <Button
             variant="outline"
@@ -351,6 +362,21 @@ export function DataControlsSection({
             onClick={() => openConfirm({ type: "cache" })}
           >
             <HardDrive size={13} /> Clear cache
+          </Button>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <strong>Clear Linux runtime data</strong>
+            <span>Removes browser Linux filesystem, Alpine disk blocks, OPFS snapshots, and session state for this account.</span>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => openConfirm({ type: "linux_runtime" })}
+          >
+            <HardDrive size={13} /> Clear Linux
           </Button>
         </div>
 

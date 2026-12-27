@@ -120,6 +120,37 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function findMissingLinkedHtmlPages(files: Map<string, string>): string[] {
+  const missing = new Set<string>();
+  const hrefRe = /\bhref\s*=\s*["']([^"'#?]+\.html)["']/gi;
+  for (const [path, content] of files.entries()) {
+    if (!/\.html$/i.test(path)) continue;
+    let m: RegExpExecArray | null;
+    while ((m = hrefRe.exec(content)) !== null) {
+      const raw = m[1].trim();
+      if (/^(?:https?:|data:|mailto:|javascript:)/i.test(raw)) continue;
+      const clean = raw.replace(/^\.\//, "").replace(/^\//, "");
+      if (clean && !files.has(clean)) missing.add(clean);
+    }
+  }
+  return Array.from(missing);
+}
+
 export async function runLinuxChatAgent(
   options: RunLinuxChatAgentOptions,
 ): Promise<RunLinuxChatAgentResult> {
@@ -393,10 +424,15 @@ export async function runLinuxChatAgent(
       toolCalls?: ToolCallMsg[];
       actionErrors?: string[];
     } | undefined;
+    const turnId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `00000000-0000-4000-8000-${String(Date.now()).slice(-12).padStart(12, "0")}`;
     const turnPayload = JSON.stringify({
       action: "sandbox_model_turn",
       runtimeTarget: "linux",
       sessionId: options.sessionId,
+      turnId,
       prompt: options.prompt,
       messages: requestMessages,
       timezone:
@@ -405,7 +441,7 @@ export async function runLinuxChatAgent(
           : undefined,
       ...(options.model ? { model: options.model } : {}),
     });
-    const maxFetchAttempts = 2;
+    const maxFetchAttempts = 3;
     for (let attempt = 0; attempt < maxFetchAttempts; attempt++) {
       try {
         const turnRes = await fetchFn("/api/runtime", {
@@ -414,6 +450,7 @@ export async function runLinuxChatAgent(
             "Content-Type": "application/json",
             Accept: MODEL_TURN_STREAM,
             "x-forge-user": options.userId,
+            "x-request-id": turnId,
           },
           body: turnPayload,
           signal: turnSignal,
@@ -422,8 +459,8 @@ export async function runLinuxChatAgent(
           attempt + 1 < maxFetchAttempts &&
           (turnRes.status === 502 || turnRes.status === 503 || turnRes.status === 504)
         ) {
-          emit("Retrying model connection…");
-          await new Promise((r) => setTimeout(r, 1200));
+          emit(`Retrying model connection (${attempt + 1}/${maxFetchAttempts - 1})…`);
+          await abortableDelay(800 * Math.pow(2, attempt), turnSignal);
           continue;
         }
         let waitingShown = false;
@@ -441,8 +478,8 @@ export async function runLinuxChatAgent(
           err instanceof TypeError &&
           !turnSignal.aborted
         ) {
-          emit("Reconnecting to model runtime…");
-          await new Promise((r) => setTimeout(r, 1200));
+          emit(`Reconnecting to model runtime (${attempt + 1}/${maxFetchAttempts - 1})…`);
+          await abortableDelay(800 * Math.pow(2, attempt), turnSignal);
           continue;
         }
         if (turnSignal.aborted) {
@@ -864,6 +901,8 @@ export async function runLinuxChatAgent(
         try {
           const check = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
           if (check.missing.length) toolResults.push(`Required local preview assets are missing: ${check.missing.join(", ")}. Write each missing file now, one complete write_file action per turn. Do not summarize until all are written.`);
+          const missingPages = findMissingLinkedHtmlPages(fileContents);
+          if (missingPages.length) toolResults.push(`Linked HTML page(s) are missing: ${missingPages.join(", ")}. Create each linked page with write_file before summarizing.`);
         } catch { /* Full validation will report the error before marking preview ready. */ }
       }
       messages.push({

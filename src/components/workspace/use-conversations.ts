@@ -538,10 +538,19 @@ export function useConversations(
     ],
   );
   const submitting = useRef(false);
+  const lastSubmissionRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
   function handleSend(text = draft.text) {
     const content = text.trim();
     if (!content || submitting.current) return;
     if (current && busy.has(current.id)) return;
+    const submissionSig = `${current?.id ?? "new"}:${content}:${draft.files.map((f) => f.name).join(",")}`;
+    const nowMs = Date.now();
+    if (
+      lastSubmissionRef.current.key === submissionSig &&
+      nowMs - lastSubmissionRef.current.at < 1500
+    ) {
+      return;
+    }
     if (content.length > 12000 || draft.files.length > 3)
       return flash("Use at most 12,000 characters and three attachments.");
     if (
@@ -555,6 +564,7 @@ export function useConversations(
       return flash(
         "Choose nonempty TXT, MD or CSV files with simple names up to 64 KiB.",
       );
+    lastSubmissionRef.current = { key: submissionSig, at: nowMs };
     const lastMessage = current?.messages.at(-1);
     const sameAttachmentNames =
       (lastMessage?.attachments ?? []).join(",") ===

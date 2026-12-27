@@ -47,8 +47,8 @@ export function Modules({
   view: View;
   state: OriveloState;
   update: Update;
-  clear: () => void;
-  onDeleteConversation?: (id: string) => void;
+  clear: () => void | Promise<void>;
+  onDeleteConversation?: (id: string) => void | Promise<void>;
   user: string;
   isAdmin: boolean;
   importLegacy: () => Promise<void>;

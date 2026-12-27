@@ -18,6 +18,18 @@ interface UsagePayload {
     minuteResetsAt: string | null;
     concurrentUsed: number;
     concurrentLimit: number;
+    iterationsDailyUsed?: number;
+    iterationsDailyLimit?: number;
+    iterationsDailyResetsAt?: string | null;
+    iterationsMinuteUsed?: number;
+    iterationsMinuteLimit?: number;
+    completed24h?: number;
+    failed24h?: number;
+    cancelled24h?: number;
+    staleRunning?: number;
+    providerCalls24h?: number;
+    reportedTokens24h?: number;
+    limitScope?: "per-user" | "global-default";
   } | null;
   workersAi?: {
     configured: boolean;
@@ -100,10 +112,10 @@ export function UsageSection({ usage, userId }: { usage: string; userId?: string
 
       <div className="settings-row">
         <div className="settings-row-info">
-          <strong>Recent completed calls</strong>
+          <strong>Provider calls &amp; tokens</strong>
           <span>
             {data
-              ? `${data.calls} total call${data.calls === 1 ? "" : "s"} · ${data.reportedTokens} reported tokens (last ${data.recentCalls})`
+              ? `${data.calls} total call${data.calls === 1 ? "" : "s"}${typeof acct?.providerCalls24h === "number" ? ` (${acct.providerCalls24h} in 24h)` : ""} · ${typeof acct?.reportedTokens24h === "number" ? acct.reportedTokens24h : data.reportedTokens} reported tokens`
               : usage}
           </span>
         </div>
@@ -114,21 +126,51 @@ export function UsageSection({ usage, userId }: { usage: string; userId?: string
         <>
           <div className="settings-row">
             <div className="settings-row-info">
-              <strong>Account 24h requests</strong>
+              <strong>User requests (24h)</strong>
               <span>
                 {acct.dailyUsed} / {acct.dailyLimit} used
                 {acct.dailyResetsAt ? ` · resets ${formatReset(acct.dailyResetsAt)}` : " · rolling 24h window"}
+                {acct.limitScope === "per-user" ? " · custom limit" : ""}
               </span>
             </div>
             <span className="pill">
-              {acct.dailyUsed >= acct.dailyLimit ? "Limited" : "Active"}
+              {acct.dailyUsed >= acct.dailyLimit ? "Internal limit" : "Active"}
             </span>
           </div>
+          {typeof acct.iterationsDailyUsed === "number" &&
+            typeof acct.iterationsDailyLimit === "number" && (
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <strong>Agent iterations (24h)</strong>
+                  <span>
+                    {acct.iterationsDailyUsed} / {acct.iterationsDailyLimit} used
+                    {typeof acct.iterationsMinuteUsed === "number" &&
+                    typeof acct.iterationsMinuteLimit === "number"
+                      ? ` · ${acct.iterationsMinuteUsed} / ${acct.iterationsMinuteLimit} per min`
+                      : ""}
+                  </span>
+                </div>
+                <span className="pill">Separated</span>
+              </div>
+            )}
+          {typeof acct.completed24h === "number" && (
+            <div className="settings-row">
+              <div className="settings-row-info">
+                <strong>Task lifecycle (24h)</strong>
+                <span>
+                  {acct.completed24h} completed · {acct.failed24h ?? 0} failed ·{" "}
+                  {acct.cancelled24h ?? 0} cancelled
+                  {acct.staleRunning ? ` · ${acct.staleRunning} stale pending reap` : ""}
+                </span>
+              </div>
+              <span className="pill">Tracked</span>
+            </div>
+          )}
           <div className="settings-row">
             <div className="settings-row-info">
               <strong>Rate &amp; concurrency</strong>
               <span>
-                {acct.minuteUsed} / {acct.minuteLimit} per min · {acct.concurrentUsed} / {acct.concurrentLimit} active
+                {acct.minuteUsed} / {acct.minuteLimit} req/min · {acct.concurrentUsed} / {acct.concurrentLimit} active
               </span>
             </div>
             <span className="pill">Protected</span>
@@ -147,7 +189,7 @@ export function UsageSection({ usage, userId }: { usage: string; userId?: string
           </div>
           <span className="pill">
             {w.remainingNeurons <= 0 || w.requestCount >= w.maxDailyRequests
-              ? "Cap reached"
+              ? "Provider limit"
               : w.verified
                 ? "Verified"
                 : "Guarded"}
