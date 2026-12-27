@@ -59,8 +59,9 @@ const TEST_CATALOG = [
 test("Composer UI removes both Auto dropdowns and renders single Route control with SVG icon", () => {
   const composer = readFileSync("src/components/workspace/composer.tsx", "utf8");
   assert.ok(!composer.includes("Workspace mode"));
-  assert.ok(!composer.includes("<ModelPickerButton"));
-  assert.ok(composer.includes("RouteIcon"));
+  assert.equal(composer.match(/<ModelPickerButton\b/g)?.length, 1);
+  const picker = readFileSync("src/components/workspace/model-picker.tsx", "utf8");
+  assert.ok(picker.includes("RouteIcon"));
   assert.ok(composer.includes("Route"));
 });
 
