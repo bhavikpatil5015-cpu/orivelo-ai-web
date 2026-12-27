@@ -21,6 +21,8 @@ import {
   type TestsArtifact,
 } from "./artifacts.ts";
 import { loadProjects } from "./dev-workspace.ts";
+import { buildLivePreview } from "./preview.ts";
+import { getSharedSandboxFilesystem } from "./sandbox/filesystem.ts";
 import {
   isDestructiveCommand,
   syncCloudFilesToLocalProject,
@@ -31,7 +33,7 @@ import {
   markSelfHealRetest,
   recordFailureAndCheckLoop,
 } from "./engine/self-heal.ts";
-import { LINUX_TOOL_NAMES, type LinuxToolName } from "./linux-actions.ts";
+import { LINUX_TOOL_NAMES, linuxToolSchemas, type LinuxToolName } from "./linux-actions.ts";
 import { selectAdaptiveRuntime } from "./linux-engine/adaptive-runtime.ts";
 import { detectMissingDependenciesFromOutput } from "./linux-engine/dependency-resolver.ts";
 import { getOrCreateLinuxRuntime } from "./linux-engine/runtime.ts";
@@ -216,6 +218,7 @@ export async function runLinuxChatAgent(
     files: existingFiles,
     existingSnapshot: rt.getSnapshot(),
   });
+  let guestActive = schedule.analysis.needsLinux || schedule.reuseExistingSession;
   const autoInstalledAlpine = new Set<string>();
   const analysisDetail = `${schedule.analysis.projectKind} · ${schedule.target}${
     schedule.analysis.requiredAlpinePackages.length
@@ -241,7 +244,7 @@ export async function runLinuxChatAgent(
   };
 
   try {
-    await ensureReady();
+    if (guestActive) await ensureReady();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     setStep("workspace", "failed", msg.slice(0, 120));
@@ -254,9 +257,31 @@ export async function runLinuxChatAgent(
   setStep(
     "workspace",
     "done",
-    `${schedule.target} ready (${warmLabel} · ${snap.metrics.allocatedMemoryMb} MB · ${snap.storageBackend})`,
+    guestActive ? `${schedule.target} ready (${warmLabel} · ${snap.metrics.allocatedMemoryMb} MB · ${snap.storageBackend})` : `${schedule.target} · Linux not started`,
   );
-  emit("Orivelo Linux ready");
+  emit(guestActive ? "Orivelo Linux ready" : "Lightweight workspace ready");
+
+  // Promote only on a real shell/dependency request; hydrate the latest IDE files.
+  const activateGuest = async () => {
+    await ensureReady();
+    if (!guestActive) {
+      const entries = Array.from(fileContents, ([path, content]) => ({ path, content }));
+      if (entries.length) {
+        const sync = await rt.syncFilesToGuest(entries);
+        if (!sync.ok) throw new Error(sync.error ?? "Could not synchronize lightweight workspace to Linux.");
+      }
+      guestActive = true;
+      emit("Orivelo Linux ready");
+    }
+  };
+  const syncWrite = async (path: string, content: string) => {
+    if (getSharedSandboxFilesystem(options.userId).getUnsavedPaths(projectId).has(path)) {
+      return { ok: false, synced: [], error: "Unsaved IDE edit: save or reconcile before applying this change." };
+    }
+    if (guestActive) return rt.syncFilesToGuest([{ path, content }]);
+    const result = syncCloudFilesToLocalProject(options.userId, projectId, options.prompt.slice(0, 48) || "Orivelo Project", [{ path, content }]);
+    return { ok: !result.skipped.includes(path), synced: result.synced, error: result.skipped.includes(path) ? "IDE file could not be saved" : undefined };
+  };
 
   // Prepare detected Alpine toolchains upfront only when genuinely required.
   if (schedule.analysis.needsAlpine && schedule.analysis.resolvedInstallOrder.length > 0) {
@@ -290,15 +315,15 @@ export async function runLinuxChatAgent(
   const messages: AgentTurnMessage[] = [
     {
       role: "user",
-      content: `${options.prompt}${existingContextNote}`,
+      content: `${options.prompt}${existingContextNote}${guestActive ? "" : "\nRuntime selected: lightweight workspace. For static HTML projects, write files and call preview_url to compile and check local assets. Do not request shell commands or install dependencies unless the task actually requires them; browser preview validation does not execute JavaScript tests."}`,
     },
   ];
 
   const getMissingPhases = (): string[] => {
     const missing: string[] = [];
     if (changedFiles.size === 0) missing.push("write_file (create or update project files)");
-    if (commandsExecuted === 0) missing.push("exec (verify files in /workspace)");
-    if (!previewReady && fileContents.has("index.html")) {
+    if (commandsExecuted === 0 && (guestActive || !previewReady)) missing.push(guestActive || !fileContents.has("index.html") ? "exec (verify files in /workspace)" : "preview_url (validate static preview and local assets)");
+    if (!previewReady && guestActive && fileContents.has("index.html")) {
       missing.push("preview_url (prepare IDE preview)");
     }
     return missing;
@@ -382,8 +407,6 @@ export async function runLinuxChatAgent(
     const toolResults: string[] = [];
     for (const call of toolCalls) {
       options.signal.throwIfAborted();
-      await ensureReady();
-
       const toolName = call.function?.name as LinuxToolName;
       if (!LINUX_TOOL_NAMES.includes(toolName)) {
         toolResults.push(`ERROR (${call.function?.name}): Unsupported Linux tool.`);
@@ -392,7 +415,9 @@ export async function runLinuxChatAgent(
 
       let parsedInput: Record<string, unknown> = {};
       try {
-        parsedInput = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
+        const validated = linuxToolSchemas[toolName].safeParse(JSON.parse(call.function.arguments || "{}"));
+        if (!validated.success) throw new Error("Arguments did not match the tool schema");
+        parsedInput = validated.data as Record<string, unknown>;
       } catch (err) {
         toolResults.push(
           `ERROR (${toolName}): Invalid JSON arguments (${err instanceof Error ? err.message : "parse error"}).`,
@@ -417,17 +442,21 @@ export async function runLinuxChatAgent(
         }
       }
 
+      if (guestActive || ["delete_file", "exec", "install_deps", "run_tests"].includes(toolName) || (toolName === "start_dev_server" && parsedInput.command)) {
+        await activateGuest();
+      }
       if (toolName === "write_file") {
         setStep("files", "running");
         const path = String(parsedInput.path ?? "");
         const content = String(parsedInput.content ?? "");
         emit(`Writing ${path}`);
-        const sync = await rt.syncFilesToGuest([{ path, content }]);
+        const sync = await syncWrite(path, content);
         if (sync.ok || sync.synced.includes(path)) {
+          previewReady = false;
           changedFiles.add(path);
           fileContents.set(path, content);
           if (path === "package.json") hasPackageJson = true;
-          syncCloudFilesToLocalProject(
+          if (guestActive) syncCloudFilesToLocalProject(
             options.userId,
             projectId,
             options.prompt.slice(0, 48) || "Orivelo Project",
@@ -448,7 +477,7 @@ export async function runLinuxChatAgent(
         const after = String(parsedInput.after ?? "");
         emit(`Patching ${path}`);
         let current = fileContents.get(path);
-        if (current === undefined) {
+        if (current === undefined && guestActive) {
           const readRes = await rt.readFileFromGuest(path);
           if (readRes.ok && typeof readRes.content === "string") {
             current = readRes.content;
@@ -464,11 +493,12 @@ export async function runLinuxChatAgent(
           continue;
         }
         const updated = current.slice(0, idx) + after + current.slice(idx + before.length);
-        const sync = await rt.syncFilesToGuest([{ path, content: updated }]);
+        const sync = await syncWrite(path, updated);
         if (sync.ok || sync.synced.includes(path)) {
+          previewReady = false;
           changedFiles.add(path);
           fileContents.set(path, updated);
-          syncCloudFilesToLocalProject(
+          if (guestActive) syncCloudFilesToLocalProject(
             options.userId,
             projectId,
             options.prompt.slice(0, 48) || "Orivelo Project",
@@ -494,7 +524,8 @@ export async function runLinuxChatAgent(
         }
       } else if (toolName === "read_file") {
         const path = String(parsedInput.path ?? "");
-        const readRes = await rt.readFileFromGuest(path);
+        const localContent = fileContents.get(path);
+        const readRes = guestActive ? await rt.readFileFromGuest(path) : { ok: localContent !== undefined, content: localContent, error: "File not found" };
         if (readRes.ok && typeof readRes.content === "string") {
           fileContents.set(path, readRes.content);
           toolResults.push(`[read_file] OK ${path}:\n${readRes.content.slice(0, 3000)}`);
@@ -502,6 +533,10 @@ export async function runLinuxChatAgent(
           toolResults.push(`[read_file] ERROR: ${readRes.error ?? "File not found"}`);
         }
       } else if (toolName === "list_files") {
+        if (!guestActive) {
+          toolResults.push(`[list_files] OK\n${Array.from(fileContents.keys()).sort().join("\n").slice(0, 2000)}`);
+          continue;
+        }
         const listRes = await rt.exec("find /workspace -maxdepth 3 -type f | sort", {
           approved: true,
           signal: options.signal,
@@ -689,6 +724,20 @@ export async function runLinuxChatAgent(
       } else if (toolName === "start_dev_server" || toolName === "preview_url") {
         setStep("preview", "running");
         if (fileContents.has("index.html")) {
+          if (!guestActive) {
+            try {
+              const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
+              if (result.missing.length) throw new Error(`Missing preview assets: ${result.missing.join(", ")}`);
+              setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
+            } catch (err) {
+              previewReady = false;
+              const message = err instanceof Error ? err.message : "Preview compilation failed";
+              setStep("preview", "failed", message);
+              emit("Preview validation failed");
+              toolResults.push(`[${toolName}] ERROR: ${message}`);
+              continue;
+            }
+          }
           previewReady = true;
           setStep("preview", "done", "Ready in IDE Preview");
           emit("IDE preview ready");
@@ -703,6 +752,7 @@ export async function runLinuxChatAgent(
         }
       }
 
+      emit(`Completed action: ${toolName}`);
       if (errorRetriesUsed > maxErrorRetries) {
         throw new Error(
           `Execution stopped after ${maxErrorRetries} recovery attempts. Review the terminal logs above for the failing command.`,
@@ -728,7 +778,7 @@ export async function runLinuxChatAgent(
         : `No project files were created inside Orivelo Linux.${errDetail}`,
     );
   }
-  if (commandsExecuted === 0) {
+  if (commandsExecuted === 0 && (guestActive || !previewReady)) {
     throw new Error(
       "Files were created, but no verification commands were executed in Orivelo Linux. Refusing to report success.",
     );
@@ -829,10 +879,10 @@ export async function runLinuxChatAgent(
 
   const summary =
     lastText ||
-    `Updated ${changedFiles.size} file(s) in Orivelo Linux (/workspace) and synced to Orivelo IDE.`;
+    `Updated ${changedFiles.size} file(s) in ${guestActive ? "Orivelo Linux (/workspace) and synced to" : ""} Orivelo IDE.`;
 
   return {
-    text: summary,
+    text: guestActive ? summary : `${summary}\n\nStatic preview compiled and local assets checked without starting Linux. JavaScript behavior has not been tested.`,
     projectId,
     previewUrl,
     modelUsed: lastModelUsed,

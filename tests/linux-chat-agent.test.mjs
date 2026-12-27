@@ -144,3 +144,59 @@ test("runLinuxChatAgent drives file write, patch, exec, and preview against Oriv
   assert.ok(res.artifacts.some((a) => a.kind === "terminal"));
   assert.ok(progressStages.includes("Orivelo Linux ready"));
 });
+
+test("cold static website compiles its preview without Linux boot or guest calls", async () => {
+  let turns = 0;
+  const never = async () => { throw new Error("Unexpected Linux operation"); };
+  const runtime = {
+    getSnapshot: () => ({ state: "uninitialized", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: never, exec: never, syncFilesToGuest: never, readFileFromGuest: never,
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  const fetchImpl = async () => {
+    turns++;
+    return new Response(JSON.stringify({ ok: true, text: turns === 1 ? "" : "Preview prepared.", toolCalls: turns === 1 ? [
+      action("write_file", { path: "index.html", content: "<h1>Hello</h1>" }),
+      action("preview_url", { port: 3000 }),
+    ] : [] }), { status: 200 });
+  };
+  const result = await runLinuxChatAgent({
+    userId: "static-test", conversationId: "static-test", sessionId: "00000000-0000-4000-8000-000000000002",
+    prompt: "Build a static HTML website", signal: new AbortController().signal,
+    onProgress: () => {}, fetchImpl, runtimeOverride: runtime,
+  });
+  assert.equal(result.commandsExecuted, 0);
+  assert.ok(result.artifacts.some((a) => a.kind === "preview" && a.status === "ready"));
+  assert.match(result.text, /without starting Linux/);
+});
+
+test("cold lightweight workspace promotes only when a genuine command is requested", async () => {
+  let state = "uninitialized", boots = 0, turns = 0;
+  const guestFiles = new Map();
+  const runtime = {
+    getSnapshot: () => ({ state, storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => { boots++; state = "ready"; return { ok: true }; },
+    syncFilesToGuest: async (entries) => {
+      entries.forEach(({ path, content }) => guestFiles.set(path, content));
+      return { ok: true, synced: entries.map(({ path }) => path), skipped: [] };
+    },
+    exec: async () => ({ ok: true, exitCode: 0, stdout: "index.html", stderr: "", durationMs: 1 }),
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  const result = await runLinuxChatAgent({
+    userId: "promote-test", conversationId: "promote", sessionId: "00000000-0000-4000-8000-000000000003",
+    prompt: "Build a static HTML website", signal: new AbortController().signal, runtimeOverride: runtime,
+    onProgress: () => {}, fetchImpl: async () => {
+      turns++;
+      if (turns === 1) assert.equal(boots, 0);
+      return new Response(JSON.stringify({ ok: true, text: "Done.", toolCalls: turns === 1 ? [
+        action("write_file", { path: "index.html", content: "<h1>Promote</h1>" }),
+        action("exec", { command: "ls /workspace" }),
+        action("preview_url", { port: 3000 }),
+      ] : [] }));
+    },
+  });
+  assert.equal(boots, 1);
+  assert.equal(guestFiles.get("index.html"), "<h1>Promote</h1>");
+  assert.equal(result.commandsExecuted, 1);
+});

@@ -185,6 +185,12 @@ try {
     await nav(p, "First plan");
     assert.equal(await input(p).inputValue(), "draft A");
     assert.equal(await p.locator(".attachment").textContent(), "note.txt");
+    await nav(p, BRAND.products.studio);
+    await button(p, "Back to Chat").waitFor();
+    assert.equal(await p.locator(".workspace-nav-shell").count(), 0);
+    await button(p, "Back to Chat").click();
+    await input(p).waitFor();
+    assert.equal(await input(p).inputValue(), "draft A");
     await check(p);
     // Standalone tool pages must no longer appear in primary navigation.
     assert.equal(await p.getByTitle("Dev Team", { exact: true }).count(), 0);

@@ -247,6 +247,10 @@ export class SandboxFilesystem {
     this.unsavedPaths.set(projectId, new Set(paths));
   }
 
+  getUnsavedPaths(projectId: string): ReadonlySet<string> {
+    return new Set(this.unsavedPaths.get(projectId) ?? []);
+  }
+
   subscribe(listener: FilesystemChangeListener): () => void {
     this.listeners.add(listener);
     return () => {

@@ -119,7 +119,7 @@ export function syncCloudFilesToLocalProject(
 
   const fs = getSharedSandboxFilesystem(userId);
   const storageKey = `forge:dev-projects:${userId}`;
-  const unsaved = options?.unsavedPaths ?? new Set<string>();
+  const unsaved = new Set([...fs.getUnsavedPaths(projectId), ...(options?.unsavedPaths ?? [])]);
   const now = Date.now();
 
   // Read existing projects from localStorage when available so we never
@@ -197,7 +197,9 @@ export function syncCloudFilesToLocalProject(
     : existingProjects.map((p) => (p.id === projectId ? updatedProject : p));
 
   if (typeof localStorage !== "undefined") {
-    saveProjects(storageKey, nextProjects);
+    if (!saveProjects(storageKey, nextProjects)) {
+      return { synced: [], skipped: [...skipped, ...synced], projectId };
+    }
   }
   fs.syncFromStorage();
 

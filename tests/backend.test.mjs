@@ -175,6 +175,14 @@ test("mock provider SSE handles split UTF-8, metering, missing completion and ra
     output: 1,
   });
   assert.deepEqual(chunks, ["λ"]);
+  fetch.mock.mockImplementation(async () => new Response(
+    'data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}\n\n',
+  ));
+  assert.equal((await complete([], signal, () => {})).text, "finished");
+  fetch.mock.mockImplementation(async () => new Response(
+    'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+  ));
+  await assert.rejects(complete([], signal, () => {}), /stopped before completing/);
   fetch.mock.mockImplementation(async () => new Response("data: {}\n"));
   await assert.rejects(
     complete([], signal, () => {}),

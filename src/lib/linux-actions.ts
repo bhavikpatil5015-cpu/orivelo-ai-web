@@ -207,7 +207,7 @@ To build, modify, test, or preview a project, emit one or more <orivelo_action> 
 
 Rules:
 1. NEVER paste full code only in markdown when asked to build or edit an app — ALWAYS emit <orivelo_action> blocks to create/edit real files in /workspace.
-2. For static HTML/CSS/JS websites, create index.html, styles.css, and app.js, run a real verification via exec, and call preview_url so the user can open the live IDE preview.
+2. For static HTML/CSS/JS websites, create the needed files and call preview_url to compile and validate local references in the lightweight workspace. Use exec only for genuine shell/build/test requirements; do not boot Linux just to list files. Never claim browser behavior was tested by preview compilation.
 3. For Alpine packages, use install_deps with plain Alpine package names (e.g. bash, nodejs, npm, python3, py3-pip, git). Inside Alpine, run commands with "alpine run <command>".
 4. There is NO external cloud sandbox or remote preview URL. Never fabricate external URLs or fake command output.
 5. Wait for [TOOL_RESULTS] after emitting actions, fix any errors if a command fails, and only summarize after files and verification succeed.`;

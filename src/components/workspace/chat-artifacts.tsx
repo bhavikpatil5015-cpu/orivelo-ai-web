@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useMemo } from "react";
+import dynamic from "next/dynamic";
 import {
   CheckCircle2,
   XCircle,
@@ -37,6 +38,8 @@ import {
   startLocalLinuxRuntime,
   stopLocalLinuxRuntime,
 } from "@/lib/linux-chat-agent";
+
+const SitePreview = dynamic(() => import("./site-preview"), { ssr: false });
 
 function StepIcon({ status }: { status: ExecutionTimelineStep["status"] }) {
   switch (status) {
@@ -411,6 +414,10 @@ export function ChatArtifactsPanel({
               sandbox="allow-scripts allow-same-origin allow-forms"
               referrerPolicy="no-referrer"
             />
+          ) : previewStatus === "ready" && filesArt?.files.some((f) => /(^|\/)index\.html$/i.test(f.path)) ? (
+            <SitePreview files={filesArt.files.map((f) => ({
+              path: f.path, content: f.content, updatedAt: filesArt.updatedAt,
+            }))} />
           ) : (
             <div className="cloud-preview-empty">
               <p className="cloud-preview-empty-title">

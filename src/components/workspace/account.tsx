@@ -32,6 +32,7 @@ import { History, Pages } from "./projects";
 import { IntelligenceSection } from "./settings/intelligence-section";
 import { AboutSection } from "./settings/about-section";
 import { ProfileSection } from "./settings/profile-section";
+import { DiagnosticsSection } from "./settings/diagnostics-section";
 import { UsageSection } from "./settings/usage-section";
 import { IntegrationsSection } from "./settings/integrations-section";
 import type { OriveloState, Update } from "@/lib/workspace";
@@ -116,6 +117,7 @@ type Category =
   | "intelligence"
   | "integrations"
   | "usage"
+  | "diagnostics"
   | "development"
   | "privacy"
   | "security"
@@ -128,6 +130,7 @@ const categories: { id: Category; label: string; icon: typeof User }[] = [
   { id: "intelligence", label: "Intelligence", icon: BrainCircuit },
   { id: "integrations", label: "Integrations", icon: Plug },
   { id: "usage", label: "Usage", icon: Activity },
+  { id: "diagnostics", label: "Diagnostics", icon: Activity },
   { id: "development", label: "Development", icon: Code2 },
   { id: "privacy", label: "Data & Privacy", icon: Shield },
   { id: "security", label: "Security", icon: Lock },
@@ -281,7 +284,7 @@ export function Settings({
   return (
     <div className={`settings-layout ${mobileDetail ? "is-mobile-detail" : ""}`}>
       <nav className="settings-nav" aria-label="Settings categories">
-        {categories.map(({ id, label, icon: Icon }) => (
+        {categories.filter(({ id }) => id !== "diagnostics" || isAdmin).map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"
@@ -317,6 +320,7 @@ export function Settings({
           </p>
         )}
 
+        {category === "diagnostics" && isAdmin && <DiagnosticsSection user={user} state={state} syncState={syncState} />}
         {category === "general" && (
           <div className="card task-panel">
             <h3>General</h3>
