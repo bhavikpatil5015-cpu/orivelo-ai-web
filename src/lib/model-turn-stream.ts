@@ -21,14 +21,13 @@ export function streamModelTurn<T>(
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       let closed = false;
-      let timer: ReturnType<typeof setInterval> | undefined;
       const send = (event: TurnEvent<T>) => {
         if (!closed) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
       };
       const close = () => {
         if (closed) return;
         closed = true;
-        if (timer !== undefined) clearInterval(timer);
+        clearInterval(timer);
         signal.removeEventListener("abort", onAbort);
         controller.close();
       };
@@ -41,16 +40,16 @@ export function streamModelTurn<T>(
       cleanup = () => {
         if (closed) return;
         closed = true;
-        if (timer !== undefined) clearInterval(timer);
+        clearInterval(timer);
         signal.removeEventListener("abort", onAbort);
         disconnected.abort();
       };
+      const timer = setInterval(() => send({ type: "heartbeat" }), heartbeatMs);
       if (signal.aborted) {
         onAbort();
         return;
       }
       send({ type: "heartbeat" });
-      timer = setInterval(() => send({ type: "heartbeat" }), heartbeatMs);
       signal.addEventListener("abort", onAbort, { once: true });
       void Promise.resolve().then(() => {
         signal.throwIfAborted();
