@@ -9,7 +9,7 @@ import {
   inspectPreview,
   runLocal,
 } from "../src/lib/tools.ts";
-import { complete, context, runtime } from "../src/server/intelligence.ts";
+import { complete, context } from "../src/server/intelligence.ts";
 import { verify } from "../src/server/verification.ts";
 import { execute, job } from "../src/server/agent.ts";
 const file = (path, content) => ({ path, content, updatedAt: 1 });
@@ -138,35 +138,17 @@ test("reject unsupported claims and malformed structured output", () => {
   assert.throws(() => verify("[]", true));
   assert.equal(verify(JSON.stringify(plan), true, plan), JSON.stringify(plan));
 });
-test("fixture retries pre-stream once, rejects excess input and honors cancellation", async (t) => {
-  process.env.KADO_API_KEY = "";
-  process.env.FORGE_AI_URL = "https://fixture.invalid";
-  process.env.FORGE_AI_MODEL = "test";
-  process.env.FORGE_AI_TOKEN = "fixture";
-  let count = 0;
-  t.mock.method(globalThis, "fetch", async () =>
-    ++count === 1
-      ? new Response(null, { status: 503 })
-      : new Response(
-          'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
-        ),
-  );
-  const signal = new AbortController().signal;
-  assert.equal((await complete([], signal, () => {})).text, "ok");
-  await assert.rejects(complete([], AbortSignal.abort(), () => {}));
-  await assert.rejects(
-    complete([{ role: "user", content: "x".repeat(50000) }], signal, () => {}),
-    /budget/,
-  );
-  process.env.KADO_API_KEY = "kado_live_byok_test";
-  assert.throws(runtime, /Managed Free/);
-  process.env.KADO_API_KEY = "kado_live_fixture";
-  await assert.rejects(
-    complete([], signal, () => {}),
-    /verified user/,
-  );
-  assert.equal(count, 2);
+test("only Qwen binding inference is authorized and cancellation is honored", async () => {
+  const {setWorkersAiBindingForTests,workersAiQuota}=await import("../src/server/workers-ai.ts");
+  workersAiQuota.reset();
+  setWorkersAiBindingForTests({run:async model=>{assert.equal(model,"@cf/qwen/qwen3.8-27b");return {response:"ok"};}});
+  try {
+    assert.equal((await complete([],new AbortController().signal,()=>{})).text,"ok");
+    await assert.rejects(complete([],AbortSignal.abort(),()=>{}));
+    await assert.rejects(complete([],new AbortController().signal,()=>{},false,undefined,"kado"),/verified free model/);
+  } finally {setWorkersAiBindingForTests(undefined);workersAiQuota.reset();}
 });
+
 test("selected preview only inspects local markup", () => {
   const files = [file("index.html", '<script src="absent.js"></script>')];
   assert.ok(
@@ -186,30 +168,14 @@ test("parse examples without execution", async () => {
   assert.match(await syntaxWarning("```js\nfunction ( {\n```"), /incomplete/);
 });
 
-test("managed fixture pins endpoint, pseudonymizes identity and never retries rate limits", async (t) => {
-  process.env.KADO_API_KEY = "kado_live_fixture";
-  const user = crypto.randomUUID();
-  let calls = 0;
-  t.mock.method(globalThis, "fetch", async (url, init) => {
-    calls++;
-    assert.equal(url, "https://api.kado.so/v1/chat/completions");
-    assert.equal(init.headers["x-kado-web-search"], "off");
-    assert.equal(init.redirect, "manual");
-    const body = JSON.parse(init.body);
-    assert.match(body.safety_identifier, /^usr_[a-f0-9]{64}$/);
-    assert.ok(!init.body.includes(user));
-    assert.equal(body.tools, undefined);
-    return new Response(null, {
-      status: 429,
-      headers: { "retry-after": "15" },
-    });
-  });
-  await assert.rejects(
-    complete([], new AbortController().signal, () => {}, false, user),
-    /15 seconds/,
-  );
-  assert.equal(calls, 1);
+test("binding quota exhaustion is never retried via a different provider", async () => {
+  const {setWorkersAiBindingForTests,workersAiQuota}=await import("../src/server/workers-ai.ts");
+  workersAiQuota.reset(); let calls=0;
+  setWorkersAiBindingForTests({run:async()=>{calls++;throw new Error("4006 daily free allocation exhausted");}});
+  try {await assert.rejects(complete([],new AbortController().signal,()=>{}),/daily free allocation exhausted/);assert.equal(calls,1);}
+  finally {setWorkersAiBindingForTests(undefined);workersAiQuota.reset();}
 });
+
 test("large multi-domain plans remain bounded", () => {
   const request =
     "Debug mobile website API and update SQL service\n" +

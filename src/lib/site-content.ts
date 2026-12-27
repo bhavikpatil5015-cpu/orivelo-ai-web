@@ -70,7 +70,7 @@ export const ECOSYSTEM_MODULES: EcosystemModule[] = [
     status: "available",
     statusLabel: "Available",
     summary:
-      "Deterministic, zero-inference-overhead routing engine that classifies prompt intent, complexity, and language to select the right pipeline and Kado model.",
+      "Deterministic, zero-inference-overhead routing engine that classifies prompt intent, complexity, and language to select the right pipeline and Qwen model.",
     highlights: [
       "13 task categories & typo resilience",
       "Adaptive fallback & circuit breakers",
@@ -212,7 +212,7 @@ export const ROADMAP_PHASES = [
       "Supabase Auth with Row-Level Security & account-isolated cloud sync",
       "Streaming Markdown chat, attachments, drafts & mobile-responsive shell",
       "CodeGraph tree-sitter indexing, Cortex static checks & QuickJS local runner",
-      "Kado model registry with deterministic free-only routing",
+      "Qwen model registry with deterministic free-only routing",
     ],
   },
   {
@@ -264,7 +264,7 @@ export const FAQ_ITEMS = [
   },
   {
     q: "Which AI provider powers Orivelo AI?",
-    a: "Kado is the sole AI inference provider. Orivelo Route Engine analyzes each request deterministically and routes it to an eligible free-tier Kado model without silently falling back to paid providers or third-party AI vendors.",
+    a: "Qwen via Cloudflare Workers AI is the sole AI inference provider. Orivelo Route Engine analyzes each request deterministically and routes it to an eligible free-tier Qwen model without silently falling back to paid providers or third-party AI vendors.",
   },
   {
     q: "Does Orivelo AI understand Hindi, Hinglish, and Gujarati?",

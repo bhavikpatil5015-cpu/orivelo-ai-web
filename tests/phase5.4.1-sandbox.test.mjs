@@ -12,7 +12,7 @@ import {
   isModelInvalidated,
 } from "../src/server/model-registry.ts";
 import { executeWithRouteFallback } from "../src/server/route-engine.ts";
-import { KADO_MODELS, validateModelSelection } from "../src/lib/models.ts";
+import { WORKERS_AI_MODELS, validateModelSelection } from "../src/lib/models.ts";
 import { Problem } from "../src/server/security.ts";
 import { parseStructuredActions } from "../src/lib/sandbox/structured-actions.ts";
 
@@ -396,8 +396,8 @@ test("Kado structured-action protocol validates schemas, rejects unsafe paths, a
 test("Kado catalog approves verified Kado model, rejects unknown models, and auto-recovers on 404", async () => {
   clearModelCache();
   const liveCatalog = [
-    { ...KADO_MODELS[0], id: "kado", status: "available" },
-    { ...KADO_MODELS[0], id: "kado-backup", status: "available" },
+    { ...WORKERS_AI_MODELS[0], id: "kado", status: "available" },
+    { ...WORKERS_AI_MODELS[0], id: "kado-backup", status: "available" },
   ];
 
   // Kado model approved

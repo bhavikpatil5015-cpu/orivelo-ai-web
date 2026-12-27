@@ -48,10 +48,7 @@ export default function PrivacyPage() {
           <h2>2. AI Inference &amp; Third-Party Services</h2>
           <ul>
             <li>
-              <strong>Kado (AI provider):</strong> Prompts and bounded conversation
-              context are sent over HTTPS to Kado for inference. Orivelo sends a
-              pseudonymous SHA-256 hash identifier instead of your raw email, name,
-              or IP address.
+              <strong>Cloudflare Workers AI:</strong> Prompts and bounded conversation context are processed by Qwen via the server-side AI binding. Raw account identifiers are not explicitly sent as inference metadata.
             </li>
             <li>
               <strong>Tavily / Browser Run (when configured):</strong> Only explicit

@@ -1,5 +1,5 @@
 import { syntaxWarning } from "@/lib/syntax";
-import { type ModelPreference } from "@/lib/models";
+import { DEFAULT_WORKERS_AI_MODEL, type ModelPreference } from "@/lib/models";
 import { makeId } from "@/lib/workspace";
 import { classifyPrompt } from "@/lib/route-engine";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -41,27 +41,9 @@ export function useConversations(
   const [autoMode, setAutoMode] = useState(true);
   const assistantModelKey = `forge:${userId}:model:assistant`;
   const agentModelKey = `forge:${userId}:model:agent`;
-  const loadPref = (k: string): ModelPreference => {
-    if (typeof window === "undefined") {
-      return { mode: "auto", modelId: "" };
-    }
-    try {
-      const raw = localStorage.getItem(k);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<ModelPreference>;
-        if (
-          (parsed.mode === "auto" ||
-            parsed.mode === "free" ||
-            parsed.mode === "manual") &&
-          typeof parsed.modelId === "string"
-        ) {
-          return { mode: parsed.mode, modelId: parsed.modelId };
-        }
-      }
-    } catch {
-      /* Ignore corrupt preference */
-    }
-    return { mode: "auto", modelId: "" };
+  const loadPref = (_key: string): ModelPreference => {
+    void _key;
+    return { mode: "manual", modelId: DEFAULT_WORKERS_AI_MODEL };
   };
   const [assistantModelPref, setAssistantModelPref] = useState<ModelPreference>(
     () => loadPref(assistantModelKey),
@@ -89,11 +71,7 @@ export function useConversations(
     },
     [assistantModelKey, agentModelKey],
   );
-  const activeModelPref = mode === "agent" ? agentModelPref : assistantModelPref;
-  const selectedModel =
-    !autoMode && activeModelPref.mode === "manual"
-      ? activeModelPref.modelId
-      : undefined;
+  const selectedModel = DEFAULT_WORKERS_AI_MODEL;
   const [pending] = useState(() => new Pending());
   const runtimeRef = useRef<UnifiedRuntimeController | null>(null);
   const buffersRef = useRef<Map<string, AdaptiveStreamBuffer>>(new Map());

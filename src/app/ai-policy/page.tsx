@@ -5,7 +5,7 @@ import { LAST_UPDATED } from "@/lib/site-content";
 
 export const metadata: Metadata = {
   title: "AI Usage & Limitations Policy",
-  description: `How ${BRAND.name} uses AI models via Kado, limitations of generated code and answers, and user review responsibilities.`,
+  description: `How ${BRAND.name} uses AI models via Cloudflare Workers AI, limitations of generated code and answers, and user review responsibilities.`,
 };
 
 export default function AiPolicyPage() {
@@ -22,7 +22,7 @@ export default function AiPolicyPage() {
           <h2>1. AI Provider &amp; Routing</h2>
           <p>
             {BRAND.name} routes inference requests exclusively through{" "}
-            <strong>Kado</strong> using the deterministic Orivelo Route Engine.
+            <strong>Cloudflare Workers AI</strong> using the deterministic Orivelo Route Engine.
             We do not silently fall back to undisclosed paid providers.
             Pseudonymous SHA-256 identifiers are sent instead of raw account
             emails or names.
@@ -60,11 +60,7 @@ export default function AiPolicyPage() {
         </section>
 
         <section>
-          <h2>4. Sponsored Content Notice</h2>
-          <p>
-            When using Kado free-tier models, upstream responses may include
-            disclosed sponsored content as governed by the provider&apos;s terms.
-          </p>
+          <h2>4. Free allocation</h2><p>Inference stops when the free allocation is unavailable. No paid provider is selected.</p>
         </section>
       </div>
     </MarketingPageShell>

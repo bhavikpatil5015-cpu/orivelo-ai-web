@@ -73,10 +73,9 @@ test("execution runtime honestly reports unavailable sandbox", () => {
   assert.ok(status.capabilities.every((c) => c.supported === false));
 });
 
-test("provider registry preserves Kado restrictions", () => {
-  const list = providerCapabilities();
-  const kado = list.find((p) => p.id === "kado");
-  assert.ok(kado);
-  assert.equal(kado.supportsAutonomousCoding, false);
-  assert.equal(kado.requiresSafetyIdentifier, true);
+test("provider registry exposes only the bound Qwen provider", () => {
+ const list=providerCapabilities({workersAiConfigured:true});
+ assert.equal(list.length,1);
+ assert.equal(list[0].id,"cloudflare-workers-ai");
+ assert.equal(list[0].supportsAutonomousCoding,true);
 });

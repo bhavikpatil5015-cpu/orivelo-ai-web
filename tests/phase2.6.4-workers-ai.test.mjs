@@ -4,7 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_WORKERS_AI_MODEL,
-  KADO_MODELS,
   ORIVELO_MODELS,
   WORKERS_AI_MODELS,
   isVerifiedFreeModel,
@@ -14,7 +13,6 @@ import {
 import {
   classifyPrompt,
   decideExecutionRoute,
-  rankEligibleModels,
 } from "../src/lib/route-engine.ts";
 import {
   clearModelCache,
@@ -81,7 +79,7 @@ test("wrangler.jsonc preserves both existing AI and ORIVELO_BROWSER bindings wit
   assert.equal((raw.match(/"binding"\s*:\s*"ORIVELO_BROWSER"/g) ?? []).length, 2);
 });
 
-test("model catalog includes @cf/qwen/qwen3.8-27b as verified free while preserving Kado", () => {
+test("model catalog includes @cf/qwen/qwen3.8-27b as the sole verified free model", () => {
   assert.equal(WORKERS_AI_BINDING_NAME, "AI");
   assert.equal(DEFAULT_WORKERS_AI_MODEL, "@cf/qwen/qwen3.8-27b");
   assert.equal(isWorkersAiModelId("@cf/qwen/qwen3.8-27b"), true);
@@ -98,8 +96,7 @@ test("model catalog includes @cf/qwen/qwen3.8-27b as verified free while preserv
   assert.equal(isVerifiedFreeModel(qwen), true);
   assert.equal(qwen.freeTierAllocation?.dailyNeurons, WORKERS_AI_FREE_DAILY_NEURONS);
 
-  assert.equal(KADO_MODELS[0].id, "kado");
-  assert.ok(ORIVELO_MODELS.some((m) => m.id === "kado"));
+  assert.equal(ORIVELO_MODELS.length, 1);
   assert.ok(ORIVELO_MODELS.some((m) => m.id === "@cf/qwen/qwen3.8-27b"));
   assert.equal(validateModelSelection("@cf/qwen/qwen3.8-27b", true, ORIVELO_MODELS).ok, true);
   assert.equal(validateModelSelection("paid/model", true, ORIVELO_MODELS).ok, false);
@@ -120,7 +117,7 @@ test("all Cline dependencies, aliases, and execution modules are removed while p
   assert.match(LINUX_ACTION_INSTRUCTIONS, /sequentially/i);
 });
 
-test("Route Engine routes coding/dev/vision/reasoning to Qwen and preserves Kado for general chat", () => {
+test("Route Engine routes coding/dev/vision/reasoning to Qwen and general chat", () => {
   const devDecision = decideExecutionRoute(
     { prompt: "Build a responsive todo website with localStorage" },
     ORIVELO_MODELS,
@@ -142,7 +139,7 @@ test("Route Engine routes coding/dev/vision/reasoning to Qwen and preserves Kado
   assert.equal(visionDecision.selectedModel?.id, "@cf/qwen/qwen3.8-27b");
 
   const chatDecision = decideExecutionRoute({ prompt: "Hello" }, ORIVELO_MODELS);
-  assert.equal(chatDecision.selectedModel?.id, "kado");
+  assert.equal(chatDecision.selectedModel?.id, DEFAULT_WORKERS_AI_MODEL);
 
   // When Kado is unavailable (zero external API keys), Qwen handles general chat too.
   const qwenOnlyChat = decideExecutionRoute(
@@ -152,7 +149,7 @@ test("Route Engine routes coding/dev/vision/reasoning to Qwen and preserves Kado
   assert.equal(qwenOnlyChat.selectedModel?.id, "@cf/qwen/qwen3.8-27b");
 });
 
-test("discoverModels and providerCapabilities work with AI binding only (no KADO_API_KEY) and hybrid mode", async () => {
+test("discoverModels and providerCapabilities work with AI binding only (no KADO_API_KEY) and ignores retired credentials", async () => {
   const saved = {
     KADO_API_KEY: process.env.KADO_API_KEY,
     ORIVELO_AI_URL: process.env.ORIVELO_AI_URL,
@@ -173,7 +170,7 @@ test("discoverModels and providerCapabilities work with AI binding only (no KADO
       cfOnly.models.find((m) => m.id === "@cf/qwen/qwen3.8-27b")?.status,
       "available",
     );
-    assert.equal(cfOnly.models.find((m) => m.id === "kado")?.status, "unavailable");
+    assert.equal(cfOnly.models.find((m) => m.id === "kado")?.status, undefined);
     assert.equal(
       resolveModel("@cf/qwen/qwen3.8-27b", cfOnly.models, { workersAiConfigured: true }),
       "@cf/qwen/qwen3.8-27b",
@@ -184,13 +181,14 @@ test("discoverModels and providerCapabilities work with AI binding only (no KADO
       caps.find((p) => p.id === "cloudflare-workers-ai")?.configured,
       true,
     );
-    assert.equal(caps.find((p) => p.id === "kado")?.configured, false);
+    assert.equal(caps.length, 1);
 
     // Hybrid mode: both AI binding and Kado configured.
     process.env.KADO_API_KEY = "kado_live_test_placeholder";
     clearModelCache();
     const hybrid = await discoverModels(true);
-    assert.equal(hybrid.source, "hybrid-free");
+    assert.equal(hybrid.source, "workers-ai-binding");
+    assert.equal(hybrid.models.length, 1);
     assert.equal(hybrid.models.every((m) => m.status === "available"), true);
   } finally {
     setWorkersAiBindingForTests(undefined);
@@ -615,35 +613,18 @@ test("safe automatic continuation completes length-truncated code responses with
   assert.equal(out.output, 30);
 });
 
-test("Route Engine automatically falls back from Qwen 4006 exhaustion to Kado Managed Free", async () => {
-  const classification = classifyPrompt({ prompt: "Build a website", hasActiveProject: false });
-  const { ranked } = rankEligibleModels(
-    ORIVELO_MODELS,
-    { ...classification, requiresTools: false },
-    { freeOnly: true },
-  );
-  assert.equal(ranked[0].model.id, "@cf/qwen/qwen3.8-27b");
+test("Qwen exhaustion fails closed without another provider", async () => {
   const tried = [];
-  const res = await executeWithRouteFallback({
-    initialModel: ranked[0].model,
-    classification: { ...classification, requiresTools: false },
+  await assert.rejects(executeWithRouteFallback({
+    initialModel: WORKERS_AI_MODELS[0],
+    classification: classifyPrompt({prompt:"Build a website"}),
     catalog: ORIVELO_MODELS,
     signal: new AbortController().signal,
     freeOnly: true,
-    run: async (model) => {
-      tried.push(model.id);
-      if (model.id === "@cf/qwen/qwen3.8-27b") {
-        throw new Error("Workers AI daily free allocation exhausted (code 4006). Retry in 1 seconds.");
-      }
-      return "kado-fallback-ok";
-    },
-  });
-  assert.deepEqual(tried, ["@cf/qwen/qwen3.8-27b", "kado"]);
-  assert.equal(res.modelUsed.id, "kado");
-  assert.equal(res.fallbacksUsed, 1);
-  assert.equal(res.result, "kado-fallback-ok");
+    run: async model => { tried.push(model.id); throw new Error("Workers AI daily free allocation exhausted (code 4006)"); },
+  }), /No compatible free model/);
+  assert.deepEqual(tried, [DEFAULT_WORKERS_AI_MODEL]);
 });
-
 
 test("usage recording recognizes missing optional metadata columns in PostgREST", () => {
   assert.equal(isUsageMetadataColumnMissing({ code: "PGRST204", message: "Could not find the 'model_id' column of 'usage_records' in the schema cache" }), true);
@@ -665,5 +646,20 @@ test("Workers AI binding wait aborts even when the provider never responds", asy
   abort.abort(new Error("test disconnect"));
   await assert.rejects(pending, /test disconnect/);
   assert.ok(workersAiQuota.snapshot().usedNeurons > 0);
+  workersAiQuota.reset();
+});
+
+
+test("Qwen action turns use non-streaming generation and retain complete validated file actions on length truncation", async () => {
+  workersAiQuota.reset();
+  const block = '<orivelo_action>{"tool":"write_file","input":{"path":"index.html","content":"<h1>Shop</h1>"}}</orivelo_action>';
+  const out = await runWorkersAiCompletion(DEFAULT_WORKERS_AI_MODEL, [{role:"user",content:"Build"}], new AbortController().signal, () => {}, {
+    actionTurn:true, binding:{run:async (_model,payload) => {
+      assert.equal(payload.stream,false);
+      return {choices:[{message:{content:block+'<orivelo_action>{"tool":'},finish_reason:"length"}]};
+    }}
+  });
+  assert.equal(out.partial,true);
+  assert.equal(parseLinuxStructuredActions(out.text,1).actions.length,1);
   workersAiQuota.reset();
 });

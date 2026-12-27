@@ -8,7 +8,7 @@
  *
  * Guarantees:
  * - Provider credentials NEVER leave the server.
- * - Strict Kado Managed Free server-side enforcement (zero external providers).
+ * - Strict Qwen free-tier server-side enforcement (zero external providers).
  * - Every tool executes against the single authoritative `SandboxEngine` /
  *   `SandboxFilesystem` (OPFS / IndexedDB).
  * - Code Studio opens automatically on project/file creation.

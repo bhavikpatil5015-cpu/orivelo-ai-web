@@ -4635,3 +4635,6 @@ details[open] .chev-closed { display: none; }
   color: var(--color-danger, #c43b3b);
   border-top: 1px solid var(--color-rule);
 }
+
+.ms-done { width:100%; min-height:44px; border:1px solid currentColor; border-radius:12px; background:transparent; color:inherit; font-weight:600; cursor:pointer; }
+.cmp-route-pill { cursor:pointer; }

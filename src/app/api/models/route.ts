@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { DEFAULT_KADO_MODEL, DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
+import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { discoverModels } from "@/server/model-registry";
 import { isFreeOnlyMode, providerCapabilities } from "@/server/providers";
 import { isWorkersAiAvailable, workersAiQuota } from "@/server/workers-ai";
@@ -18,12 +18,7 @@ export async function GET(req: Request) {
       freeOnly,
       source: discovery.source,
       fetchedAt: discovery.fetchedAt,
-      defaultModel:
-        active?.id === "cloudflare-workers-ai"
-          ? DEFAULT_WORKERS_AI_MODEL
-          : active?.id === "kado"
-            ? DEFAULT_KADO_MODEL
-            : null,
+      defaultModel: active ? DEFAULT_WORKERS_AI_MODEL : null,
       models: discovery.models,
       workersAi: {
         configured: workersAiConfigured,

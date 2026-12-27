@@ -185,7 +185,7 @@ export function DevTeam({
           <span className="pill">Restricted runtime</span>
           <p className="muted" style={{ lineHeight: 1.6, fontSize: 13, marginTop: 10 }}>
             Dev Team brief execution requires a separately approved runtime
-            beyond Kado Managed Free. Tasks and briefs remain saved and synced
+            beyond Qwen free-tier. Tasks and briefs remain saved and synced
             in your cloud workspace.
           </p>
         </div>

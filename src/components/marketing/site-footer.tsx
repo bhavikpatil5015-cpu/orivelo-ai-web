@@ -15,7 +15,7 @@ export function SiteFooter() {
             </Link>
             <p className="orv-footer-tagline">{BRAND.tagline}</p>
             <p className="orv-footer-note">
-              Powered solely by Kado · Built with transparent architecture and honest runtime boundaries.
+              Powered solely by Qwen · Built with transparent architecture and honest runtime boundaries.
             </p>
           </div>
 

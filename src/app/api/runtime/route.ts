@@ -180,7 +180,7 @@ export const POST = route(async (req) => {
       if (!initialModel) {
         throw new Problem(
           503,
-          "No authorized free model is currently available. Verify the Workers AI binding (AI) or KADO_API_KEY.",
+          "No authorized free model is currently available. Verify the Workers AI binding (AI).",
         );
       }
       const tools = (input.tools ?? []) as ToolDefinition[];
@@ -231,7 +231,7 @@ export const POST = route(async (req) => {
           catalog: activeCatalog.models,
           signal,
           freeOnly,
-          maxFallbacks: 2,
+          maxFallbacks: 0,
           toolCallAttempted: false,
           run: (model) =>
             complete(
@@ -243,6 +243,7 @@ export const POST = route(async (req) => {
               model.id,
               {
                 taskCategory: routePlan.decision.classification.category,
+                actionTurn: useLinux,
                 ...(model.capabilities.tools && tools.length > 0
                   ? { tools, toolChoice: "auto" as const }
                   : {}),
@@ -294,7 +295,6 @@ export const POST = route(async (req) => {
         toolCallsReturned: finalToolCalls.length,
         actionParseErrors: parsed.errors.length,
         fallbacksUsed,
-        kadoKeyConfigured: Boolean(process.env.KADO_API_KEY?.trim()),
       });
       return {
         ok: true,
@@ -303,9 +303,9 @@ export const POST = route(async (req) => {
         modelUsed: modelUsed.id,
         catalogSource: activeCatalog.source,
         fallbacksUsed,
-        text: parsed.cleanText || result.text || "",
+        text: result.partial || parsed.errors.length ? parsed.cleanText : parsed.cleanText || (structuredToolCalls.length ? "" : result.text) || "",
         toolCalls: finalToolCalls,
-        actionErrors: parsed.errors,
+        actionErrors: [...parsed.errors, ...(result.partial ? ["Output reached the token limit. Continue with one complete action per turn."] : [])],
         usage: { input: result.input, output: result.output },
       };
     };

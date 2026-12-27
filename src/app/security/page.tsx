@@ -34,13 +34,12 @@ export default function SecurityPage() {
           <h2>2. Server-Only Secrets &amp; Pseudonymous Inference</h2>
           <ul>
             <li>
-              <code>KADO_API_KEY</code> and <code>TAVILY_API_KEY</code> remain
+              <code>SUPABASE_SECRET_KEY</code> and <code>TAVILY_API_KEY</code> remain
               strictly server-side and are never exposed to browser bundles or API
               responses.
             </li>
             <li>
-              Requests sent to Kado use a pseudonymous SHA-256 user identifier
-              instead of your raw email or IP address.
+              Inference uses the server-side AI binding without explicitly attaching raw account identifiers.
             </li>
             <li>
               Runtime logs and untrusted tool outputs pass through regex redaction

@@ -31,7 +31,7 @@ export const globalRouteTelemetry = new RoutePerformanceTracker();
 
 export interface ServerRoutePlan {
   decision: RouteDecisionResult;
-  modelSource: ModelRegistrySource | "cached-kado" | "cached-free";
+  modelSource: ModelRegistrySource | "cached-free";
   freeOnly: boolean;
 }
 
@@ -95,7 +95,7 @@ export async function getActiveModelCatalog(
   options?: { forceRefresh?: boolean },
 ): Promise<{
   models: ModelOption[];
-  source: ModelRegistrySource | "cached-kado" | "cached-free";
+  source: ModelRegistrySource | "cached-free";
 }> {
   if (!options?.forceRefresh) {
     const cached = getCachedModelsSnapshot(freeOnly);
@@ -104,7 +104,7 @@ export async function getActiveModelCatalog(
         models: cached.models.filter(
           (m) => m.status === "available" && !isModelInvalidated(m.id),
         ),
-        source: cached.source === "kado-provider" ? "cached-kado" : "cached-free",
+        source: "cached-free",
       };
     }
   }
@@ -136,7 +136,7 @@ export async function planServerRoute(
 
   if (options?.catalog) {
     catalog = options.catalog;
-    modelSource = "cached-kado";
+    modelSource = "cached-free";
   } else {
     const active = await getActiveModelCatalog(freeOnly, options?.signal);
     catalog = active.models;

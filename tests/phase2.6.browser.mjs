@@ -44,6 +44,12 @@ try {
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     const composer = page.getByLabel("Message", { exact: true });
     await composer.waitFor();
+    await page.getByRole("button", {name:"Route: select model"}).click();
+    const modelDialog = page.getByRole("dialog", {name:"Select model"});
+    await modelDialog.getByRole("option", {name:"Qwen 3.8 27B"}).waitFor();
+    assert.equal(await modelDialog.getByRole("option").count(),1);
+    await modelDialog.getByRole("button",{name:"Done"}).click();
+
     await composer.fill("Build a static HTML CSS website with a button and title");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
     await page.getByText("Built the website.", { exact: false }).first().waitFor();

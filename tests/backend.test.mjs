@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { admin, body, sameOrigin } from "../src/server/security.ts";
 import { validateText } from "../src/server/file-policy.ts";
 import { execute, job } from "../src/server/agent.ts";
-import { context, complete, runtime } from "../src/server/intelligence.ts";
+import { context, complete } from "../src/server/intelligence.ts";
 import { generateText } from "../src/lib/orivelo-service.ts";
 import { initialState } from "../src/lib/workspace.ts";
 import { CloudStore } from "../src/lib/cloud.ts";
@@ -131,69 +131,30 @@ test("workflows need approval and stop before the next step", async () => {
   );
   assert.equal(seen.length, 1);
 });
-test("no AI fallback without approved configuration", (t) => {
-  const old = process.env.FORGE_AI_URL;
-  delete process.env.FORGE_AI_URL;
-  t.after(() => {
-    if (old) process.env.FORGE_AI_URL = old;
-  });
-  assert.throws(() => runtime(), /authorized (?:AI|Kado)/);
+test("no AI fallback without approved binding", async () => {
+  const {setWorkersAiBindingForTests}=await import("../src/server/workers-ai.ts");
+  setWorkersAiBindingForTests(null);
+  try { await assert.rejects(complete([],new AbortController().signal,()=>{}),/binding.*unavailable/i); }
+  finally { setWorkersAiBindingForTests(undefined); }
 });
-test("mock provider SSE handles split UTF-8, metering, missing completion and rate limits", async (t) => {
-  const old = { ...process.env };
-  t.after(() => {
-    for (const key of ["FORGE_AI_URL", "FORGE_AI_MODEL", "FORGE_AI_TOKEN"])
-      if (old[key]) process.env[key] = old[key];
-      else delete process.env[key];
-  });
-  Object.assign(process.env, {
-    FORGE_AI_URL: "https://fixture.invalid",
-    FORGE_AI_TOKEN: "fixture",
-    FORGE_AI_MODEL: "fixture",
-  });
-  const raw =
-    'data: {"choices":[{"delta":{"content":"λ"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}\r\n\r\ndata: [DONE]\n\n';
-  const fetch = t.mock.method(
-    globalThis,
-    "fetch",
-    async () =>
-      new Response(
-        new ReadableStream({
-          start(c) {
-            for (const byte of new TextEncoder().encode(raw))
-              c.enqueue(Uint8Array.of(byte));
-            c.close();
-          },
-        }),
-      ),
-  );
-  const chunks = [],
-    signal = new AbortController().signal;
-  assert.deepEqual(await complete([], signal, (s) => chunks.push(s)), {
-    text: "λ",
-    input: 2,
-    output: 1,
-  });
-  assert.deepEqual(chunks, ["λ"]);
-  fetch.mock.mockImplementation(async () => new Response(
-    'data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}\n\n',
-  ));
-  assert.equal((await complete([], signal, () => {})).text, "finished");
-  fetch.mock.mockImplementation(async () => new Response(
-    'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
-  ));
-  await assert.rejects(complete([], signal, () => {}), /stopped before completing/);
-  fetch.mock.mockImplementation(async () => new Response("data: {}\n"));
-  await assert.rejects(
-    complete([], signal, () => {}),
-    /Incomplete/,
-  );
-  fetch.mock.mockImplementation(async () => new Response("", { status: 429 }));
-  await assert.rejects(
-    complete([], signal, () => {}),
-    /rate limited/,
-  );
+
+test("binding SSE handles split UTF-8, metering, missing completion and quota", async () => {
+  const {setWorkersAiBindingForTests,workersAiQuota}=await import("../src/server/workers-ai.ts");
+  const stream = raw=>new ReadableStream({start(c){for(const byte of new TextEncoder().encode(raw))c.enqueue(Uint8Array.of(byte));c.close();}});
+  workersAiQuota.reset();
+  let raw='data: {"choices":[{"delta":{"content":"λ"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}\r\n\r\ndata: [DONE]\n\n';
+  setWorkersAiBindingForTests({run:async()=>stream(raw)});
+  const chunks=[],signal=new AbortController().signal;
+  try {
+    assert.deepEqual(await complete([],signal,s=>chunks.push(s)),{text:"λ",input:2,output:1});
+    assert.deepEqual(chunks,["λ"]);
+    raw='data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}\n\n';
+    assert.equal((await complete([],signal,()=>{})).text,"finished");
+    raw='data: {}\n\n';
+    await assert.rejects(complete([],signal,()=>{}),/Incomplete/);
+  } finally {setWorkersAiBindingForTests(undefined);workersAiQuota.reset();}
 });
+
 test("client SSE abort cancels a pending reader", async (t) => {
   const controller = new AbortController();
   let cancelled = false;

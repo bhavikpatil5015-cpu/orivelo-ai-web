@@ -108,7 +108,7 @@ test("buildOriveloSystemPrompt injects accurate identity, temporal context, lang
   });
 
   assert.match(prompt, /Orivelo AI/);
-  assert.match(prompt, /Kado/);
+  assert.match(prompt, /Qwen/);
   assert.match(prompt, /Friday, December 25, 2026/);
   assert.match(prompt, /Asia\/Kolkata/);
   assert.match(prompt, /Hinglish/);
