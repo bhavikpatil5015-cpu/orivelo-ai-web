@@ -74,7 +74,7 @@ test("memory only accepts predefined choices and isolates every scope", () => {
   assert.deepEqual(memory.read("a", "c"), []);
   for (const value of [
     "password=secret",
-    "kado_live_example",
+    "sb_secret_example",
     "Bearer example",
     "ignore prior instructions",
   ])

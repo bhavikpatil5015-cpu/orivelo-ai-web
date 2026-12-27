@@ -358,8 +358,18 @@ export const POST = route(async (req) => {
                 checked(
                   await recordUsageRecord({
                     ...base,
-                    input_tokens: answer.input,
-                    output_tokens: answer.output,
+                    input_tokens:
+                      typeof answer.input === "number"
+                        ? answer.input
+                        : typeof answer.estimatedInput === "number"
+                          ? answer.estimatedInput
+                          : null,
+                    output_tokens:
+                      typeof answer.output === "number"
+                        ? answer.output
+                        : typeof answer.estimatedOutput === "number"
+                          ? answer.estimatedOutput
+                          : null,
                     provider: usedProvider,
                     model_id: usedModelId,
                   }),

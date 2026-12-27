@@ -105,7 +105,7 @@ export function classifyError(message: string, target = ""): ErrorDiagnosis {
   let suggestedAction = "Inspect the failing file and surrounding dependencies.";
   let autoRepairable = false;
 
-  if (/secret|private key|api[_-]?key|sb_secret_|kado_live_|akia[0-9a-z]{16}/i.test(message)) {
+  if (/secret|private key|api[_-]?key|sb_secret_|ghp_[a-z0-9]{20,}|akia[0-9a-z]{16}/i.test(message)) {
     category = "security";
     rootCause = "Potential credential or secret literal detected in workspace source.";
     suggestedAction = "Remove hardcoded secret and use environment variables.";

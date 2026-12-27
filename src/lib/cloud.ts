@@ -3,12 +3,90 @@ import { initialState, type Message, type OriveloState } from "./workspace.ts";
 
 export type SyncState = "loading" | "synced" | "error" | "saving" | "offline";
 
+export interface ConversationTombstones {
+  deletedIds: Record<string, number>;
+  clearedAllAt: number;
+}
+
+function tombstonesKey(user: string) {
+  return `forge:deleted-conversations:${user}`;
+}
+
+export function readConversationTombstones(user: string): ConversationTombstones {
+  if (typeof localStorage === "undefined") return { deletedIds: {}, clearedAllAt: 0 };
+  try {
+    const raw = localStorage.getItem(tombstonesKey(user));
+    if (!raw) return { deletedIds: {}, clearedAllAt: 0 };
+    const parsed = JSON.parse(raw) as Partial<ConversationTombstones>;
+    const deletedIds =
+      parsed.deletedIds && typeof parsed.deletedIds === "object"
+        ? parsed.deletedIds
+        : {};
+    const clearedAllAt =
+      typeof parsed.clearedAllAt === "number" && Number.isFinite(parsed.clearedAllAt)
+        ? parsed.clearedAllAt
+        : 0;
+    return { deletedIds, clearedAllAt };
+  } catch {
+    return { deletedIds: {}, clearedAllAt: 0 };
+  }
+}
+
+function writeConversationTombstones(user: string, data: ConversationTombstones) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const entries = Object.entries(data.deletedIds)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 500);
+    localStorage.setItem(
+      tombstonesKey(user),
+      JSON.stringify({
+        deletedIds: Object.fromEntries(entries),
+        clearedAllAt: data.clearedAllAt,
+      }),
+    );
+  } catch {
+    /* Ignore storage errors */
+  }
+}
+
+export function recordDeletedConversation(user: string, conversationId: string, now = Date.now()) {
+  const current = readConversationTombstones(user);
+  current.deletedIds[conversationId] = Math.max(current.deletedIds[conversationId] ?? 0, now);
+  writeConversationTombstones(user, current);
+}
+
+export function recordClearedConversations(user: string, now = Date.now()) {
+  const current = readConversationTombstones(user);
+  current.clearedAllAt = Math.max(current.clearedAllAt, now);
+  current.deletedIds = {};
+  writeConversationTombstones(user, current);
+}
+
+export function isConversationDeleted(
+  conversation: { id: string; updatedAt: number },
+  tombstones?: ConversationTombstones,
+): boolean {
+  if (!tombstones) return false;
+  if (tombstones.clearedAllAt > 0 && conversation.updatedAt <= tombstones.clearedAllAt) {
+    return true;
+  }
+  const deletedAt = tombstones.deletedIds[conversation.id];
+  return typeof deletedAt === "number" && conversation.updatedAt <= deletedAt;
+}
+
 export function mergeWorkspaceStates(
   remote: OriveloState,
   local: OriveloState,
+  tombstones?: ConversationTombstones,
 ): OriveloState {
-  const convMap = new Map(remote.conversations.map((c) => [c.id, c]));
+  const convMap = new Map(
+    remote.conversations
+      .filter((c) => !isConversationDeleted(c, tombstones))
+      .map((c) => [c.id, c]),
+  );
   for (const lc of local.conversations) {
+    if (isConversationDeleted(lc, tombstones)) continue;
     const rc = convMap.get(lc.id);
     if (!rc) {
       convMap.set(lc.id, lc);
@@ -70,8 +148,13 @@ export function restoreLocalExecution(state: OriveloState, entries: LocalExecuti
     if (m.role !== "assistant") return m;
     const entry = byMessage.get(JSON.stringify([c.id, m.id]));
     if (!entry) return m;
-    return { ...m, ...(m.artifacts?.length ? {} : { artifacts: entry.artifacts }),
-      ...(m.executionTimeline?.length ? {} : { executionTimeline: entry.executionTimeline }) };
+    return {
+      ...m,
+      ...(!m.artifacts?.length && entry.artifacts?.length ? { artifacts: entry.artifacts } : {}),
+      ...(!m.executionTimeline?.length && entry.executionTimeline?.length
+        ? { executionTimeline: entry.executionTimeline }
+        : {}),
+    };
   }) })) };
 }
 
@@ -83,13 +166,30 @@ export function stripLocalExecution(state: OriveloState): OriveloState {
   }) })) };
 }
 
-function localExecutionKey(user: string) { return `forge:chat-execution:${user}`; }
+export function localExecutionKey(user: string) { return `forge:chat-execution:${user}`; }
+export function clearLocalExecution(user: string) {
+  if (typeof localStorage === "undefined") return;
+  try { localStorage.removeItem(localExecutionKey(user)); } catch { /* Ignore */ }
+}
+export function pruneLocalExecution(user: string, removedConversationId: string) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const raw = localStorage.getItem(localExecutionKey(user));
+    if (!raw) return;
+    const entries = JSON.parse(raw) as LocalExecution[];
+    if (!Array.isArray(entries)) return;
+    const kept = entries.filter((e) => e.conversationId !== removedConversationId);
+    localStorage.setItem(localExecutionKey(user), JSON.stringify(kept));
+  } catch { /* Ignore */ }
+}
 function cacheLocalExecution(user: string, state: OriveloState) {
+  if (typeof localStorage === "undefined") return;
   try {
     localStorage.setItem(localExecutionKey(user), JSON.stringify(collectLocalExecution(state)));
   } catch { /* In-memory artifacts and project storage remain available. */ }
 }
 function readLocalExecution(user: string, state: OriveloState): OriveloState {
+  if (typeof localStorage === "undefined") return state;
   try {
     const entries = JSON.parse(localStorage.getItem(localExecutionKey(user)) ?? "[]") as LocalExecution[];
     return Array.isArray(entries) ? restoreLocalExecution(state, entries) : state;
@@ -136,7 +236,7 @@ function readOfflineSnapshot(
   }
 }
 
-function clearOfflineSnapshot(user: string) {
+export function clearOfflineSnapshot(user: string) {
   if (typeof localStorage === "undefined") return;
   try {
     localStorage.removeItem(offlineKey(user));
@@ -353,12 +453,24 @@ export class CloudStore {
         this.remote = { ...next, state: readLocalExecution(this.user, next.state) };
         this.retryCount = 0;
         this.clearRetry();
-        // Reconcile any durably saved offline edits from an earlier session once.
+        // Reconcile any durably saved offline edits from an earlier session once,
+        // while honoring deletion tombstones so deleted chats never reappear.
         if (!this.offlineReconciled) {
           this.offlineReconciled = true;
           const offline = readOfflineSnapshot(this.user);
+          const tombstones = readConversationTombstones(this.user);
+          const filteredRemote = {
+            ...this.remote.state,
+            conversations: this.remote.state.conversations.filter(
+              (c) => !isConversationDeleted(c, tombstones),
+            ),
+          };
           if (offline && offline.state.conversations.length) {
-            const merged = mergeWorkspaceStates(this.remote.state, offline.state);
+            const merged = mergeWorkspaceStates(
+              filteredRemote,
+              offline.state,
+              tombstones,
+            );
             const changed =
               JSON.stringify(merged) !== JSON.stringify(this.remote.state);
             if (changed) {
@@ -366,6 +478,12 @@ export class CloudStore {
             } else {
               clearOfflineSnapshot(this.user);
             }
+          } else if (
+            filteredRemote.conversations.length !== this.remote.state.conversations.length
+          ) {
+            this.edits.push(() => filteredRemote);
+          } else if (offline) {
+            clearOfflineSnapshot(this.user);
           }
         }
         // Rebase temporary startup edits onto the authenticated cloud snapshot.
@@ -490,6 +608,8 @@ export class CloudStore {
             state: stripLocalExecution(state),
             importing: this.importing,
           });
+          const hadDeletion =
+            state.conversations.length < this.remote.state.conversations.length;
           this.remote = {
             state,
             revision,
@@ -497,7 +617,7 @@ export class CloudStore {
           };
           this.importing = false;
           this.edits.splice(0, batch.length);
-          if (!this.edits.length) {
+          if (!this.edits.length || hadDeletion) {
             clearOfflineSnapshot(this.user);
             this.retryCount = 0;
             this.clearRetry();

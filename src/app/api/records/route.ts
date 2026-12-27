@@ -88,16 +88,52 @@ export const POST = route(async (req) => {
 });
 export const DELETE = route(async (req) => {
   const { id, client } = await identity(req);
-  if (new URL(req.url).searchParams.get("table") === "history") {
-    const confirm = await body(
+  const params = new URL(req.url).searchParams;
+  const scope = params.get("scope");
+  if (scope === "projects") {
+    await body(req, z.object({ confirm: z.literal("DELETE_ALL_PROJECTS") }));
+    for (const table of [
+      "research_projects",
+      "automation_workflows",
+      "dev_team_projects",
+    ] as const) {
+      checked(await client.from(table).delete().eq("user_id", id));
+    }
+    // Remove cloud Studio projects if present via owner-isolated RPC or direct delete.
+    const studioRows = await client
+      .from("studio_projects")
+      .select("id,name,revision")
+      .eq("owner_id", id);
+    if (!studioRows.error && Array.isArray(studioRows.data)) {
+      for (const proj of studioRows.data) {
+        const p = proj as { id: string; name: string; revision: number };
+        await client.rpc("studio_push", {
+          project_id: p.id,
+          title: p.name,
+          expected: p.revision,
+          changes: {},
+          remove_project: true,
+        });
+      }
+    }
+    return { ok: true, scope: "projects" };
+  }
+  if (scope === "artifacts" || params.get("table") === "history") {
+    await body(
       req,
-      z.object({ confirm: z.literal("delete execution content") }),
+      z.object({
+        confirm: z.enum(["delete execution content", "CLEAR_EXECUTION_HISTORY"]),
+      }),
     );
-    if (confirm)
-      checked(
-        await client.from("agent_execution_events").delete().eq("user_id", id),
-      );
-    return { ok: true };
+    // Never touch usage_records, agent_tasks, or usage_limits.
+    checked(
+      await client.from("agent_execution_events").delete().eq("user_id", id),
+    );
+    const rtEvents = await client.from("runtime_events").delete().eq("user_id", id);
+    if (rtEvents.error && rtEvents.error.code !== "42P01" && rtEvents.error.code !== "PGRST205") {
+      console.warn("[orivelo:data-controls] runtime_events_clear_skipped");
+    }
+    return { ok: true, scope: "artifacts" };
   }
   const { table, key } = await body(
     req,

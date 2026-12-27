@@ -1,5 +1,54 @@
 import { database, checked } from "./database";
 import { Problem } from "./security";
+export interface AccountQuotaStatus {
+  dailyUsed: number;
+  dailyLimit: number;
+  dailyResetsAt: string | null;
+  minuteUsed: number;
+  minuteLimit: number;
+  minuteResetsAt: string | null;
+  concurrentUsed: number;
+  concurrentLimit: number;
+  uploadDailyUsed: number;
+  uploadDailyLimit: number;
+}
+
+export async function getQuotaStatus(id: string): Promise<AccountQuotaStatus | null> {
+  try {
+    const res = await database().rpc("forge_quota_status", { u: id });
+    if (res.error || !res.data || typeof res.data !== "object") return null;
+    const d = res.data as Partial<AccountQuotaStatus>;
+    if (typeof d.dailyUsed !== "number" || typeof d.dailyLimit !== "number") return null;
+    return {
+      dailyUsed: d.dailyUsed,
+      dailyLimit: d.dailyLimit,
+      dailyResetsAt: typeof d.dailyResetsAt === "string" ? d.dailyResetsAt : null,
+      minuteUsed: typeof d.minuteUsed === "number" ? d.minuteUsed : 0,
+      minuteLimit: typeof d.minuteLimit === "number" ? d.minuteLimit : 30,
+      minuteResetsAt: typeof d.minuteResetsAt === "string" ? d.minuteResetsAt : null,
+      concurrentUsed: typeof d.concurrentUsed === "number" ? d.concurrentUsed : 0,
+      concurrentLimit: typeof d.concurrentLimit === "number" ? d.concurrentLimit : 2,
+      uploadDailyUsed: typeof d.uploadDailyUsed === "number" ? d.uploadDailyUsed : 0,
+      uploadDailyLimit: typeof d.uploadDailyLimit === "number" ? d.uploadDailyLimit : 30,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatResetEta(iso: string | null): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(1, Math.ceil((ts - Date.now()) / 1000));
+  if (diffSec < 120) return ` Resets in ${diffSec}s.`;
+  const mins = Math.ceil(diffSec / 60);
+  if (mins < 120) return ` Resets in ${mins}m.`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return ` Resets in ${hrs}h${remMins > 0 ? ` ${remMins}m` : ""} (${new Date(ts).toISOString().slice(11, 16)} UTC).`;
+}
+
 export async function reserve(id: string, request: string, kind: string) {
   const status = checked(
     await database().rpc("forge_reserve", {
@@ -10,13 +59,36 @@ export async function reserve(id: string, request: string, kind: string) {
   );
   if (status === "duplicate")
     throw new Problem(409, "This request already ran.");
-  if (status !== "ok")
-    throw new Problem(
-      429,
-      status === "busy"
-        ? "Too many active requests."
-        : "Usage limit reached. Try again later.",
-    );
+  if (status !== "ok") {
+    const quota = await getQuotaStatus(id);
+    if (status === "busy") {
+      const detail = quota
+        ? ` (${quota.concurrentUsed}/${quota.concurrentLimit} active)`
+        : "";
+      throw new Problem(429, `Too many active requests${detail}. Wait for the current turn to finish.`);
+    }
+    if (quota) {
+      if (kind === "upload" && quota.uploadDailyUsed >= quota.uploadDailyLimit) {
+        throw new Problem(
+          429,
+          `Daily upload limit reached (${quota.uploadDailyUsed}/${quota.uploadDailyLimit}).${formatResetEta(quota.dailyResetsAt)}`,
+        );
+      }
+      if (quota.minuteUsed >= quota.minuteLimit) {
+        throw new Problem(
+          429,
+          `Request burst limit reached (${quota.minuteUsed}/${quota.minuteLimit} per minute).${formatResetEta(quota.minuteResetsAt)}`,
+        );
+      }
+      if (quota.dailyUsed >= quota.dailyLimit) {
+        throw new Problem(
+          429,
+          `Daily request limit reached (${quota.dailyUsed}/${quota.dailyLimit} in the last 24h).${formatResetEta(quota.dailyResetsAt)}`,
+        );
+      }
+    }
+    throw new Problem(429, "Usage limit reached. Try again later.");
+  }
 }
 export async function finish(id: string, request: string, status: string) {
   checked(

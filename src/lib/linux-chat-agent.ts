@@ -66,6 +66,7 @@ export interface RunLinuxChatAgentOptions {
   sessionId: string;
   projectId?: string;
   prompt: string;
+  recentHistory?: Array<{ role: "user" | "assistant"; content: string }>;
   signal: AbortSignal;
   model?: string;
   maxIterations?: number;
@@ -208,7 +209,7 @@ export async function runLinuxChatAgent(
           });
           if (f.path === "package.json") hasPackageJson = true;
         }
-        existingContextNote = `\nExisting project files in ${projectId}: ${existingProj.files.map((f) => f.path).join(", ")}. Modify existing files when making follow-up changes.`;
+        existingContextNote = `\nExisting project files in ${projectId}: ${existingProj.files.map((f) => `${f.path} (${f.content.length}B)`).join(", ")}. Modify existing files when making follow-up changes.`;
       }
     } catch {
       // Ignore storage read issues.
@@ -319,10 +320,17 @@ export async function runLinuxChatAgent(
     }
   }
 
+  const historyBlock = options.recentHistory?.length
+    ? `\nRecent conversation context:\n${options.recentHistory
+        .slice(-4)
+        .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.replace(/\s+/g, " ").trim().slice(0, 420)}`)
+        .join("\n")}\nUse this context to understand short follow-ups (e.g. "Do what you want", "continue", "make it better") and immediately build or update files.`
+    : "";
+
   const messages: AgentTurnMessage[] = [
     {
       role: "user",
-      content: `${options.prompt}${existingContextNote}${guestActive ? "" : "\nRuntime selected: lightweight workspace. For static HTML projects, write files and call preview_url to compile and check local assets. Do not request shell commands or install dependencies unless the task actually requires them; browser preview validation does not execute JavaScript tests."}`,
+      content: `${options.prompt}${historyBlock}${existingContextNote}${guestActive ? "" : "\nRuntime selected: lightweight workspace. For static HTML projects, write files and call preview_url to compile and check local assets. Do not request shell commands or install dependencies unless the task actually requires them; browser preview validation does not execute JavaScript tests."}`,
     },
   ];
 
@@ -384,46 +392,69 @@ export async function runLinuxChatAgent(
       text?: string;
       toolCalls?: ToolCallMsg[];
       actionErrors?: string[];
-    };
-    try {
-      const turnRes = await fetchFn("/api/runtime", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: MODEL_TURN_STREAM,
-          "x-forge-user": options.userId,
-        },
-        body: JSON.stringify({
-          action: "sandbox_model_turn",
-          runtimeTarget: "linux",
-          sessionId: options.sessionId,
-          prompt: options.prompt,
-          messages: requestMessages,
-          timezone:
-            typeof Intl !== "undefined"
-              ? Intl.DateTimeFormat().resolvedOptions().timeZone
-              : undefined,
-          ...(options.model ? { model: options.model } : {}),
-        }),
-        signal: turnSignal,
-      });
-      let waitingShown = false;
-      turn = await readModelTurn<typeof turn>(turnRes, turnSignal, () => {
-        if (!waitingShown) {
-          waitingShown = true;
-          emit("Waiting for model response");
+    } | undefined;
+    const turnPayload = JSON.stringify({
+      action: "sandbox_model_turn",
+      runtimeTarget: "linux",
+      sessionId: options.sessionId,
+      prompt: options.prompt,
+      messages: requestMessages,
+      timezone:
+        typeof Intl !== "undefined"
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone
+          : undefined,
+      ...(options.model ? { model: options.model } : {}),
+    });
+    const maxFetchAttempts = 2;
+    for (let attempt = 0; attempt < maxFetchAttempts; attempt++) {
+      try {
+        const turnRes = await fetchFn("/api/runtime", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: MODEL_TURN_STREAM,
+            "x-forge-user": options.userId,
+          },
+          body: turnPayload,
+          signal: turnSignal,
+        });
+        if (
+          attempt + 1 < maxFetchAttempts &&
+          (turnRes.status === 502 || turnRes.status === 503 || turnRes.status === 504)
+        ) {
+          emit("Retrying model connection…");
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
         }
-      });
-    } catch (err) {
-      options.signal.throwIfAborted();
-      if (turnSignal.aborted) {
-        throw new Error("Model request timed out. Saved project files are preserved; retry when connected.");
+        let waitingShown = false;
+        turn = await readModelTurn<typeof turn>(turnRes, turnSignal, () => {
+          if (!waitingShown) {
+            waitingShown = true;
+            emit("Waiting for model response");
+          }
+        });
+        break;
+      } catch (err) {
+        options.signal.throwIfAborted();
+        if (
+          attempt + 1 < maxFetchAttempts &&
+          err instanceof TypeError &&
+          !turnSignal.aborted
+        ) {
+          emit("Reconnecting to model runtime…");
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        if (turnSignal.aborted) {
+          throw new Error("Model request timed out. Saved project files are preserved; retry when connected.");
+        }
+        if (err instanceof TypeError) {
+          throw new Error("Connection to the model runtime was interrupted. Saved project files are preserved; retry when connected.", { cause: err });
+        }
+        throw err;
       }
-      if (err instanceof TypeError) {
-        throw new Error("Connection to the model runtime was interrupted. Saved project files are preserved; retry when connected.", { cause: err });
-      }
-      throw err;
     }
+    turn = turn!;
     if (turn.modelUsed) lastModelUsed = turn.modelUsed;
     if (turn.text?.trim()) lastText = turn.text.trim();
 

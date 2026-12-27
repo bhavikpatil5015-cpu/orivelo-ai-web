@@ -263,8 +263,18 @@ export const POST = route(async (req) => {
           user_id: id,
           task_id: turnRequestId,
           step: 0,
-          input_tokens: typeof result.input === "number" ? result.input : null,
-          output_tokens: typeof result.output === "number" ? result.output : null,
+          input_tokens:
+            typeof result.input === "number"
+              ? result.input
+              : typeof result.estimatedInput === "number"
+                ? result.estimatedInput
+                : null,
+          output_tokens:
+            typeof result.output === "number"
+              ? result.output
+              : typeof result.estimatedOutput === "number"
+                ? result.estimatedOutput
+                : null,
           provider: modelUsed.provider,
           model_id: modelUsed.id,
         });

@@ -265,11 +265,30 @@ export function useConversations(
           current?.project ||
           `proj_${id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48)}`;
         const localProjSummary = getLocalProjectFileSummary(userId, convProjectId);
+        const priorMessages = (current?.messages ?? []).filter(
+          (m) => m.id !== prompt.id,
+        );
+        const hasPreviousDevContext =
+          (current?.mode === "agent") ||
+          Boolean(current?.project) ||
+          priorMessages.some(
+            (m) =>
+              Boolean(m.artifacts?.length) ||
+              (m.role === "user" &&
+                classifyPrompt({ prompt: m.content }).pipeline === "agent"),
+          );
+        const recentHistory = priorMessages.slice(-4).map((m) => ({
+          role: m.role,
+          content: m.content.slice(0, 500),
+        }));
         const promptCheck = classifyPrompt({
           prompt: prompt.content,
           hasFiles: fileIds.length > 0,
           hasActiveProject: localProjSummary.count > 0,
           projectFileCount: localProjSummary.count,
+          conversationTurns: priorMessages.length,
+          conversationMode: resolvedMode ?? current?.mode ?? mode,
+          hasPreviousDevContext,
         });
         const isActionableDev =
           !promptCheck.isCodeQuestionOnly &&
@@ -294,6 +313,7 @@ export function useConversations(
               sessionId: runId,
               projectId: convProjectId,
               prompt: prompt.content,
+              recentHistory,
               signal,
               model: selectedModel,
               onApprovalRequired: async ({ detail }) =>
@@ -506,6 +526,7 @@ export function useConversations(
     [
       current?.mode,
       current?.project,
+      current?.messages,
       mode,
       update,
       flash,

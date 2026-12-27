@@ -75,6 +75,7 @@ export interface AccountQuotaCheckResult {
   remainingNeurons: number;
   requestCount: number;
   maxDailyRequests: number;
+  resetsAt?: string;
   source: "supabase-provider" | "supabase-all-usage" | "injected-test";
   error?: string;
 }
@@ -100,6 +101,8 @@ export interface WorkersAiCompletionResult {
   text: string;
   input: number | null;
   output: number | null;
+  estimatedInput?: number;
+  estimatedOutput?: number;
   toolCalls?: ToolCallRecord[];
   reasoning?: string;
   estimatedNeurons: number;
@@ -131,6 +134,13 @@ function utcDayStartIso(now = Date.now()): string {
   const d = new Date(now);
   return new Date(
     Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()),
+  ).toISOString();
+}
+
+export function nextUtcMidnightIso(now = Date.now()): string {
+  const d = new Date(now);
+  return new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1),
   ).toISOString();
 }
 
@@ -414,7 +424,7 @@ export async function checkAccountWideWorkersAiQuota(
       .select("input_tokens,output_tokens")
       .eq("provider", WORKERS_AI_PROVIDER_ID)
       .gte("created_at", sinceIso)
-      .limit(1000);
+      .limit(2000);
 
     // If the optional `provider` column migration hasn't been applied, fall back
     // conservatively to ALL usage_records created today UTC (over-counting is safer).
@@ -424,7 +434,7 @@ export async function checkAccountWideWorkersAiQuota(
         .from("usage_records")
         .select("input_tokens,output_tokens")
         .gte("created_at", sinceIso)
-        .limit(1000);
+        .limit(2000);
     }
 
     if (query.error) {
@@ -459,6 +469,7 @@ export async function checkAccountWideWorkersAiQuota(
       remainingNeurons: Math.max(0, maxDailyNeurons - usedNeurons),
       requestCount: rows.length,
       maxDailyRequests,
+      resetsAt: nextUtcMidnightIso(now),
       source,
     };
   } catch (err) {
@@ -732,7 +743,7 @@ function sanitizeWorkersAiError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/kado_live_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
+    .replace(/sk-[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
     .replace(/sb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
     .slice(0, 180);
 }
@@ -1191,6 +1202,8 @@ export async function runWorkersAiCompletion(
   let totalReasoning = "";
   let totalInput: number | null = null;
   let totalOutput: number | null = null;
+  let totalEstInput = 0;
+  let totalEstOutput = 0;
   let totalNeurons = 0;
   let firstBudget = 0;
   let continuationsUsed = 0;
@@ -1290,6 +1303,10 @@ export async function runWorkersAiCompletion(
     }
     if (hopResult.input !== null) totalInput = (totalInput ?? 0) + hopResult.input;
     if (hopResult.output !== null) totalOutput = (totalOutput ?? 0) + hopResult.output;
+    totalEstInput += hopResult.input ?? estInputTokens;
+    totalEstOutput +=
+      hopResult.output ??
+      Math.max(1, Math.ceil((hopResult.text.length + hopResult.reasoning.length) / 3.5));
     totalNeurons += hopResult.estimatedNeurons;
     remainingNeurons = Math.max(0, remainingNeurons - hopResult.estimatedNeurons);
     if (hopResult.toolCalls.length > 0) finalToolCalls = hopResult.toolCalls;
@@ -1355,6 +1372,8 @@ export async function runWorkersAiCompletion(
     ...(partial ? { partial: true } : {}),
     input: totalInput,
     output: totalOutput,
+    estimatedInput: totalEstInput,
+    estimatedOutput: totalEstOutput,
     ...(finalToolCalls.length ? { toolCalls: finalToolCalls } : {}),
     ...(totalReasoning.trim() ? { reasoning: totalReasoning.trim() } : {}),
     estimatedNeurons: totalNeurons,

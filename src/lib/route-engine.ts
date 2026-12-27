@@ -66,6 +66,8 @@ export interface RouteContextSignals {
   attachmentBytes?: number;
   structuredOutput?: boolean;
   projectFileCount?: number;
+  conversationMode?: "assistant" | "agent";
+  hasPreviousDevContext?: boolean;
   freeOnly?: boolean;
 }
 
@@ -239,6 +241,10 @@ const GREETING_PATTERNS: RegExp[] = [
   /^(?:hi|hello|hey|namaste|नमस्ते|hola|yo|sup|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|shukriya|dhanyawad|ok|okay|cool|great)[\s!.?]*$/i,
 ];
 
+const CONTEXTUAL_CONTINUATION_PATTERNS: RegExp[] = [
+  /^(?:do\s+what(?:ever)?\s+you\s+want|your\s+choice|you\s+decide|up\s+to\s+you|surprise\s+me|anything\s+(?:good|modern|nice|clean)|go\s+ahead|proceed|continue|keep\s+going|finish\s+(?:it|this|that)|build\s+(?:it|this|that)|make\s+(?:it|this|that)|create\s+(?:it|this|that)|implement\s+(?:it|this|that)|start\s+building|just\s+(?:build|do|make)\s+it|yes,?\s*(?:please|do\s+it|go\s+ahead|build\s+it|proceed)|ok(?:ay)?,?\s*(?:do\s+it|go\s+ahead|build\s+it|proceed)|make\s+it\s+(?:better|nicer|modern|interactive|work|responsive|complete)|improve\s+(?:it|this|that)|complete\s+(?:it|this|that)|ship\s+it)[\s!.?]*$/i,
+];
+
 function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 3.5));
 }
@@ -337,6 +343,36 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       confidence: 0.98,
       reason: "Simple greeting or conversational turn.",
       suggestStudio: false,
+    };
+  }
+
+  // 2b. Contextual continuation inside an active project or dev conversation
+  const hasDevContext =
+    hasActiveProject ||
+    signals.conversationMode === "agent" ||
+    Boolean(signals.hasPreviousDevContext);
+  if (
+    hasDevContext &&
+    prompt.length < 100 &&
+    CONTEXTUAL_CONTINUATION_PATTERNS.some((p) => p.test(prompt))
+  ) {
+    return {
+      category: hasActiveProject ? "project_modification" : "software_development",
+      complexity: "medium",
+      pipeline: "agent",
+      requiresReasoning: true,
+      requiresCoding: true,
+      requiresTools: true,
+      requiresVision: false,
+      requiresResearch: false,
+      requiresStructuredOutput,
+      requiredContextWindow: Math.max(requiredContextWindow, hasActiveProject ? 16384 : 8192),
+      isCodeQuestionOnly: false,
+      requiresAuthorization: false,
+      suggestedWorkflow: ["code_generation", "validation"],
+      confidence: 0.9,
+      reason: "Contextual follow-up continues active development task in Agent mode.",
+      suggestStudio: true,
     };
   }
 

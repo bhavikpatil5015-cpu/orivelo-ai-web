@@ -49,7 +49,7 @@ export function researchPlan(input: Job) {
   if (
     input.files.length ||
     p.length > 500 ||
-    /[@`\n]|(?:password|secret|token|api[ _-]?key|bearer|cookie|credential|private key|kado_live|sk-|eyJ\w+\.|\d{8}|[\w-]{32,})/i.test(
+    /[@`\n]|(?:password|secret|token|api[ _-]?key|bearer|cookie|credential|private key|sk-|eyJ\w+\.|\d{8}|[\w-]{32,})/i.test(
       p,
     )
   )

@@ -35,6 +35,7 @@ import { ProfileSection } from "./settings/profile-section";
 import { DiagnosticsSection } from "./settings/diagnostics-section";
 import { UsageSection } from "./settings/usage-section";
 import { IntegrationsSection } from "./settings/integrations-section";
+import { DataControlsSection } from "./settings/data-controls-section";
 import type { OriveloState, Update } from "@/lib/workspace";
 
 export function Account({
@@ -119,6 +120,7 @@ type Category =
   | "usage"
   | "diagnostics"
   | "development"
+  | "data-controls"
   | "privacy"
   | "security"
   | "about";
@@ -132,6 +134,7 @@ const categories: { id: Category; label: string; icon: typeof User }[] = [
   { id: "usage", label: "Usage", icon: Activity },
   { id: "diagnostics", label: "Diagnostics", icon: Activity },
   { id: "development", label: "Development", icon: Code2 },
+  { id: "data-controls", label: "Data Controls", icon: Trash2 },
   { id: "privacy", label: "Data & Privacy", icon: Shield },
   { id: "security", label: "Security", icon: Lock },
   { id: "about", label: "About", icon: Info },
@@ -156,6 +159,7 @@ export function Settings({
   imported,
   importLegacy,
   clear,
+  onDeleteConversation,
   isAdmin = false,
   email = "",
   syncState = "synced",
@@ -168,6 +172,7 @@ export function Settings({
   imported: boolean;
   importLegacy: () => Promise<void>;
   clear?: () => void;
+  onDeleteConversation?: (id: string) => void;
   isAdmin?: boolean;
   email?: string;
   syncState?: "loading" | "saving" | "synced" | "error" | "offline";
@@ -451,7 +456,17 @@ export function Settings({
 
         {category === "integrations" && <IntegrationsSection userId={user} />}
 
-        {category === "usage" && <UsageSection usage={usage} />}
+        {category === "usage" && <UsageSection usage={usage} userId={user} />}
+
+        {category === "data-controls" && (
+          <DataControlsSection
+            user={user}
+            state={state}
+            update={update}
+            onDeleteConversation={onDeleteConversation}
+            onClearConversations={clear}
+          />
+        )}
 
         {category === "security" && (
           <div className="settings-section">

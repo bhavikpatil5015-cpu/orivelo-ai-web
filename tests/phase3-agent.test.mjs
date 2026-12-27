@@ -174,7 +174,7 @@ test("Phase 3: review-only skips Developer, blocks secret leaks, and enforces ca
   assert.equal(reviewRes.run.rolesInvoked.includes("Developer"), false);
 
   // Secret leak blocks Reviewer completion
-  project = createFileTool(project, "leak.js", 'const k = "kado_live_1234567890abcdef";\n').project;
+  project = createFileTool(project, "leak.js", 'const k = "sb_secret_1234567890abcdef";\n').project;
   const blocked = await runDevAgentWorkflow(
     "user-3",
     project,
