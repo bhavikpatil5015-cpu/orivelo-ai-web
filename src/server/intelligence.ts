@@ -75,8 +75,7 @@ export function sanitizeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/kado_live_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
-    .replace(/sk-or-[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
+    .replace(/sk-[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
     .replace(/sb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
     .slice(0, 160);
 }
@@ -96,6 +95,14 @@ export async function complete(
     reasoningEffort?: "low" | "medium" | "xhigh";
     allowContinuation?: boolean;
     actionTurn?: boolean;
+    onUsage?: (usage: {
+      input: number | null;
+      output: number | null;
+      estimatedInput: number;
+      estimatedOutput: number;
+      estimatedNeurons: number;
+      partial: boolean;
+    }) => void;
   },
 ) {
   void userId;
@@ -103,7 +110,16 @@ export async function complete(
   const out = await runWorkersAiCompletion(model, messages, signal, delta, {
     ...options, structured, freeOnly: true,
   });
-  return { text: out.text, input: out.input, output: out.output,
+  return {
+    text: out.text,
+    input: out.input,
+    output: out.output,
+    ...(out.input === null && typeof out.estimatedInput === "number"
+      ? { estimatedInput: out.estimatedInput }
+      : {}),
+    ...(out.output === null && typeof out.estimatedOutput === "number"
+      ? { estimatedOutput: out.estimatedOutput }
+      : {}),
     ...(out.toolCalls?.length ? { toolCalls: out.toolCalls } : {}),
     ...(out.partial ? { partial: true } : {}),
   };

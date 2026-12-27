@@ -151,7 +151,10 @@ export function ChatArtifactsPanel({
   const testsArt = artifacts.find((a): a is TestsArtifact => a.kind === "tests");
 
   const [tab, setTab] = useState<PanelTab>(
-    previewArt && isValidPreviewUrl(previewArt.previewUrl)
+    previewArt &&
+      (isValidPreviewUrl(previewArt.previewUrl) ||
+        (previewArt.status === "ready" &&
+          Boolean(filesArt?.files.some((f) => /(^|\/)index\.html$/i.test(f.path)))))
       ? "preview"
       : filesArt
         ? "files"
@@ -317,6 +320,21 @@ export function ChatArtifactsPanel({
                     : "Stopped"}
             </span>
           )}
+          {previewArt && (
+            isValidPreviewUrl(liveUrl) ||
+            (previewStatus === "ready" &&
+              Boolean(filesArt?.files.some((f) => /(^|\/)index\.html$/i.test(f.path))))
+          ) && (
+            <button
+              type="button"
+              className="iconbtn"
+              title={fullscreen ? "Exit fullscreen" : "Fullscreen preview"}
+              aria-label="Toggle fullscreen preview"
+              onClick={() => setFullscreen((f) => !f)}
+            >
+              {fullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
+          )}
           {previewArt && isValidPreviewUrl(liveUrl) && (
             <>
               <button
@@ -338,15 +356,6 @@ export function ChatArtifactsPanel({
               >
                 <ExternalLink size={13} />
               </a>
-              <button
-                type="button"
-                className="iconbtn"
-                title={fullscreen ? "Exit fullscreen" : "Fullscreen preview"}
-                aria-label="Toggle fullscreen preview"
-                onClick={() => setFullscreen((f) => !f)}
-              >
-                {fullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              </button>
               {userId && (
                 <button
                   type="button"

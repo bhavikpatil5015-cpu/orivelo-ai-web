@@ -56,7 +56,7 @@ test("cortex analyzer detects dependencies, secrets, and token estimates", () =>
     },
     {
       path: "src/app.js",
-      content: '// TODO fix\neval("1+1")\nconst k = "kado_live_1234567890";\n',
+      content: '// TODO fix\neval("1+1")\nconst k = "sb_secret_1234567890";\n',
       updatedAt: 1,
     },
   ]);

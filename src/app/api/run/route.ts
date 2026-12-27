@@ -16,9 +16,11 @@ import { documentText } from "@/server/files";
 import {
   reserve,
   finish,
+  heartbeatTask,
   checkSearchQuota,
   recordSearchUsage,
 } from "@/server/usage";
+import { logDiagnosticEvent } from "@/server/diagnostics";
 import {
   appendDurableEvent,
   ensureDurableSession,
@@ -210,8 +212,12 @@ export const POST = route(async (req) => {
             closed = true;
           }
         }
+        const runStartedAt = Date.now();
         const heartbeat = setInterval(() => {
-          if (!combinedSignal.aborted) send({ heartbeat: true });
+          if (!combinedSignal.aborted) {
+            send({ heartbeat: true });
+            void heartbeatTask(id, key);
+          }
         }, 15000);
         try {
           send({
@@ -306,64 +312,125 @@ export const POST = route(async (req) => {
                   stageModel?.provider ?? "cloudflare-workers-ai";
                 let usedModelId =
                   stageModel?.id ?? DEFAULT_WORKERS_AI_MODEL;
-                const answer = useRouteFallback
-                  ? await (async () => {
-                      const fbOut = await executeWithRouteFallback({
-                        initialModel: stageModel!,
-                        classification: routeDecision.classification,
-                        catalog: activeCatalog.models,
-                        signal: combinedSignal,
-                        freeOnly,
-                        maxFallbacks: 0,
-                        onFallback: (fb) => {
-                          send({
-                            event: "model_fallback",
-                            route: fb,
-                          });
+                let partialUsage: {
+                  input: number | null;
+                  output: number | null;
+                  estimatedInput: number;
+                  estimatedOutput: number;
+                } | null = null;
+                let stageUsageRecorded = false;
+                const stageStartedAt = Date.now();
+                let answer: Awaited<ReturnType<typeof complete>>;
+                try {
+                  answer = useRouteFallback
+                    ? await (async () => {
+                        const fbOut = await executeWithRouteFallback({
+                          initialModel: stageModel!,
+                          classification: routeDecision.classification,
+                          catalog: activeCatalog.models,
+                          signal: combinedSignal,
+                          freeOnly,
+                          maxFallbacks: 0,
+                          onFallback: (fb) => {
+                            send({
+                              event: "model_fallback",
+                              route: fb,
+                            });
+                          },
+                          run: (model) =>
+                            complete(
+                              messages,
+                              combinedSignal,
+                              () => {},
+                              input.structured && last,
+                              id,
+                              model.id,
+                              {
+                                taskCategory: routeDecision.classification.category,
+                                onUsage: (u) => {
+                                  partialUsage = u;
+                                },
+                                ...(enableThinking
+                                  ? { enableThinking: true, reasoningEffort: "low" as const }
+                                  : {}),
+                              },
+                            ),
+                        });
+                        usedProvider = fbOut.modelUsed.provider;
+                        usedModelId = fbOut.modelUsed.id;
+                        return fbOut.result;
+                      })()
+                    : await complete(
+                        messages,
+                        combinedSignal,
+                        () => {},
+                        input.structured && last,
+                        id,
+                        DEFAULT_WORKERS_AI_MODEL,
+                        {
+                          taskCategory: routeDecision.classification.category,
+                          onUsage: (u) => {
+                            partialUsage = u;
+                          },
+                          ...(enableThinking
+                            ? { enableThinking: true, reasoningEffort: "low" as const }
+                            : {}),
                         },
-                        run: (model) =>
-                          complete(
-                            messages,
-                            combinedSignal,
-                            () => {},
-                            input.structured && last,
-                            id,
-                            model.id,
-                            {
-                              taskCategory: routeDecision.classification.category,
-                              ...(enableThinking
-                                ? { enableThinking: true, reasoningEffort: "low" as const }
-                                : {}),
-                            },
-                          ),
-                      });
-                      usedProvider = fbOut.modelUsed.provider;
-                      usedModelId = fbOut.modelUsed.id;
-                      return fbOut.result;
-                    })()
-                  : await complete(
-                      messages,
-                      combinedSignal,
-                      () => {},
-                      input.structured && last,
-                      id,
-                      DEFAULT_WORKERS_AI_MODEL,
-                      {
-                        taskCategory: routeDecision.classification.category,
-                        ...(enableThinking
-                          ? { enableThinking: true, reasoningEffort: "low" as const }
-                          : {}),
-                      },
-                    );
+                      );
+                } catch (stageErr) {
+                  // Record actual/estimated provider tokens consumed before failure or abort.
+                  const u = partialUsage as {
+                    input: number | null;
+                    output: number | null;
+                    estimatedInput: number;
+                    estimatedOutput: number;
+                  } | null;
+                  if (u && !stageUsageRecorded) {
+                    stageUsageRecorded = true;
+                    await recordUsageRecord({
+                      ...base,
+                      input_tokens: typeof u.input === "number" ? u.input : u.estimatedInput,
+                      output_tokens: typeof u.output === "number" ? u.output : u.estimatedOutput,
+                      provider: usedProvider,
+                      model_id: usedModelId,
+                    }).catch(() => {});
+                  }
+                  throw stageErr;
+                }
+                const resolvedIn =
+                  typeof answer.input === "number"
+                    ? answer.input
+                    : typeof answer.estimatedInput === "number"
+                      ? answer.estimatedInput
+                      : null;
+                const resolvedOut =
+                  typeof answer.output === "number"
+                    ? answer.output
+                    : typeof answer.estimatedOutput === "number"
+                      ? answer.estimatedOutput
+                      : null;
+                stageUsageRecorded = true;
                 checked(
                   await recordUsageRecord({
                     ...base,
-                    input_tokens: answer.input,
-                    output_tokens: answer.output,
+                    input_tokens: resolvedIn,
+                    output_tokens: resolvedOut,
                     provider: usedProvider,
                     model_id: usedModelId,
                   }),
                 );
+                logDiagnosticEvent("info", {
+                  scope: "run",
+                  event: "stage_usage",
+                  requestId: key,
+                  provider: usedProvider,
+                  model: usedModelId,
+                  durationMs: Date.now() - stageStartedAt,
+                  inputTokens: answer.input,
+                  outputTokens: answer.output,
+                  estimatedInputTokens: answer.estimatedInput ?? null,
+                  estimatedOutputTokens: answer.estimatedOutput ?? null,
+                });
                 combinedSignal.throwIfAborted();
                 send({ event: "validation_started", stage: "Validating response" });
                 const validated = verify(
@@ -403,9 +470,12 @@ export const POST = route(async (req) => {
             message: "Completed",
             idempotencyKey: `done:${key}`,
           }).catch(() => {});
-          console.info("[orivelo:run] completed", {
+          logDiagnosticEvent("info", {
+            scope: "run",
+            event: "completed",
             requestId: key,
             kind: input.kind,
+            durationMs: Date.now() - runStartedAt,
           });
           send({ event: "task_completed", done: true });
         } catch (err) {
@@ -413,6 +483,17 @@ export const POST = route(async (req) => {
             cancel.signal.aborted ||
             req.signal.aborted ||
             Boolean(localSession?.controller.signal.aborted);
+          logDiagnosticEvent(stopped ? "warn" : "error", {
+            scope: "run",
+            event: stopped ? "cancelled" : "failed",
+            requestId: key,
+            kind: input.kind,
+            durationMs: Date.now() - runStartedAt,
+            aborted: combinedSignal.aborted,
+            status: err instanceof Problem ? err.status : null,
+            errorCode: err instanceof Problem ? (err.code ?? null) : null,
+            errorCategory: err instanceof Error ? err.name : "UnknownError",
+          });
           console.error("[orivelo:run] failed", {
             requestId: key,
             kind: input.kind,
@@ -442,13 +523,20 @@ export const POST = route(async (req) => {
               : err instanceof Problem
                 ? err.message
                 : "Generation failed. Please retry.",
+            ...(err instanceof Problem && err.code ? { code: err.code } : {}),
+            ...(err instanceof Problem && err.scope ? { scope: err.scope } : {}),
+            ...(err instanceof Problem && err.resetsAt ? { resetsAt: err.resetsAt } : {}),
           });
         } finally {
           clearInterval(heartbeat);
           globalToolBridge.cancelSession(key, "Run finished");
           if (!closed && !cancel.signal.aborted) {
             closed = true;
-            controller.close();
+            try {
+              controller.close();
+            } catch {
+              /* Controller may already be closed after client disconnect. */
+            }
           }
         }
       }

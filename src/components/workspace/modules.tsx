@@ -33,6 +33,7 @@ export function Modules({
   state,
   update,
   clear,
+  onDeleteConversation,
   user,
   isAdmin,
   importLegacy,
@@ -46,7 +47,8 @@ export function Modules({
   view: View;
   state: OriveloState;
   update: Update;
-  clear: () => void;
+  clear: () => void | Promise<void>;
+  onDeleteConversation?: (id: string) => void | Promise<void>;
   user: string;
   isAdmin: boolean;
   importLegacy: () => Promise<void>;
@@ -118,6 +120,7 @@ export function Modules({
             imported,
             importLegacy,
             clear,
+            onDeleteConversation,
             isAdmin,
             email,
             syncState,

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { identity } from "@/server/auth";
 import { finish, reserve } from "@/server/usage";
 import { recordUsageRecord } from "@/server/workers-ai";
+import { logDiagnosticEvent } from "@/server/diagnostics";
 import { body, Problem, route } from "@/server/security";
 import {
   globalRuntimeSessions,
@@ -64,6 +65,7 @@ const actionSchema = z.object({
   action: z.enum(["cancel", "checkpoint", "resume", "tool_result", "sandbox_model_turn"]),
   runtimeTarget: z.enum(["linux", "browser"]).optional(),
   sessionId: z.uuid(),
+  turnId: z.uuid().optional(),
   label: z.string().trim().min(1).max(200).optional(),
   reason: z.string().trim().min(1).max(300).optional(),
   payload: z.record(z.string(), z.unknown()).optional(),
@@ -134,6 +136,7 @@ export const POST = route(async (req) => {
       input.sessionId,
       input.reason ?? "Cancelled by user",
     );
+    await finish(id, input.sessionId, "cancelled").catch(() => undefined);
     const appended = await appendDurableEvent(
       client,
       input.sessionId,
@@ -213,9 +216,20 @@ export const POST = route(async (req) => {
             },
             ...baseMessages,
           ];
-      const turnRequestId = crypto.randomUUID();
+      const turnStartedAt = Date.now();
+      const turnRequestId = input.turnId ?? crypto.randomUUID();
       signal.throwIfAborted();
-      await reserve(id, turnRequestId, "agent");
+      // Track Agent iterations separately (`agent_turn`) from top-level user requests.
+      await reserve(id, turnRequestId, "agent_turn", {
+        parentTaskId: input.sessionId,
+      });
+      let consumedOnFailure: {
+        input: number | null;
+        output: number | null;
+        estimatedInput: number;
+        estimatedOutput: number;
+        estimatedNeurons: number;
+      } | null = null;
       let turnOutcome: {
         result: Awaited<ReturnType<typeof complete>>;
         modelUsed: { id: string; provider: string };
@@ -244,6 +258,9 @@ export const POST = route(async (req) => {
               {
                 taskCategory: routePlan.decision.classification.category,
                 actionTurn: useLinux,
+                onUsage: (u) => {
+                  consumedOnFailure = u;
+                },
                 ...(model.capabilities.tools && tools.length > 0
                   ? { tools, toolChoice: "auto" as const }
                   : {}),
@@ -251,9 +268,39 @@ export const POST = route(async (req) => {
             ),
         });
       } catch (err) {
-        await finish(id, turnRequestId, signal.aborted ? "cancelled" : "failed").catch(
-          () => undefined,
-        );
+        const failedStatus = signal.aborted ? "cancelled" : "failed";
+        await finish(id, turnRequestId, failedStatus).catch(() => undefined);
+        const partial = consumedOnFailure as {
+          input: number | null;
+          output: number | null;
+          estimatedInput: number;
+          estimatedOutput: number;
+          estimatedNeurons: number;
+        } | null;
+        if (partial) {
+          await recordUsageRecord({
+            user_id: id,
+            task_id: turnRequestId,
+            step: 0,
+            input_tokens: typeof partial.input === "number" ? partial.input : partial.estimatedInput,
+            output_tokens: typeof partial.output === "number" ? partial.output : partial.estimatedOutput,
+            provider: initialModel.provider,
+            model_id: initialModel.id,
+          }).catch(() => {});
+        }
+        logDiagnosticEvent(signal.aborted ? "warn" : "error", {
+          scope: "runtime",
+          event: "sandbox_model_turn_failed",
+          requestId: turnRequestId,
+          sessionId: input.sessionId,
+          provider: initialModel.provider,
+          model: initialModel.id,
+          durationMs: Date.now() - turnStartedAt,
+          aborted: signal.aborted,
+          status: err instanceof Problem ? err.status : null,
+          errorCode: err instanceof Problem ? (err.code ?? null) : null,
+          estimatedNeurons: partial?.estimatedNeurons ?? null,
+        });
         throw err;
       }
       const { result, modelUsed, fallbacksUsed } = turnOutcome;
@@ -263,8 +310,18 @@ export const POST = route(async (req) => {
           user_id: id,
           task_id: turnRequestId,
           step: 0,
-          input_tokens: typeof result.input === "number" ? result.input : null,
-          output_tokens: typeof result.output === "number" ? result.output : null,
+          input_tokens:
+            typeof result.input === "number"
+              ? result.input
+              : typeof result.estimatedInput === "number"
+                ? result.estimatedInput
+                : null,
+          output_tokens:
+            typeof result.output === "number"
+              ? result.output
+              : typeof result.estimatedOutput === "number"
+                ? result.estimatedOutput
+                : null,
           provider: modelUsed.provider,
           model_id: modelUsed.id,
         });
@@ -286,19 +343,25 @@ export const POST = route(async (req) => {
         result.toolCalls && result.toolCalls.length > 0
           ? result.toolCalls
           : structuredToolCalls;
-      console.info("[orivelo:runtime] sandbox_model_turn", {
+      logDiagnosticEvent("info", {
+        scope: "runtime",
+        event: "sandbox_model_turn",
+        requestId: turnRequestId,
+        sessionId: input.sessionId,
         provider: modelUsed.provider,
-        runtimeTarget: useLinux ? "linux" : "browser",
-        modelUsed: modelUsed.id,
-        catalogSource: activeCatalog.source,
-        toolCount: tools.length,
-        toolCallsReturned: finalToolCalls.length,
-        actionParseErrors: parsed.errors.length,
-        fallbacksUsed,
+        model: modelUsed.id,
+        durationMs: Date.now() - turnStartedAt,
+        inputTokens: result.input,
+        outputTokens: result.output,
+        estimatedInputTokens: result.estimatedInput ?? null,
+        estimatedOutputTokens: result.estimatedOutput ?? null,
+        toolCalls: finalToolCalls.length,
+        partial: Boolean(result.partial),
       });
       return {
         ok: true,
         sessionId: input.sessionId,
+        turnId: turnRequestId,
         provider: modelUsed.provider,
         modelUsed: modelUsed.id,
         catalogSource: activeCatalog.source,
@@ -312,10 +375,19 @@ export const POST = route(async (req) => {
     if (req.headers.get("Accept")?.includes(MODEL_TURN_STREAM)) {
       return streamModelTurn(deadline, runTurn, (err) =>
         err instanceof Problem
-          ? { error: err.message, status: err.status }
+          ? {
+              error: err.message,
+              status: err.status,
+              ...(err.code ? { code: err.code } : {}),
+              ...(err.scope ? { scope: err.scope } : {}),
+              ...(err.resetsAt ? { resetsAt: err.resetsAt } : {}),
+              ...(typeof err.retryAfterSeconds === "number"
+                ? { retryAfterSeconds: Math.ceil(err.retryAfterSeconds) }
+                : {}),
+            }
           : deadline.aborted
-            ? { error: "Model runtime timed out or was disconnected. Your saved files are preserved.", status: 504 }
-            : { error: "Model runtime unavailable. Please try again.", status: 503 },
+            ? { error: "Model runtime timed out or was disconnected. Your saved files are preserved.", status: 504, code: "timeout" }
+            : { error: "Model runtime unavailable. Please try again.", status: 503, code: "service_unavailable" },
       );
     }
     return runTurn(deadline);

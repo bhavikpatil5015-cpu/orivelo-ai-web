@@ -66,6 +66,7 @@ export interface RunLinuxChatAgentOptions {
   sessionId: string;
   projectId?: string;
   prompt: string;
+  recentHistory?: Array<{ role: "user" | "assistant"; content: string }>;
   signal: AbortSignal;
   model?: string;
   maxIterations?: number;
@@ -117,6 +118,37 @@ function isTestCmd(cmd: string): boolean {
 
 function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function findMissingLinkedHtmlPages(files: Map<string, string>): string[] {
+  const missing = new Set<string>();
+  const hrefRe = /\bhref\s*=\s*["']([^"'#?]+\.html)["']/gi;
+  for (const [path, content] of files.entries()) {
+    if (!/\.html$/i.test(path)) continue;
+    let m: RegExpExecArray | null;
+    while ((m = hrefRe.exec(content)) !== null) {
+      const raw = m[1].trim();
+      if (/^(?:https?:|data:|mailto:|javascript:)/i.test(raw)) continue;
+      const clean = raw.replace(/^\.\//, "").replace(/^\//, "");
+      if (clean && !files.has(clean)) missing.add(clean);
+    }
+  }
+  return Array.from(missing);
 }
 
 export async function runLinuxChatAgent(
@@ -208,7 +240,7 @@ export async function runLinuxChatAgent(
           });
           if (f.path === "package.json") hasPackageJson = true;
         }
-        existingContextNote = `\nExisting project files in ${projectId}: ${existingProj.files.map((f) => f.path).join(", ")}. Modify existing files when making follow-up changes.`;
+        existingContextNote = `\nExisting project files in ${projectId}: ${existingProj.files.map((f) => `${f.path} (${f.content.length}B)`).join(", ")}. Modify existing files when making follow-up changes.`;
       }
     } catch {
       // Ignore storage read issues.
@@ -319,10 +351,17 @@ export async function runLinuxChatAgent(
     }
   }
 
+  const historyBlock = options.recentHistory?.length
+    ? `\nRecent conversation context:\n${options.recentHistory
+        .slice(-4)
+        .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.replace(/\s+/g, " ").trim().slice(0, 420)}`)
+        .join("\n")}\nUse this context to understand short follow-ups (e.g. "Do what you want", "continue", "make it better") and immediately build or update files.`
+    : "";
+
   const messages: AgentTurnMessage[] = [
     {
       role: "user",
-      content: `${options.prompt}${existingContextNote}${guestActive ? "" : "\nRuntime selected: lightweight workspace. For static HTML projects, write files and call preview_url to compile and check local assets. Do not request shell commands or install dependencies unless the task actually requires them; browser preview validation does not execute JavaScript tests."}`,
+      content: `${options.prompt}${historyBlock}${existingContextNote}${guestActive ? "" : "\nRuntime selected: lightweight workspace. For static HTML projects, write files and call preview_url to compile and check local assets. Do not request shell commands or install dependencies unless the task actually requires them; browser preview validation does not execute JavaScript tests."}`,
     },
   ];
 
@@ -384,46 +423,75 @@ export async function runLinuxChatAgent(
       text?: string;
       toolCalls?: ToolCallMsg[];
       actionErrors?: string[];
-    };
-    try {
-      const turnRes = await fetchFn("/api/runtime", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: MODEL_TURN_STREAM,
-          "x-forge-user": options.userId,
-        },
-        body: JSON.stringify({
-          action: "sandbox_model_turn",
-          runtimeTarget: "linux",
-          sessionId: options.sessionId,
-          prompt: options.prompt,
-          messages: requestMessages,
-          timezone:
-            typeof Intl !== "undefined"
-              ? Intl.DateTimeFormat().resolvedOptions().timeZone
-              : undefined,
-          ...(options.model ? { model: options.model } : {}),
-        }),
-        signal: turnSignal,
-      });
-      let waitingShown = false;
-      turn = await readModelTurn<typeof turn>(turnRes, turnSignal, () => {
-        if (!waitingShown) {
-          waitingShown = true;
-          emit("Waiting for model response");
+    } | undefined;
+    const turnId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `00000000-0000-4000-8000-${String(Date.now()).slice(-12).padStart(12, "0")}`;
+    const turnPayload = JSON.stringify({
+      action: "sandbox_model_turn",
+      runtimeTarget: "linux",
+      sessionId: options.sessionId,
+      turnId,
+      prompt: options.prompt,
+      messages: requestMessages,
+      timezone:
+        typeof Intl !== "undefined"
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone
+          : undefined,
+      ...(options.model ? { model: options.model } : {}),
+    });
+    const maxFetchAttempts = 3;
+    for (let attempt = 0; attempt < maxFetchAttempts; attempt++) {
+      try {
+        const turnRes = await fetchFn("/api/runtime", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: MODEL_TURN_STREAM,
+            "x-forge-user": options.userId,
+            "x-request-id": turnId,
+          },
+          body: turnPayload,
+          signal: turnSignal,
+        });
+        if (
+          attempt + 1 < maxFetchAttempts &&
+          (turnRes.status === 502 || turnRes.status === 503 || turnRes.status === 504)
+        ) {
+          emit(`Retrying model connection (${attempt + 1}/${maxFetchAttempts - 1})…`);
+          await abortableDelay(800 * Math.pow(2, attempt), turnSignal);
+          continue;
         }
-      });
-    } catch (err) {
-      options.signal.throwIfAborted();
-      if (turnSignal.aborted) {
-        throw new Error("Model request timed out. Saved project files are preserved; retry when connected.");
+        let waitingShown = false;
+        turn = await readModelTurn<typeof turn>(turnRes, turnSignal, () => {
+          if (!waitingShown) {
+            waitingShown = true;
+            emit("Waiting for model response");
+          }
+        });
+        break;
+      } catch (err) {
+        options.signal.throwIfAborted();
+        if (
+          attempt + 1 < maxFetchAttempts &&
+          err instanceof TypeError &&
+          !turnSignal.aborted
+        ) {
+          emit(`Reconnecting to model runtime (${attempt + 1}/${maxFetchAttempts - 1})…`);
+          await abortableDelay(800 * Math.pow(2, attempt), turnSignal);
+          continue;
+        }
+        if (turnSignal.aborted) {
+          throw new Error("Model request timed out. Saved project files are preserved; retry when connected.");
+        }
+        if (err instanceof TypeError) {
+          throw new Error("Connection to the model runtime was interrupted. Saved project files are preserved; retry when connected.", { cause: err });
+        }
+        throw err;
       }
-      if (err instanceof TypeError) {
-        throw new Error("Connection to the model runtime was interrupted. Saved project files are preserved; retry when connected.", { cause: err });
-      }
-      throw err;
     }
+    turn = turn!;
     if (turn.modelUsed) lastModelUsed = turn.modelUsed;
     if (turn.text?.trim()) lastText = turn.text.trim();
 
@@ -833,6 +901,8 @@ export async function runLinuxChatAgent(
         try {
           const check = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
           if (check.missing.length) toolResults.push(`Required local preview assets are missing: ${check.missing.join(", ")}. Write each missing file now, one complete write_file action per turn. Do not summarize until all are written.`);
+          const missingPages = findMissingLinkedHtmlPages(fileContents);
+          if (missingPages.length) toolResults.push(`Linked HTML page(s) are missing: ${missingPages.join(", ")}. Create each linked page with write_file before summarizing.`);
         } catch { /* Full validation will report the error before marking preview ready. */ }
       }
       messages.push({

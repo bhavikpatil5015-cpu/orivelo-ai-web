@@ -1,9 +1,23 @@
 import { z } from "zod";
+export interface ProblemMeta {
+  code?: string;
+  scope?: string;
+  retryAfterSeconds?: number;
+  resetsAt?: string;
+}
 export class Problem extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  scope?: string;
+  retryAfterSeconds?: number;
+  resetsAt?: string;
+  constructor(status: number, message: string, meta?: ProblemMeta) {
     super(message);
     this.status = status;
+    this.code = meta?.code;
+    this.scope = meta?.scope;
+    this.retryAfterSeconds = meta?.retryAfterSeconds;
+    this.resetsAt = meta?.resetsAt;
   }
 }
 export const privateHeaders = {
@@ -93,22 +107,60 @@ export async function body<T>(req: Request, schema: z.ZodType<T>, max = 65536) {
 }
 export function route(handler: (req: Request) => Promise<unknown>) {
   return async (req: Request) => {
+    const rawId = req.headers.get("x-request-id")?.trim();
+    const requestId =
+      rawId && /^[a-zA-Z0-9._:-]{6,80}$/.test(rawId)
+        ? rawId
+        : crypto.randomUUID();
+    const baseHeaders = { ...privateHeaders, "X-Request-Id": requestId };
     try {
       if (!process.env.APP_ORIGIN)
-        throw new Problem(503, "Web authentication is not configured.");
+        throw new Problem(503, "Web authentication is not configured.", {
+          code: "unconfigured",
+        });
       sameOrigin(req, process.env.APP_ORIGIN);
       const result = await handler(req);
-      return result instanceof Response
-        ? result
-        : Response.json(result, { headers: privateHeaders });
+      if (result instanceof Response) {
+        if (!result.headers.has("X-Request-Id")) {
+          const headers = new Headers(result.headers);
+          headers.set("X-Request-Id", requestId);
+          return new Response(result.body, {
+            status: result.status,
+            statusText: result.statusText,
+            headers,
+          });
+        }
+        return result;
+      }
+      return Response.json(result, { headers: baseHeaders });
     } catch (err) {
       const error =
         err instanceof Problem
           ? err
-          : new Problem(503, "Service unavailable. Please try again.");
+          : new Problem(503, "Service unavailable. Please try again.", {
+              code: "service_unavailable",
+            });
+      const headers: Record<string, string> = { ...baseHeaders };
+      if (
+        (error.status === 429 || error.status === 503) &&
+        typeof error.retryAfterSeconds === "number" &&
+        Number.isFinite(error.retryAfterSeconds) &&
+        error.retryAfterSeconds > 0
+      ) {
+        headers["Retry-After"] = String(Math.ceil(error.retryAfterSeconds));
+      }
       return Response.json(
-        { error: error.message },
-        { status: error.status, headers: privateHeaders },
+        {
+          error: error.message,
+          requestId,
+          ...(error.code ? { code: error.code } : {}),
+          ...(error.scope ? { scope: error.scope } : {}),
+          ...(error.resetsAt ? { resetsAt: error.resetsAt } : {}),
+          ...(typeof error.retryAfterSeconds === "number"
+            ? { retryAfterSeconds: Math.ceil(error.retryAfterSeconds) }
+            : {}),
+        },
+        { status: error.status, headers },
       );
     }
   };

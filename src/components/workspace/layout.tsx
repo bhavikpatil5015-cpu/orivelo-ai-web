@@ -12,6 +12,7 @@ import { NavRail } from "./nav-rail";
 import { Sidebar, names } from "./sidebar";
 import { useWorkspace } from "./use-workspace";
 import { useConversations } from "./use-conversations";
+import { clearAllConversationsLocal, onConversationDeletedLocal } from "@/lib/data-controls";
 import { AgentWorkspace, AssistantWorkspace } from "./chat-workspace";
 import { projectMemory } from "@/lib/project-memory";
 import { setPendingIdeOpen } from "@/lib/ide/sync-bridge";
@@ -119,9 +120,10 @@ export function Workspace({
   );
 
   const remove = useCallback(
-    (id: string) => {
+    async (id: string) => {
       const selected = state.conversations.find((c) => c.id === id);
-      update((s) =>
+      onConversationDeletedLocal(userId, id);
+      await update((s) =>
         JSON.stringify(s.conversations.find((c) => c.id === id)) !==
         JSON.stringify(selected)
           ? s
@@ -133,11 +135,12 @@ export function Workspace({
       discard(id);
       setCurrentId((active) => (active === id ? null : active));
     },
-    [discard, update, setCurrentId, state.conversations],
+    [discard, update, setCurrentId, state.conversations, userId],
   );
 
-  function clear() {
-    void update((s) =>
+  async function clear() {
+    clearAllConversationsLocal(userId);
+    await update((s) =>
       JSON.stringify([s.conversations, s.tasks]) !==
       JSON.stringify([state.conversations, state.tasks])
         ? s
@@ -292,6 +295,7 @@ export function Workspace({
                   state,
                   update,
                   clear,
+                  onDeleteConversation: remove,
                   isAdmin,
                   importLegacy,
                   imported,

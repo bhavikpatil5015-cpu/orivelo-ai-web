@@ -45,10 +45,10 @@ const extMap: Record<string, string> = {
 };
 
 const secretPatterns: [RegExp, string][] = [
-  [/kado_live_[A-Za-z0-9._-]{8,}/, "Possible Kado API key literal detected"],
   [/sb_secret_[A-Za-z0-9._-]{8,}/, "Possible Supabase secret key detected"],
   [/AKIA[0-9A-Z]{16}/, "Possible AWS access key ID detected"],
-  [/sk-[A-Za-z0-9]{20,}/, "Possible provider API secret key detected"],
+  [/sk-[A-Za-z0-9_-]{20,}/, "Possible provider API secret key detected"],
+  [/ghp_[A-Za-z0-9]{20,}/, "Possible GitHub personal access token detected"],
 ];
 
 export function analyzeProject(files: ProjectFile[]): CortexReport {

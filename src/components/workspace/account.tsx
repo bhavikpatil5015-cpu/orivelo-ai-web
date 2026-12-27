@@ -35,6 +35,7 @@ import { ProfileSection } from "./settings/profile-section";
 import { DiagnosticsSection } from "./settings/diagnostics-section";
 import { UsageSection } from "./settings/usage-section";
 import { IntegrationsSection } from "./settings/integrations-section";
+import { DataControlsSection } from "./settings/data-controls-section";
 import type { OriveloState, Update } from "@/lib/workspace";
 
 export function Account({
@@ -119,6 +120,7 @@ type Category =
   | "usage"
   | "diagnostics"
   | "development"
+  | "data-controls"
   | "privacy"
   | "security"
   | "about";
@@ -132,6 +134,7 @@ const categories: { id: Category; label: string; icon: typeof User }[] = [
   { id: "usage", label: "Usage", icon: Activity },
   { id: "diagnostics", label: "Diagnostics", icon: Activity },
   { id: "development", label: "Development", icon: Code2 },
+  { id: "data-controls", label: "Data Controls", icon: Trash2 },
   { id: "privacy", label: "Data & Privacy", icon: Shield },
   { id: "security", label: "Security", icon: Lock },
   { id: "about", label: "About", icon: Info },
@@ -156,6 +159,7 @@ export function Settings({
   imported,
   importLegacy,
   clear,
+  onDeleteConversation,
   isAdmin = false,
   email = "",
   syncState = "synced",
@@ -167,7 +171,8 @@ export function Settings({
   update: Update;
   imported: boolean;
   importLegacy: () => Promise<void>;
-  clear?: () => void;
+  clear?: () => void | Promise<void>;
+  onDeleteConversation?: (id: string) => void | Promise<void>;
   isAdmin?: boolean;
   email?: string;
   syncState?: "loading" | "saving" | "synced" | "error" | "offline";
@@ -195,30 +200,13 @@ export function Settings({
 
   useEffect(() => {
     let live = true;
-    Promise.all([
-      api(user, "records?table=attachments&page=" + page),
-      api(user, "records?table=usage_records"),
-    ])
-      .then(
-        ([list, rows]: [
-          FileItem[],
-          { input_tokens: number | null; output_tokens: number | null }[],
-        ]) => {
-          if (live) {
-            setFiles(list);
-            setLoadingFiles(false);
-            setUsage(
-              rows.length +
-                " recent completed calls · " +
-                rows.reduce(
-                  (n, r) => n + (r.input_tokens ?? 0) + (r.output_tokens ?? 0),
-                  0,
-                ) +
-                " reported tokens",
-            );
-          }
-        },
-      )
+    api(user, "records?table=attachments&page=" + page)
+      .then((list: FileItem[]) => {
+        if (live) {
+          setFiles(list);
+          setLoadingFiles(false);
+        }
+      })
       .catch(() => {
         if (live) {
           setLoadingFiles(false);
@@ -229,6 +217,25 @@ export function Settings({
       live = false;
     };
   }, [user, page, filesRevision]);
+
+  useEffect(() => {
+    if (category !== "intelligence") return;
+    let live = true;
+    api(user, "usage", "GET")
+      .then((data: { calls?: number; reportedTokens?: number }) => {
+        if (live && typeof data.calls === "number") {
+          setUsage(
+            `${data.calls} total call${data.calls === 1 ? "" : "s"} · ${data.reportedTokens ?? 0} reported tokens`,
+          );
+        }
+      })
+      .catch(() => {
+        if (live) setUsage("Usage summary unavailable.");
+      });
+    return () => {
+      live = false;
+    };
+  }, [user, category]);
 
   const visibleFiles = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -451,7 +458,17 @@ export function Settings({
 
         {category === "integrations" && <IntegrationsSection userId={user} />}
 
-        {category === "usage" && <UsageSection usage={usage} />}
+        {category === "usage" && <UsageSection usage={usage} userId={user} />}
+
+        {category === "data-controls" && (
+          <DataControlsSection
+            user={user}
+            state={state}
+            update={update}
+            onDeleteConversation={onDeleteConversation}
+            onClearConversations={clear}
+          />
+        )}
 
         {category === "security" && (
           <div className="settings-section">

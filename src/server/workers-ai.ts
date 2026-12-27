@@ -75,6 +75,7 @@ export interface AccountQuotaCheckResult {
   remainingNeurons: number;
   requestCount: number;
   maxDailyRequests: number;
+  resetsAt?: string;
   source: "supabase-provider" | "supabase-all-usage" | "injected-test";
   error?: string;
 }
@@ -93,6 +94,14 @@ export interface WorkersAiRunOptions {
   binding?: WorkersAiBinding | null;
   freeOnly?: boolean;
   accountQuotaCheck?: (now: number, freeOnly: boolean) => Promise<AccountQuotaCheckResult>;
+  onUsage?: (usage: {
+    input: number | null;
+    output: number | null;
+    estimatedInput: number;
+    estimatedOutput: number;
+    estimatedNeurons: number;
+    partial: boolean;
+  }) => void;
 }
 
 export interface WorkersAiCompletionResult {
@@ -100,6 +109,8 @@ export interface WorkersAiCompletionResult {
   text: string;
   input: number | null;
   output: number | null;
+  estimatedInput?: number;
+  estimatedOutput?: number;
   toolCalls?: ToolCallRecord[];
   reasoning?: string;
   estimatedNeurons: number;
@@ -131,6 +142,13 @@ function utcDayStartIso(now = Date.now()): string {
   const d = new Date(now);
   return new Date(
     Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()),
+  ).toISOString();
+}
+
+export function nextUtcMidnightIso(now = Date.now()): string {
+  const d = new Date(now);
+  return new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1),
   ).toISOString();
 }
 
@@ -411,10 +429,10 @@ export async function checkAccountWideWorkersAiQuota(
     let source: AccountQuotaCheckResult["source"] = "supabase-provider";
     let query = await db
       .from("usage_records")
-      .select("input_tokens,output_tokens")
+      .select("input_tokens,output_tokens", { count: "exact" })
       .eq("provider", WORKERS_AI_PROVIDER_ID)
       .gte("created_at", sinceIso)
-      .limit(1000);
+      .limit(5000);
 
     // If the optional `provider` column migration hasn't been applied, fall back
     // conservatively to ALL usage_records created today UTC (over-counting is safer).
@@ -422,9 +440,9 @@ export async function checkAccountWideWorkersAiQuota(
       source = "supabase-all-usage";
       query = await db
         .from("usage_records")
-        .select("input_tokens,output_tokens")
+        .select("input_tokens,output_tokens", { count: "exact" })
         .gte("created_at", sinceIso)
-        .limit(1000);
+        .limit(5000);
     }
 
     if (query.error) {
@@ -441,6 +459,20 @@ export async function checkAccountWideWorkersAiQuota(
     }
 
     const rows = Array.isArray(query.data) ? query.data : [];
+    const exactCount = typeof query.count === "number" ? query.count : rows.length;
+    if (exactCount > rows.length) {
+      // Fail closed conservatively if today's row volume exceeds the page ceiling.
+      return {
+        verified: false,
+        usedNeurons: maxDailyNeurons,
+        maxDailyNeurons,
+        remainingNeurons: 0,
+        requestCount: exactCount,
+        maxDailyRequests,
+        source,
+        error: "Daily usage record count exceeded verification window.",
+      };
+    }
     let usedNeurons = 0;
     for (const row of rows) {
       const r = row as { input_tokens?: number | null; output_tokens?: number | null };
@@ -457,8 +489,9 @@ export async function checkAccountWideWorkersAiQuota(
       usedNeurons,
       maxDailyNeurons,
       remainingNeurons: Math.max(0, maxDailyNeurons - usedNeurons),
-      requestCount: rows.length,
+      requestCount: exactCount,
       maxDailyRequests,
+      resetsAt: nextUtcMidnightIso(now),
       source,
     };
   } catch (err) {
@@ -514,13 +547,19 @@ export async function recordUsageRecord(record: {
         }
       : baseRow;
 
-  const first = await db.from("usage_records").insert(withMeta);
+  // Use idempotent upsert so retried requests or failure reconciliation never
+  // crash with duplicate-key errors or double-count token consumption.
+  const first = await db
+    .from("usage_records")
+    .upsert(withMeta, { onConflict: "user_id,task_id,step", ignoreDuplicates: false });
   if (!first.error) return first;
   if (
     (record.provider || record.model_id) &&
     isUsageMetadataColumnMissing(first.error)
   ) {
-    const fallback = await db.from("usage_records").insert(baseRow);
+    const fallback = await db
+      .from("usage_records")
+      .upsert(baseRow, { onConflict: "user_id,task_id,step", ignoreDuplicates: false });
     if (fallback.error) throw new Problem(503, "Usage recording failed.");
     return fallback;
   }
@@ -732,7 +771,7 @@ function sanitizeWorkersAiError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/kado_live_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
+    .replace(/sk-[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
     .replace(/sb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
     .slice(0, 180);
 }
@@ -789,6 +828,12 @@ async function runSingleWorkersAiHop(params: {
     throw new Problem(
       429,
       `Workers AI daily free neuron limit reached (${reservation.maxDailyNeurons} neurons/day). Retry after 00:00 UTC.`,
+      {
+        code: "provider_exhausted",
+        scope: "provider_exhaustion",
+        resetsAt: nextUtcMidnightIso(),
+        retryAfterSeconds: secondsUntilUtcMidnight(),
+      },
     );
   }
 
@@ -849,12 +894,23 @@ async function runSingleWorkersAiHop(params: {
       throw new Problem(
         429,
         `Workers AI daily free allocation exhausted${quota.code ? ` (code ${quota.code})` : ""}. Retry in ${quota.retryAfterSeconds} seconds.`,
+        {
+          code: "provider_exhausted",
+          scope: "provider_exhaustion",
+          resetsAt: nextUtcMidnightIso(),
+          retryAfterSeconds: quota.retryAfterSeconds,
+        },
       );
     }
     if (quota.isQuota) {
       throw new Problem(
         429,
         `Workers AI rate limited. Retry in ${quota.retryAfterSeconds} seconds.`,
+        {
+          code: "rate_limit",
+          scope: "provider_exhaustion",
+          retryAfterSeconds: quota.retryAfterSeconds,
+        },
       );
     }
 
@@ -926,6 +982,12 @@ async function runSingleWorkersAiHop(params: {
             throw new Problem(
               429,
               `Workers AI daily free allocation exhausted. Retry in ${quota.retryAfterSeconds} seconds.`,
+              {
+                code: "provider_exhausted",
+                scope: "provider_exhaustion",
+                resetsAt: nextUtcMidnightIso(),
+                retryAfterSeconds: quota.retryAfterSeconds,
+              },
             );
           }
           throw new Problem(
@@ -1172,6 +1234,12 @@ export async function runWorkersAiCompletion(
     throw new Problem(
       429,
       `Workers AI daily free request cap reached (${quotaState.maxDailyRequests}/day). Retry after 00:00 UTC.`,
+      {
+        code: "provider_exhausted",
+        scope: "provider_exhaustion",
+        resetsAt: quotaState.resetsAt ?? nextUtcMidnightIso(),
+        retryAfterSeconds: secondsUntilUtcMidnight(),
+      },
     );
   }
 
@@ -1191,6 +1259,8 @@ export async function runWorkersAiCompletion(
   let totalReasoning = "";
   let totalInput: number | null = null;
   let totalOutput: number | null = null;
+  let totalEstInput = 0;
+  let totalEstOutput = 0;
   let totalNeurons = 0;
   let firstBudget = 0;
   let continuationsUsed = 0;
@@ -1225,6 +1295,12 @@ export async function runWorkersAiCompletion(
         throw new Problem(
           429,
           `Workers AI daily free neuron limit reached (${quotaState.maxDailyNeurons} neurons/day). Retry after 00:00 UTC.`,
+          {
+            code: "provider_exhausted",
+            scope: "provider_exhaustion",
+            resetsAt: quotaState.resetsAt ?? nextUtcMidnightIso(),
+            retryAfterSeconds: secondsUntilUtcMidnight(),
+          },
         );
       }
       break;
@@ -1290,7 +1366,19 @@ export async function runWorkersAiCompletion(
     }
     if (hopResult.input !== null) totalInput = (totalInput ?? 0) + hopResult.input;
     if (hopResult.output !== null) totalOutput = (totalOutput ?? 0) + hopResult.output;
+    totalEstInput += hopResult.input ?? estInputTokens;
+    totalEstOutput +=
+      hopResult.output ??
+      Math.max(1, Math.ceil((hopResult.text.length + hopResult.reasoning.length) / 3.5));
     totalNeurons += hopResult.estimatedNeurons;
+    options?.onUsage?.({
+      input: totalInput,
+      output: totalOutput,
+      estimatedInput: totalEstInput,
+      estimatedOutput: totalEstOutput,
+      estimatedNeurons: totalNeurons,
+      partial: !(hopResult.done && !hopResult.truncated),
+    });
     remainingNeurons = Math.max(0, remainingNeurons - hopResult.estimatedNeurons);
     if (hopResult.toolCalls.length > 0) finalToolCalls = hopResult.toolCalls;
 
@@ -1355,6 +1443,8 @@ export async function runWorkersAiCompletion(
     ...(partial ? { partial: true } : {}),
     input: totalInput,
     output: totalOutput,
+    estimatedInput: totalEstInput,
+    estimatedOutput: totalEstOutput,
     ...(finalToolCalls.length ? { toolCalls: finalToolCalls } : {}),
     ...(totalReasoning.trim() ? { reasoning: totalReasoning.trim() } : {}),
     estimatedNeurons: totalNeurons,
