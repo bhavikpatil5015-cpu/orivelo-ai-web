@@ -62,7 +62,7 @@ test("Composer UI removes both Auto dropdowns and renders single Route control w
   assert.equal(composer.match(/<ModelPickerButton\b/g)?.length, 1);
   const picker = readFileSync("src/components/workspace/model-picker.tsx", "utf8");
   assert.ok(picker.includes("RouteIcon"));
-  assert.ok(composer.includes("Route"));
+  assert.ok(picker.includes("Route: select model"));
 });
 
 test("Route CSS keeps monochrome compact styling with no gradients or decorative badges", () => {
