@@ -1,5 +1,27 @@
 import type { NextConfig } from "next";
 
+const enableCoopCoep = process.env.ORIVELO_ENABLE_COOP_COEP === "1";
+
+const baseSecurityHeaders = [
+  { key: "X-Frame-Options", value: "DENY" },
+  { key: "X-Content-Type-Options", value: "nosniff" },
+  { key: "Referrer-Policy", value: "no-referrer" },
+  { key: "X-DNS-Prefetch-Control", value: "off" },
+  {
+    key: "Strict-Transport-Security",
+    value: "max-age=31536000; includeSubDomains",
+  },
+  {
+    key: "Content-Security-Policy",
+    value:
+      "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'",
+  },
+  {
+    key: "Permissions-Policy",
+    value: "camera=(), microphone=(), geolocation=()",
+  },
+];
+
 const nextConfig: NextConfig = {
   webpack(config, { isServer }) {
     // Tree-sitter loads and parses only in the browser indexing Worker.
@@ -23,30 +45,29 @@ const nextConfig: NextConfig = {
           { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
         ],
       },
+      // Default global policy keeps Google Drive GIS popup auth intact.
+      // Cross-origin isolation (required by WebContainer / SharedArrayBuffer)
+      // is gated behind explicit opt-in via ORIVELO_ENABLE_COOP_COEP=1 or the
+      // dedicated /runtime/webcontainer route.
       {
         source: "/:path*",
         headers: [
-          { key: "X-Frame-Options", value: "DENY" },
-          { key: "X-Content-Type-Options", value: "nosniff" },
-          { key: "Referrer-Policy", value: "no-referrer" },
-          { key: "X-DNS-Prefetch-Control", value: "off" },
-          {
-            key: "Strict-Transport-Security",
-            value: "max-age=31536000; includeSubDomains",
-          },
+          ...baseSecurityHeaders,
           {
             key: "Cross-Origin-Opener-Policy",
-            value: "same-origin-allow-popups",
+            value: enableCoopCoep ? "same-origin" : "same-origin-allow-popups",
           },
-          {
-            key: "Content-Security-Policy",
-            value:
-              "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'",
-          },
-          {
-            key: "Permissions-Policy",
-            value: "camera=(), microphone=(), geolocation=()",
-          },
+          ...(enableCoopCoep
+            ? [{ key: "Cross-Origin-Embedder-Policy", value: "credentialless" }]
+            : []),
+        ],
+      },
+      {
+        source: "/runtime/webcontainer/:path*",
+        headers: [
+          ...baseSecurityHeaders,
+          { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+          { key: "Cross-Origin-Embedder-Policy", value: "credentialless" },
         ],
       },
     ];

@@ -75,8 +75,13 @@ export interface AccountQuotaCheckResult {
   remainingNeurons: number;
   requestCount: number;
   maxDailyRequests: number;
+  legacyUnlabelledCount?: number;
   resetsAt?: string;
-  source: "supabase-provider" | "supabase-all-usage" | "injected-test";
+  source:
+    | "supabase-provider"
+    | "supabase-provider-plus-legacy"
+    | "supabase-all-usage"
+    | "injected-test";
   error?: string;
 }
 
@@ -426,11 +431,21 @@ export async function checkAccountWideWorkersAiQuota(
   try {
     const { database } = await import("./database.ts");
     const db = database();
-    let source: AccountQuotaCheckResult["source"] = "supabase-provider";
-    let query = await db
+    let source: AccountQuotaCheckResult["source"] = "supabase-provider-plus-legacy";
+    let query: {
+      data: Array<{
+        task_id?: string | null;
+        step?: number | null;
+        provider?: string | null;
+        input_tokens?: number | null;
+        output_tokens?: number | null;
+      }> | null;
+      count: number | null;
+      error: { code?: string; message?: string } | null;
+    } = await db
       .from("usage_records")
-      .select("input_tokens,output_tokens", { count: "exact" })
-      .eq("provider", WORKERS_AI_PROVIDER_ID)
+      .select("task_id,step,input_tokens,output_tokens,provider", { count: "exact" })
+      .or(`provider.eq.${WORKERS_AI_PROVIDER_ID},provider.is.null`)
       .gte("created_at", sinceIso)
       .limit(5000);
 
@@ -440,7 +455,7 @@ export async function checkAccountWideWorkersAiQuota(
       source = "supabase-all-usage";
       query = await db
         .from("usage_records")
-        .select("input_tokens,output_tokens", { count: "exact" })
+        .select("task_id,step,input_tokens,output_tokens", { count: "exact" })
         .gte("created_at", sinceIso)
         .limit(5000);
     }
@@ -473,9 +488,28 @@ export async function checkAccountWideWorkersAiQuota(
         error: "Daily usage record count exceeded verification window.",
       };
     }
+    const seenKeys = new Set<string>();
     let usedNeurons = 0;
+    let uniqueCount = 0;
+    let legacyUnlabelledCount = 0;
     for (const row of rows) {
-      const r = row as { input_tokens?: number | null; output_tokens?: number | null };
+      const r = row as {
+        task_id?: string | null;
+        step?: number | null;
+        provider?: string | null;
+        input_tokens?: number | null;
+        output_tokens?: number | null;
+      };
+      // Guard against duplicate rows from joins/retries so usage is never double-counted.
+      if (typeof r.task_id === "string" && typeof r.step === "number") {
+        const key = `${r.task_id}:${r.step}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+      }
+      uniqueCount += 1;
+      if (r.provider === null || r.provider === undefined) {
+        legacyUnlabelledCount += 1;
+      }
       // Conservative defaults if provider omitted token counts.
       const inTok =
         typeof r.input_tokens === "number" && r.input_tokens >= 0 ? r.input_tokens : 1000;
@@ -484,13 +518,18 @@ export async function checkAccountWideWorkersAiQuota(
       usedNeurons += estimateWorkersAiNeurons(inTok, outTok);
     }
 
+    if (source === "supabase-provider-plus-legacy" && legacyUnlabelledCount === 0) {
+      source = "supabase-provider";
+    }
+
     return {
       verified: true,
       usedNeurons,
       maxDailyNeurons,
       remainingNeurons: Math.max(0, maxDailyNeurons - usedNeurons),
-      requestCount: exactCount,
+      requestCount: seenKeys.size > 0 ? uniqueCount : exactCount,
       maxDailyRequests,
+      legacyUnlabelledCount,
       resetsAt: nextUtcMidnightIso(now),
       source,
     };
@@ -797,6 +836,35 @@ interface SingleHopResult {
   done: boolean;
   truncated: boolean;
   estimatedNeurons: number;
+  finishReason: string | null;
+  sawDone: boolean;
+  eventCount: number;
+  streamMode: "sse" | "object";
+}
+
+function classifyFinishReason(
+  reason: unknown,
+): { done: boolean; truncated: boolean; normalized: string | null } {
+  if (typeof reason !== "string" || !reason.trim()) {
+    return { done: false, truncated: false, normalized: null };
+  }
+  const normalized = reason.trim().toLowerCase();
+  if (
+    normalized === "stop" ||
+    normalized === "tool_calls" ||
+    normalized === "function_call" ||
+    normalized === "end_turn"
+  ) {
+    return { done: true, truncated: false, normalized };
+  }
+  if (
+    normalized === "length" ||
+    normalized === "max_tokens" ||
+    normalized === "content_filter"
+  ) {
+    return { done: false, truncated: true, normalized };
+  }
+  return { done: false, truncated: false, normalized };
 }
 
 async function runSingleWorkersAiHop(params: {
@@ -932,6 +1000,10 @@ async function runSingleWorkersAiHop(params: {
   let reasoning = "";
   let done = false;
   let truncated = false;
+  let finishReason: string | null = null;
+  let sawDone = false;
+  let eventCount = 0;
+  let streamMode: "sse" | "object" = "object";
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
   const toolCallMap = new Map<number, ToolCallRecord>();
@@ -939,23 +1011,30 @@ async function runSingleWorkersAiHop(params: {
 
   try {
     if (isReadableStream(rawResult)) {
-      let eventCount = 0;
+      streamMode = "sse";
       for await (const data of events(rawResult, params.signal)) {
         if (!data) continue;
         if (data === "[DONE]") {
+          sawDone = true;
           done = true;
           break;
         }
         let event: {
           error?: unknown;
+          done?: unknown;
+          finish_reason?: unknown;
+          stop_reason?: unknown;
           response?: unknown;
+          reasoning?: unknown;
           reasoning_content?: unknown;
           tool_calls?: unknown[];
           usage?: unknown;
           choices?: Array<{
             finish_reason?: unknown;
+            stop_reason?: unknown;
             delta?: {
               content?: unknown;
+              reasoning?: unknown;
               reasoning_content?: unknown;
               tool_calls?: Array<{
                 index?: unknown;
@@ -1003,7 +1082,7 @@ async function runSingleWorkersAiHop(params: {
         }
 
         // Format 1: Native Workers AI SSE (`{"response":"..."}`)
-        // Wait for explicit `data: [DONE]` or OpenAI `finish_reason` before marking complete.
+        // Wait for explicit `data: [DONE]`, `done: true`, or finish_reason before marking complete.
         if (typeof event.response === "string") {
           const visible = thinkFilter.push(event.response);
           if (visible) {
@@ -1014,6 +1093,8 @@ async function runSingleWorkersAiHop(params: {
         }
         if (typeof event.reasoning_content === "string") {
           reasoning += event.reasoning_content;
+        } else if (typeof event.reasoning === "string") {
+          reasoning += event.reasoning;
         }
         if (Array.isArray(event.tool_calls)) {
           event.tool_calls.forEach((tc, i) => {
@@ -1021,12 +1102,22 @@ async function runSingleWorkersAiHop(params: {
             if (norm) toolCallMap.set(i, norm);
           });
         }
+        if (event.done === true) {
+          sawDone = true;
+          done = true;
+        }
+        const topFinish = classifyFinishReason(event.finish_reason ?? event.stop_reason);
+        if (topFinish.normalized) finishReason = topFinish.normalized;
+        if (topFinish.done) done = true;
+        if (topFinish.truncated) truncated = true;
 
         // Format 2: OpenAI-compatible SSE (`{"choices":[{"delta":{...}}]}`)
         const choice = event.choices?.[0];
         if (choice) {
           if (typeof choice.delta?.reasoning_content === "string") {
             reasoning += choice.delta.reasoning_content;
+          } else if (typeof choice.delta?.reasoning === "string") {
+            reasoning += choice.delta.reasoning;
           }
           if (typeof choice.delta?.content === "string") {
             const visible = thinkFilter.push(choice.delta.content);
@@ -1060,12 +1151,10 @@ async function runSingleWorkersAiHop(params: {
               toolCallMap.set(idx, existing);
             }
           }
-          if (choice.finish_reason === "stop" || choice.finish_reason === "tool_calls") {
-            done = true;
-          }
-          if (choice.finish_reason === "length" || choice.finish_reason === "content_filter") {
-            truncated = true;
-          }
+          const choiceFinish = classifyFinishReason(choice.finish_reason ?? choice.stop_reason);
+          if (choiceFinish.normalized) finishReason = choiceFinish.normalized;
+          if (choiceFinish.done) done = true;
+          if (choiceFinish.truncated) truncated = true;
         }
       }
 
@@ -1079,15 +1168,21 @@ async function runSingleWorkersAiHop(params: {
         reasoning = [reasoning, thinkFilter.reasoning].filter(Boolean).join("\n");
       }
     } else if (rawResult && typeof rawResult === "object") {
+      streamMode = "object";
       const obj = rawResult as {
+        finish_reason?: unknown;
+        stop_reason?: unknown;
         response?: unknown;
+        reasoning?: unknown;
         reasoning_content?: unknown;
         tool_calls?: unknown[];
         usage?: unknown;
         choices?: Array<{
           finish_reason?: unknown;
+          stop_reason?: unknown;
           message?: {
             content?: unknown;
+            reasoning?: unknown;
             reasoning_content?: unknown;
             tool_calls?: unknown[];
           };
@@ -1113,8 +1208,12 @@ async function runSingleWorkersAiHop(params: {
       }
       if (typeof obj.reasoning_content === "string") {
         reasoning = [reasoning, obj.reasoning_content].filter(Boolean).join("\n");
+      } else if (typeof obj.reasoning === "string") {
+        reasoning = [reasoning, obj.reasoning].filter(Boolean).join("\n");
       } else if (typeof choice?.message?.reasoning_content === "string") {
         reasoning = [reasoning, choice.message.reasoning_content].filter(Boolean).join("\n");
+      } else if (typeof choice?.message?.reasoning === "string") {
+        reasoning = [reasoning, choice.message.reasoning].filter(Boolean).join("\n");
       }
 
       const rawCalls = Array.isArray(choice?.message?.tool_calls)
@@ -1127,7 +1226,11 @@ async function runSingleWorkersAiHop(params: {
         if (norm) toolCallMap.set(i, norm);
       });
 
-      if (choice?.finish_reason === "length" || choice?.finish_reason === "content_filter") {
+      const objFinish = classifyFinishReason(
+        choice?.finish_reason ?? choice?.stop_reason ?? obj.finish_reason ?? obj.stop_reason,
+      );
+      finishReason = objFinish.normalized;
+      if (objFinish.truncated) {
         truncated = true;
       } else {
         done = true;
@@ -1152,6 +1255,26 @@ async function runSingleWorkersAiHop(params: {
     outputTokens ?? Math.ceil((text.length + reasoning.length) / 3.5),
   );
 
+  if ((!done && !truncated) || (!text.trim() && toolCalls.length === 0) || truncated) {
+    console.warn("[orivelo:run] workers_ai_hop_diag", {
+      provider: WORKERS_AI_PROVIDER_ID,
+      model: params.modelId,
+      streamMode,
+      actionTurn: Boolean(params.actionTurn),
+      eventCount,
+      sawDone,
+      done,
+      truncated,
+      finishReason,
+      textLength: text.length,
+      reasoningLength: reasoning.length,
+      toolCallCount: toolCalls.length,
+      inputTokens,
+      outputTokens,
+      maxTokens: params.maxTokens,
+    });
+  }
+
   return {
     text,
     reasoning: reasoning.trim(),
@@ -1161,6 +1284,10 @@ async function runSingleWorkersAiHop(params: {
     done,
     truncated,
     estimatedNeurons: actualNeurons,
+    finishReason,
+    sawDone,
+    eventCount,
+    streamMode,
   };
 }
 
@@ -1267,8 +1394,19 @@ export async function runWorkersAiCompletion(
   let finalToolCalls: ToolCallRecord[] = [];
   let finishedCleanly = false;
   let stillTruncated = false;
+  let emptyReasoningRecoveryUsed = false;
+  let lastFinishReason: string | null = null;
+  let lastStreamMode: "sse" | "object" = "object";
+  let lastSawDone = false;
 
-  for (let hop = 0; hop <= maxContinuations; hop++) {
+  const totalHopAllowance =
+    options?.allowContinuation === false || options?.structured
+      ? 0
+      : options?.actionTurn
+        ? 1 // Allow at most 1 recovery hop ONLY if output is empty / reasoning-only
+        : maxContinuations;
+
+  for (let hop = 0; hop <= totalHopAllowance; hop++) {
     combinedSignal.throwIfAborted();
     const bytes = new TextEncoder().encode(JSON.stringify(activeMessages)).length;
     const estInputTokens = Math.max(1, Math.ceil(bytes / 3));
@@ -1338,13 +1476,21 @@ export async function runWorkersAiCompletion(
       enableTools: enableTools && hop === 0,
       tools: options?.tools,
       toolChoice: options?.toolChoice,
-      enableThinking: options?.enableThinking ?? false,
+      enableThinking: emptyReasoningRecoveryUsed ? false : (options?.enableThinking ?? false),
       actionTurn: options?.actionTurn,
       reasoningEffort: options?.reasoningEffort,
     });
 
+    lastFinishReason = hopResult.finishReason;
+    lastStreamMode = hopResult.streamMode;
+    lastSawDone = hopResult.sawDone;
+
     if (hop === 0) {
       totalText = hopResult.text;
+    } else if (emptyReasoningRecoveryUsed && !totalText.trim()) {
+      totalText = hopResult.text;
+      if (totalText) delta(totalText);
+      continuationsUsed += 1;
     } else {
       const fresh = removePrefixOverlap(totalText, hopResult.text);
       if (!fresh.trim()) {
@@ -1382,6 +1528,27 @@ export async function runWorkersAiCompletion(
     remainingNeurons = Math.max(0, remainingNeurons - hopResult.estimatedNeurons);
     if (hopResult.toolCalls.length > 0) finalToolCalls = hopResult.toolCalls;
 
+    // Case A: Reasoning-only or empty output when budget still permits 1 non-thinking recovery hop.
+    if (
+      !totalText.trim() &&
+      finalToolCalls.length === 0 &&
+      !emptyReasoningRecoveryUsed &&
+      hop < totalHopAllowance &&
+      remainingNeurons >= estimateWorkersAiNeurons(estInputTokens, WORKERS_AI_MIN_OUTPUT_TOKENS)
+    ) {
+      emptyReasoningRecoveryUsed = true;
+      activeMessages = [
+        ...messages,
+        {
+          role: "user",
+          content: options?.actionTurn
+            ? "Respond directly WITHOUT any <think> or reasoning text. Emit exactly one concise, complete <orivelo_action> JSON block now."
+            : "Respond directly WITHOUT any <think> or reasoning preamble. Provide the concise final answer now.",
+        },
+      ];
+      continue;
+    }
+
     if (hopResult.done && !hopResult.truncated) {
       finishedCleanly = true;
       stillTruncated = false;
@@ -1394,8 +1561,13 @@ export async function runWorkersAiCompletion(
     }
 
     stillTruncated = true;
+    // For action turns that already produced text, return partial so complete
+    // validated actions can be executed without duplicate generation.
+    if (options?.actionTurn && totalText.trim()) {
+      break;
+    }
     if (
-      hop >= maxContinuations ||
+      hop >= totalHopAllowance ||
       finalToolCalls.length > 0 ||
       totalText.length >= 22_000 ||
       remainingNeurons < estimateWorkersAiNeurons(estInputTokens, WORKERS_AI_MIN_OUTPUT_TOKENS)
@@ -1422,7 +1594,18 @@ export async function runWorkersAiCompletion(
     );
   }
   if ((!finishedCleanly && !partial) || (!totalText.trim() && finalToolCalls.length === 0)) {
-    throw new Problem(502, "Incomplete response from Workers AI. Retry shortly.");
+    const diagReason =
+      !totalText.trim() && totalReasoning.trim()
+        ? "model emitted reasoning only without a final answer"
+        : lastStreamMode === "sse" && !lastSawDone && !lastFinishReason
+          ? "stream closed without terminal marker"
+          : lastFinishReason
+            ? `finish_reason=${lastFinishReason}`
+            : "empty response";
+    throw new Problem(
+      502,
+      `Incomplete response from Workers AI (${diagReason}). Retry shortly.`,
+    );
   }
 
   console.info("[orivelo:run] workers_ai_complete", {

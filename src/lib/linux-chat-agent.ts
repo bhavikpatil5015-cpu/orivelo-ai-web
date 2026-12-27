@@ -36,6 +36,16 @@ import {
 } from "./engine/self-heal.ts";
 import { LINUX_TOOL_NAMES, linuxToolSchemas, type LinuxToolName } from "./linux-actions.ts";
 import { selectAdaptiveRuntime } from "./linux-engine/adaptive-runtime.ts";
+import { selectUnifiedRuntime } from "./engine/runtime-router.ts";
+import {
+  clearAgentCheckpoint,
+  createInitialTaskGraph,
+  detectMissingProjectReferences,
+  hashContentFast,
+  loadAgentCheckpoint,
+  saveAgentCheckpoint,
+  transitionTaskNode,
+} from "./engine/task-graph.ts";
 import { detectMissingDependenciesFromOutput } from "./linux-engine/dependency-resolver.ts";
 import { getOrCreateLinuxRuntime } from "./linux-engine/runtime.ts";
 import { MODEL_TURN_STREAM, readModelTurn } from "./model-turn-stream.ts";
@@ -175,6 +185,8 @@ export async function runLinuxChatAgent(
   const logEntries: TerminalLogEntry[] = [];
   const fileContents = new Map<string, string>();
   const changedFiles = new Set<string>();
+  const completedFileHashes: Record<string, string> = {};
+  let taskGraph = createInitialTaskGraph();
   let selfHeal = createSelfHealState(maxErrorRetries);
 
   const workspaceRoot = "/workspace";
@@ -247,7 +259,7 @@ export async function runLinuxChatAgent(
     }
   }
 
-  // Ensure the browser-native Orivelo Linux Engine is selected adaptively and connected.
+  // Ensure the browser-native runtime is selected via the Unified Runtime Router.
   const rt =
     options.runtimeOverride ??
     getOrCreateLinuxRuntime({ userId: options.userId, projectId });
@@ -257,13 +269,51 @@ export async function runLinuxChatAgent(
     files: existingFiles,
     existingSnapshot: rt.getSnapshot(),
   });
+  const unifiedRoute = selectUnifiedRuntime({
+    prompt: options.prompt,
+    files: existingFiles,
+  });
+  // Restore any matching interrupted checkpoint so we resume without restarting or rewriting identical files.
+  const priorCheckpoint = loadAgentCheckpoint(options.userId, projectId);
+  if (priorCheckpoint && priorCheckpoint.prompt.trim() === options.prompt.trim()) {
+    Object.assign(completedFileHashes, priorCheckpoint.completedFileHashes);
+    taskGraph = priorCheckpoint.nodes;
+  }
+  const persistCheckpoint = (
+    failedOperation?: { phase: "create_files" | "install_deps" | "execute" | "test" | "repair" | "verify" | "preview"; detail: string } | null,
+    iterationsUsed = 0,
+  ) => {
+    saveAgentCheckpoint({
+      version: 1,
+      userId: options.userId,
+      projectId,
+      conversationId: options.conversationId,
+      sessionId: options.sessionId,
+      prompt: options.prompt,
+      runtime: unifiedRoute.runtime,
+      nodes: taskGraph,
+      completedFileHashes: { ...completedFileHashes },
+      failedOperation: failedOperation
+        ? { ...failedOperation, at: Date.now() }
+        : null,
+      commandsExecuted,
+      iterationsUsed,
+      createdAt: priorCheckpoint?.createdAt ?? Date.now(),
+      updatedAt: Date.now(),
+    });
+  };
   let guestActive = schedule.analysis.needsLinux;
   const autoInstalledAlpine = new Set<string>();
-  const analysisDetail = `${schedule.analysis.projectKind} · ${schedule.target}${
+  const fallbackNote = unifiedRoute.fallbackApplied && unifiedRoute.fallbackReason
+    ? ` · fallback from ${unifiedRoute.preferredRuntime}`
+    : "";
+  const analysisDetail = `${schedule.analysis.projectKind} · ${unifiedRoute.runtime}${fallbackNote}${
     schedule.analysis.requiredAlpinePackages.length
       ? ` · needs ${schedule.analysis.requiredAlpinePackages.join(", ")}`
       : " · no extra toolchain"
   } (${schedule.analysis.analysisDurationMs}ms)`;
+  taskGraph = transitionTaskNode(taskGraph, "understand", "done", { evidence: analysisDetail });
+  taskGraph = transitionTaskNode(taskGraph, "plan", "done", { evidence: schedule.target });
   setStep("analyze", "done", analysisDetail);
   setStep("workspace", "running");
   emit("Preparing environment");
@@ -570,8 +620,21 @@ export async function runLinuxChatAgent(
       }
       if (toolName === "write_file") {
         setStep("files", "running");
+        taskGraph = transitionTaskNode(taskGraph, "create_files", "running");
         const path = String(parsedInput.path ?? "");
         const content = String(parsedInput.content ?? "");
+        const nextHash = hashContentFast(content);
+        const existingContent = fileContents.get(path);
+        // Prevent duplicate writes when resuming or repeating an identical file write.
+        if (existingContent === content && completedFileHashes[path] === nextHash) {
+          changedFiles.add(path);
+          setStep("files", "done", `${changedFiles.size} file(s) synced`);
+          taskGraph = transitionTaskNode(taskGraph, "create_files", "done", {
+            evidence: `${changedFiles.size} file(s) verified`,
+          });
+          toolResults.push(`[write_file] OK ${path} (unchanged, skipped duplicate write)`);
+          continue;
+        }
         emit(`Writing ${path}`);
         const sync = await syncWrite(path, content);
         if (sync.ok || sync.synced.includes(path)) {
@@ -579,6 +642,7 @@ export async function runLinuxChatAgent(
           changedFiles.add(path);
           continuationNudges = 0;
           fileContents.set(path, content);
+          completedFileHashes[path] = nextHash;
           if (path === "package.json") hasPackageJson = true;
           if (guestActive) syncCloudFilesToLocalProject(
             options.userId,
@@ -587,10 +651,16 @@ export async function runLinuxChatAgent(
             [{ path, content }],
           );
           setStep("files", "done", `${changedFiles.size} file(s) synced`);
+          taskGraph = transitionTaskNode(taskGraph, "create_files", "done", {
+            evidence: `${changedFiles.size} file(s) synced`,
+          });
+          persistCheckpoint(null, iter + 1);
           toolResults.push(`[write_file] OK ${path} (${content.length} bytes)`);
         } else {
           const conciseErr = (sync.error ?? "Write failed").slice(0, 180);
           setStep("files", "failed", conciseErr);
+          taskGraph = transitionTaskNode(taskGraph, "create_files", "failed", { error: conciseErr });
+          persistCheckpoint({ phase: "create_files", detail: conciseErr }, iter + 1);
           toolResults.push(`[write_file] ERROR: ${conciseErr}`);
           errorRetriesUsed += 1;
         }
@@ -903,6 +973,8 @@ export async function runLinuxChatAgent(
           if (check.missing.length) toolResults.push(`Required local preview assets are missing: ${check.missing.join(", ")}. Write each missing file now, one complete write_file action per turn. Do not summarize until all are written.`);
           const missingPages = findMissingLinkedHtmlPages(fileContents);
           if (missingPages.length) toolResults.push(`Linked HTML page(s) are missing: ${missingPages.join(", ")}. Create each linked page with write_file before summarizing.`);
+          const missingRefs = detectMissingProjectReferences(fileContents).filter((r) => r.kind === "js-import");
+          if (missingRefs.length) toolResults.push(`Missing relative JS/TS import(s): ${missingRefs.map((r) => `${r.from} -> ${r.target}`).join(", ")}. Create or fix them before summarizing.`);
         } catch { /* Full validation will report the error before marking preview ready. */ }
       }
       messages.push({
@@ -1028,6 +1100,16 @@ export async function runLinuxChatAgent(
   const summary =
     lastText ||
     `Updated ${changedFiles.size} file(s) in ${guestActive ? "Orivelo Linux (/workspace) and synced to Orivelo IDE." : "Orivelo IDE."}`;
+
+  taskGraph = transitionTaskNode(taskGraph, "verify", "done", {
+    evidence: `${changedFiles.size} file(s), ${commandsExecuted} command(s)`,
+  });
+  if (previewReady) {
+    taskGraph = transitionTaskNode(taskGraph, "preview", "done", {
+      evidence: "Ready in IDE Preview",
+    });
+  }
+  clearAgentCheckpoint(options.userId, projectId);
 
   return {
     text: guestActive ? summary : `${summary}\n\nStatic preview compiled and local assets checked without starting Linux. JavaScript behavior has not been tested.`,
