@@ -8,10 +8,10 @@ import {
   rankEligibleModels,
   RoutePerformanceTracker,
 } from "../src/lib/route-engine.ts";
-import { selectFreeFallbackModel } from "../src/server/cline-bridge.ts";
 import {
   executeWithRouteFallback,
   sanitizeRouteEventPayload,
+  selectNextCompatibleModel,
 } from "../src/server/route-engine.ts";
 
 const TEST_CATALOG = [
@@ -106,18 +106,12 @@ test("strict paid-model, unknown-pricing, vision, and tool eligibility filtering
   assert.equal(visionRes.ranked[0]?.model.id, "kado-vision");
 });
 
-test("decideExecutionRoute selects Cline when available and falls back to native-agent otherwise", () => {
-  const withCline = decideExecutionRoute(
-    { prompt: "Fix bug in index.ts", clineAvailable: true },
+test("decideExecutionRoute selects custom native-agent engine for dev and debugging tasks", () => {
+  const dev = decideExecutionRoute(
+    { prompt: "Fix bug in index.ts" },
     TEST_CATALOG,
   );
-  assert.equal(withCline.executionEngine, "cline");
-
-  const withoutCline = decideExecutionRoute(
-    { prompt: "Fix bug in index.ts", clineAvailable: false },
-    TEST_CATALOG,
-  );
-  assert.equal(withoutCline.executionEngine, "native-agent");
+  assert.equal(dev.executionEngine, "native-agent");
 });
 
 test("no-compatible-model returns honest error instead of paid fallback", () => {
@@ -177,12 +171,17 @@ test("executeWithRouteFallback recovers from 429 rate limits onto next compatibl
   assert.ok(res.modelUsed.free);
 });
 
-test("Cline fallback selector returns verified tool-capable free model and diagnostics stay sanitized", () => {
+test("Route Engine fallback selector returns verified tool-capable free model and diagnostics stay sanitized", () => {
   const first = TEST_CATALOG.find((m) => m.capabilities.tools);
   assert.ok(first);
-  const fb = selectFreeFallbackModel(first.id, true, TEST_CATALOG);
+  const fb = selectNextCompatibleModel(
+    TEST_CATALOG,
+    classifyPrompt({ prompt: "Fix bug in app.ts" }),
+    new Set([first.id]),
+    true,
+  );
   assert.ok(fb);
-  assert.notEqual(fb, first.id);
+  assert.notEqual(fb.id, first.id);
   const decision = decideExecutionRoute({ prompt: "Explain CORS" }, TEST_CATALOG);
   const diag = sanitizeRouteEventPayload(decision);
   assert.equal(diag.category, decision.classification.category);

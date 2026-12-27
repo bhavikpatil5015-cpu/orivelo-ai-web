@@ -1,9 +1,10 @@
 /**
- * Orivelo AI — Model Catalog & Policy (Kado Only)
+ * Orivelo AI — Model Catalog & Policy (Kado + Cloudflare Workers AI Free Tier)
  *
  * Shared, browser-safe model descriptors and capability-aware selection
- * backed exclusively by the configured Kado Managed Free provider.
- * No OpenRouter or external third-party model catalogs are used.
+ * backed by Cloudflare Workers AI (`@cf/qwen/qwen3.8-27b` via existing `AI`
+ * binding) and the preserved Kado Managed Free provider.
+ * No OpenRouter or external paid model catalogs are used.
  */
 
 export type ModelCategory = "general" | "reasoning" | "coding" | "multimodal" | "tools";
@@ -27,6 +28,13 @@ export interface ModelPricing {
   isFree: boolean;
 }
 
+export interface ModelFreeTierAllocation {
+  dailyNeurons: number;
+  estimatedInputNeuronsPerMillion: number;
+  estimatedOutputNeuronsPerMillion: number;
+  note?: string;
+}
+
 export interface ModelOption {
   id: string;
   label: string;
@@ -39,6 +47,7 @@ export interface ModelOption {
   capabilities: ModelCapabilities;
   pricing: ModelPricing;
   status: ModelStatus;
+  freeTierAllocation?: ModelFreeTierAllocation;
 }
 
 export interface ModelPreference {
@@ -70,6 +79,51 @@ export const KADO_MODELS: readonly ModelOption[] = [
 ] as const;
 
 export const DEFAULT_KADO_MODEL = KADO_MODELS[0].id;
+
+export const WORKERS_AI_MODELS: readonly ModelOption[] = [
+  {
+    id: "@cf/qwen/qwen3.8-27b",
+    label: "Qwen 3.8 27B (Workers AI Free)",
+    shortLabel: "Qwen 3.8 27B",
+    provider: "cloudflare-workers-ai",
+    free: true,
+    contextLimit: 262144,
+    category: "coding",
+    description:
+      "Cloudflare Workers AI Qwen 3.8 27B (via existing AI binding) with reasoning, vision, coding, structured outputs, and native tool calling under the free 10,000 Neurons/day allocation.",
+    capabilities: {
+      coding: true,
+      reasoning: true,
+      vision: true,
+      tools: true,
+      structuredOutputs: true,
+      isReasoningDocumented: true,
+      inputModalities: ["text", "image"],
+      outputModalities: ["text"],
+    },
+    pricing: { promptPerMillion: 0, completionPerMillion: 0, isFree: true },
+    freeTierAllocation: {
+      dailyNeurons: 10000,
+      estimatedInputNeuronsPerMillion: 40909,
+      estimatedOutputNeuronsPerMillion: 290909,
+      note: "Uses Cloudflare Workers AI shared 10,000 Neurons/day free allocation. Paid overage is blocked by free-only guards.",
+    },
+    status: "available",
+  },
+] as const;
+
+export const DEFAULT_WORKERS_AI_MODEL = WORKERS_AI_MODELS[0].id;
+
+export const ORIVELO_MODELS: readonly ModelOption[] = [
+  ...KADO_MODELS,
+  ...WORKERS_AI_MODELS,
+] as const;
+
+export function isWorkersAiModelId(modelId: string | undefined | null): boolean {
+  if (typeof modelId !== "string") return false;
+  const clean = modelId.trim();
+  return WORKERS_AI_MODELS.some((m) => m.id === clean);
+}
 
 export function formatContextWindow(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "—";
@@ -125,7 +179,7 @@ export function validateModelSelection(
   if (!allowed) {
     return {
       ok: false,
-      error: `Model "${clean}" is not an available verified Kado model.`,
+      error: `Model "${clean}" is not an available verified free model.`,
     };
   }
   if (allowed.status !== "available") {

@@ -1,23 +1,28 @@
 import { NextResponse } from "next/server";
-import {
-  CLINE_BUNDLE_AUDIT,
-  CLINE_LICENSE,
-  CLINE_TARGET_SDK_VERSION,
-  createOriveloToolRegistry,
-} from "@/lib/engine/cline-adapter";
 import { globalRuntimeSessions } from "@/lib/engine/session-manager";
 import { discoverModels } from "@/server/model-registry";
 import { isFreeOnlyMode, providerCapabilities } from "@/server/providers";
-import { DEFAULT_KADO_MODEL } from "@/lib/models";
+import { DEFAULT_KADO_MODEL, DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
+import {
+  checkAccountWideWorkersAiQuota,
+  isWorkersAiAvailable,
+  workersAiQuota,
+} from "@/server/workers-ai";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   const check = new URL(req.url).searchParams.get("check") === "1";
-  const providers = providerCapabilities();
+  const workersAiConfigured = await isWorkersAiAvailable();
+  const providers = providerCapabilities({ workersAiConfigured });
   const active = providers.find((p) => p.configured);
   const kadoConfigured = Boolean(process.env.KADO_API_KEY?.trim());
   const freeOnly = isFreeOnlyMode();
+  const isolateQuota = workersAiQuota.snapshot({ freeOnly });
+  const accountQuota =
+    check && workersAiConfigured
+      ? await checkAccountWideWorkersAiQuota(Date.now(), freeOnly)
+      : null;
 
   let discoverySource: string | null = null;
   let availableModelCount = 0;
@@ -32,28 +37,61 @@ export async function GET(req: Request) {
 
   return NextResponse.json(
     {
-      cline: {
-        sdkTargetVersion: CLINE_TARGET_SDK_VERSION,
-        license: CLINE_LICENSE,
-        installedInWorkerBundle: true,
-        llmsAliasedToShim: true,
-        supportedNodeEngine: ">=22",
-        fallbackEngine: "orivelo",
+      agentEngine: {
+        id: "orivelo",
+        label: "Orivelo Agent Engine",
+        status: "active",
         sessions: globalRuntimeSessions.health(),
-        audit: CLINE_BUNDLE_AUDIT,
-        reason:
-          "@cline/agents@0.2.3 is integrated with Orivelo's lightweight Kado bridge and validated structured-action Sandbox protocol.",
-        tools: createOriveloToolRegistry().map((t) => ({
-          name: t.name,
-          requiresApproval: t.requiresApproval,
-        })),
+        tools: [
+          "write_file",
+          "patch_file",
+          "delete_file",
+          "read_file",
+          "list_files",
+          "exec",
+          "install_deps",
+          "run_tests",
+          "start_dev_server",
+          "preview_url",
+        ],
+        note: "Custom Orivelo Agent Engine with structured-action validation, adaptive output budgets, and browser-native Linux Engine integration.",
+      },
+      workersAi: {
+        configured: workersAiConfigured,
+        binding: "AI",
+        model: DEFAULT_WORKERS_AI_MODEL,
+        freeOnly,
+        requiresExternalKey: false,
+        quota: isolateQuota,
+        accountQuota,
+        checks: {
+          binding: workersAiConfigured ? "bound" : "unavailable-outside-cf",
+          catalog: check ? discoverySource ?? "unconfigured" : "not-run",
+          nativeToolCalling: "supported",
+          structuredActions: "supported",
+          streaming: workersAiConfigured ? "supported-not-run" : "unavailable-outside-cf",
+          freeTierGuard: accountQuota
+            ? accountQuota.verified
+              ? accountQuota.remainingNeurons > 0
+                ? "verified-account-wide"
+                : "daily-limit-reached"
+              : "unverified-fail-closed"
+            : isolateQuota.exhausted
+              ? "daily-limit-reached"
+              : "enforced-fail-closed",
+        },
       },
       kado: {
         configured: kadoConfigured,
         keyStatus: kadoConfigured ? "configured-server" : "missing",
         activeProvider: active?.id ?? "none",
         freeOnly,
-        defaultModel: kadoConfigured ? DEFAULT_KADO_MODEL : null,
+        defaultModel:
+          active?.id === "cloudflare-workers-ai"
+            ? DEFAULT_WORKERS_AI_MODEL
+            : kadoConfigured
+              ? DEFAULT_KADO_MODEL
+              : null,
         source: discoverySource,
         availableModelCount: check ? availableModelCount : null,
         checks: {

@@ -60,7 +60,7 @@ export interface RuntimeCheckpoint {
 export interface RuntimeSessionRecord {
   id: string;
   userId: string;
-  engine: "orivelo" | "cline";
+  engine: "orivelo";
   state: RuntimeSessionState;
   createdAt: number;
   updatedAt: number;
@@ -93,7 +93,7 @@ export class RuntimeSessionManager {
 
   createSession(
     userId: string,
-    engine: "orivelo" | "cline",
+    engine: "orivelo",
     sessionId = crypto.randomUUID(),
   ): RuntimeSessionRecord {
     const now = Date.now();

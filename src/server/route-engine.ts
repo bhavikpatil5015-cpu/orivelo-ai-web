@@ -21,15 +21,17 @@ import {
   getCachedModelsSnapshot,
   invalidateModelInCache,
   isModelInvalidated,
+  type ModelRegistrySource,
 } from "./model-registry.ts";
 import { isFreeOnlyMode } from "./providers.ts";
 import { Problem } from "./security.ts";
+import { workersAiQuota } from "./workers-ai.ts";
 
 export const globalRouteTelemetry = new RoutePerformanceTracker();
 
 export interface ServerRoutePlan {
   decision: RouteDecisionResult;
-  modelSource: "kado-provider" | "unconfigured" | "cached-kado";
+  modelSource: ModelRegistrySource | "cached-kado" | "cached-free";
   freeOnly: boolean;
 }
 
@@ -41,14 +43,17 @@ export function classifyRouteError(err: unknown): {
   const msg = err instanceof Error ? err.message : String(err ?? "");
   const status = err instanceof Problem ? err.status : 0;
 
-  if (status === 429 || /rate\s*limit/i.test(msg)) {
+  if (
+    status === 429 ||
+    /rate\s*limit|\b4006\b|\b3036\b|daily\s+free\s+allocation|neuron.*limit/i.test(msg)
+  ) {
     const match = msg.match(/retry\s+in\s+(\d+)/i);
     const retryAfterSeconds = match ? Number(match[1]) : undefined;
     return {
       category: "rate_limit",
       retryAfterSeconds:
         retryAfterSeconds && Number.isFinite(retryAfterSeconds)
-          ? Math.min(180, retryAfterSeconds)
+          ? Math.min(86400, retryAfterSeconds)
           : undefined,
       retryable: true,
     };
@@ -90,7 +95,7 @@ export async function getActiveModelCatalog(
   options?: { forceRefresh?: boolean },
 ): Promise<{
   models: ModelOption[];
-  source: "kado-provider" | "unconfigured" | "cached-kado";
+  source: ModelRegistrySource | "cached-kado" | "cached-free";
 }> {
   if (!options?.forceRefresh) {
     const cached = getCachedModelsSnapshot(freeOnly);
@@ -99,7 +104,7 @@ export async function getActiveModelCatalog(
         models: cached.models.filter(
           (m) => m.status === "available" && !isModelInvalidated(m.id),
         ),
-        source: "cached-kado",
+        source: cached.source === "kado-provider" ? "cached-kado" : "cached-free",
       };
     }
   }
@@ -316,6 +321,7 @@ export function getRouteDiagnostics() {
     linuxEngine: "orivelo-linux",
     cachedModels: cached ? cached.models.length : 0,
     cacheSource: cached?.source ?? "cold",
+    workersAi: workersAiQuota.snapshot({ freeOnly }),
     trackedEntries: globalRouteTelemetry.snapshot().slice(0, 40),
   };
 }

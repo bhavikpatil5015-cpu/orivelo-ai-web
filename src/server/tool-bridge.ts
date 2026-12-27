@@ -1,7 +1,7 @@
 /**
  * Orivelo AI — Phase 5.4.1 Authenticated Server ↔ Browser Tool Execution Bridge
  *
- * Allows server-side `@cline/agents` / OpenRouter inference inside `/api/run`
+ * Allows the custom Orivelo Agent Engine inside `/api/run` and `/api/runtime`
  * to dispatch typed Sandbox tool requests over the active SSE stream, execute
  * them against the user's authoritative browser filesystem, and receive genuine
  * tool results back via authenticated `POST /api/runtime` (`action: "tool_result"`).

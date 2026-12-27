@@ -78,7 +78,7 @@ export class SandboxEngine {
     this.fs = options.filesystem ?? getSharedSandboxFilesystem(options.userId);
     this.runtime =
       options.runtime ??
-      new UnifiedRuntimeController({ userId: options.userId, engine: "cline" });
+      new UnifiedRuntimeController({ userId: options.userId, engine: "orivelo" });
     this.executionManager = options.executionManager ?? new RuntimeManager();
     this.onEvent = options.onEvent;
     this.onProjectActivated = options.onProjectActivated;

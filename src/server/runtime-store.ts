@@ -19,7 +19,7 @@ export type RuntimePersistenceMode = "supabase" | "isolate-memory";
 
 export interface PersistedSessionSummary {
   id: string;
-  engine: "orivelo" | "cline";
+  engine: "orivelo";
   state: RuntimeSessionState;
   lastSeq: number;
   checkpointLabel: string | null;
@@ -30,7 +30,7 @@ export async function ensureDurableSession(
   client: SupabaseClient,
   userId: string,
   sessionId: string,
-  engine: "orivelo" | "cline",
+  engine: "orivelo",
   projectId?: string,
   idempotencyKey?: string,
 ): Promise<PersistedSessionSummary> {

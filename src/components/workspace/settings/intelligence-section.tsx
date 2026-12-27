@@ -46,11 +46,13 @@ export function IntelligenceSection({
   }, []);
 
   const providerDetail = status
-    ? status.activeProvider === "kado"
-      ? `Kado Managed Free active (${status.freeCount} available model${status.freeCount === 1 ? "" : "s"})`
-      : status.activeProvider === "none"
-        ? "No inference key configured in this environment."
-        : `${status.activeProvider} active`
+    ? status.activeProvider === "cloudflare-workers-ai"
+      ? `Cloudflare Workers AI (${status.defaultModel ?? "@cf/qwen/qwen3.8-27b"}) active via AI binding (${status.freeCount} free model${status.freeCount === 1 ? "" : "s"})`
+      : status.activeProvider === "kado"
+        ? `Kado Managed Free active (${status.freeCount} available model${status.freeCount === 1 ? "" : "s"})`
+        : status.activeProvider === "none"
+          ? "No inference provider configured in this environment."
+          : `${status.activeProvider} active`
     : "Checking provider status…";
 
   return (

@@ -1,0 +1,1325 @@
+/**
+ * Orivelo AI — Cloudflare Workers AI Binding Adapter (`@cf/qwen/qwen3.8-27b`)
+ *
+ * Uses the existing production `AI` binding via `@opennextjs/cloudflare`
+ * (`getCloudflareContext().env.AI`) with zero external API keys and zero
+ * duplicate bindings.
+ *
+ * Strict free-only safeguards:
+ * - Allowlists only verified free models in `WORKERS_AI_MODELS`
+ * - Enforces an account-wide UTC-daily neuron ceiling via Supabase
+ *   `public.usage_records` (default 8,000 neurons/day, clamped <= 10,000)
+ *   plus a daily request cap (default 200, clamped <= 500)
+ * - FAILS CLOSED (HTTP 503) when the account-wide quota check cannot run
+ *   in production, so unverified usage can never hit billed Workers AI tiers
+ * - Keeps an isolate-local guard as a fast secondary safeguard (never treated
+ *   as an account-wide guarantee on its own)
+ * - Computes adaptive output token budgets by task category and remaining free
+ *   neuron budget (768 for simple chat up to 4,096 for coding/app generation)
+ * - Performs bounded automatic continuation (max 2 hops) on `length` truncation
+ *   when safe (non-structured, no pending tool calls, sufficient budget)
+ * - Detects Cloudflare free-tier exhaustion codes (4006 / 3036 / HTTP 429)
+ *   and trips a UTC-midnight stop so callers fall back to Kado or fail closed
+ */
+
+import {
+  DEFAULT_WORKERS_AI_MODEL,
+  WORKERS_AI_MODELS,
+  isVerifiedFreeModel,
+} from "../lib/models.ts";
+import { events } from "../lib/sse.ts";
+import { Problem } from "./security.ts";
+import type { ToolCallRecord, ToolDefinition, Turn } from "./intelligence.ts";
+
+export const WORKERS_AI_BINDING_NAME = "AI";
+export const WORKERS_AI_MODEL_ID = DEFAULT_WORKERS_AI_MODEL;
+export const WORKERS_AI_PROVIDER_ID = "cloudflare-workers-ai";
+export const WORKERS_AI_FREE_DAILY_NEURONS = 10_000;
+export const WORKERS_AI_DEFAULT_SAFE_NEURONS = 8_000;
+export const WORKERS_AI_DEFAULT_MAX_DAILY_REQUESTS = 200;
+export const WORKERS_AI_HARD_MAX_DAILY_REQUESTS = 500;
+export const WORKERS_AI_EST_INPUT_NEURONS_PER_M = 40_909;
+export const WORKERS_AI_EST_OUTPUT_NEURONS_PER_M = 290_909;
+export const WORKERS_AI_FREE_MAX_INPUT_TOKENS = 24_000;
+export const WORKERS_AI_FREE_MAX_OUTPUT_TOKENS = 4_096;
+export const WORKERS_AI_MIN_OUTPUT_TOKENS = 256;
+export const WORKERS_AI_MAX_CONTINUATIONS = 2;
+
+export type AdaptiveBudgetTask =
+  | "conversation"
+  | "translation"
+  | "writing"
+  | "research"
+  | "math"
+  | "reasoning"
+  | "image_analysis"
+  | "code_generation"
+  | "debugging"
+  | "codebase_analysis"
+  | "software_development"
+  | "project_modification"
+  | "multi_step_dev";
+
+export interface WorkersAiBinding {
+  run(
+    model: string,
+    input: Record<string, unknown>,
+    options?: Record<string, unknown>,
+  ): Promise<unknown>;
+}
+
+export interface AccountQuotaCheckResult {
+  verified: boolean;
+  usedNeurons: number;
+  maxDailyNeurons: number;
+  remainingNeurons: number;
+  requestCount: number;
+  maxDailyRequests: number;
+  source: "supabase-provider" | "supabase-all-usage" | "injected-test";
+  error?: string;
+}
+
+export interface WorkersAiRunOptions {
+  tools?: ToolDefinition[];
+  toolChoice?: "auto" | "none";
+  structured?: boolean;
+  taskCategory?: AdaptiveBudgetTask;
+  enableThinking?: boolean;
+  reasoningEffort?: "low" | "medium" | "xhigh";
+  maxTokens?: number;
+  allowContinuation?: boolean;
+  maxContinuations?: number;
+  binding?: WorkersAiBinding | null;
+  freeOnly?: boolean;
+  accountQuotaCheck?: (now: number, freeOnly: boolean) => Promise<AccountQuotaCheckResult>;
+}
+
+export interface WorkersAiCompletionResult {
+  text: string;
+  input: number | null;
+  output: number | null;
+  toolCalls?: ToolCallRecord[];
+  reasoning?: string;
+  estimatedNeurons: number;
+  outputBudgetUsed: number;
+  continuationsUsed: number;
+  quotaSource: AccountQuotaCheckResult["source"];
+}
+
+export interface WorkersAiQuotaSnapshot {
+  binding: string;
+  model: string;
+  dayKey: string;
+  usedNeurons: number;
+  maxDailyNeurons: number;
+  remainingNeurons: number;
+  maxDailyRequests: number;
+  requestCount: number;
+  exhausted: boolean;
+  lastErrorCode: string | null;
+  enforcementScope: "account-wide-supabase+isolate-guard+cf-free-tier";
+  note: string;
+}
+
+function utcDayKey(now = Date.now()): string {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+function utcDayStartIso(now = Date.now()): string {
+  const d = new Date(now);
+  return new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()),
+  ).toISOString();
+}
+
+export function secondsUntilUtcMidnight(now = Date.now()): number {
+  const d = new Date(now);
+  const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  return Math.max(60, Math.ceil((next - now) / 1000));
+}
+
+export function estimateWorkersAiNeurons(
+  inputTokens: number,
+  outputTokens: number,
+): number {
+  const safeIn = Math.max(0, Number.isFinite(inputTokens) ? inputTokens : 0);
+  const safeOut = Math.max(0, Number.isFinite(outputTokens) ? outputTokens : 0);
+  const neurons =
+    (safeIn * WORKERS_AI_EST_INPUT_NEURONS_PER_M) / 1_000_000 +
+    (safeOut * WORKERS_AI_EST_OUTPUT_NEURONS_PER_M) / 1_000_000;
+  return Math.max(1, Math.ceil(neurons));
+}
+
+export function getWorkersAiDailyNeuronCap(freeOnly = true): number {
+  const raw = Number(process.env.ORIVELO_CF_AI_MAX_DAILY_NEURONS);
+  const configured =
+    Number.isFinite(raw) && raw > 0
+      ? Math.floor(raw)
+      : WORKERS_AI_DEFAULT_SAFE_NEURONS;
+  return freeOnly
+    ? Math.max(1, Math.min(WORKERS_AI_FREE_DAILY_NEURONS, configured))
+    : Math.max(1, configured);
+}
+
+export function getWorkersAiDailyRequestCap(freeOnly = true): number {
+  const raw = Number(process.env.ORIVELO_CF_AI_MAX_DAILY_REQUESTS);
+  const configured =
+    Number.isFinite(raw) && raw > 0
+      ? Math.floor(raw)
+      : WORKERS_AI_DEFAULT_MAX_DAILY_REQUESTS;
+  return freeOnly
+    ? Math.max(1, Math.min(WORKERS_AI_HARD_MAX_DAILY_REQUESTS, configured))
+    : Math.max(1, configured);
+}
+
+/**
+ * Adaptive output token budget tailored to task complexity and dynamically
+ * bounded by remaining free daily neurons so simple chat stays cheap and
+ * multi-file coding/app builds can use up to 4,096 tokens safely.
+ */
+export function computeAdaptiveOutputBudget(params: {
+  taskCategory?: AdaptiveBudgetTask;
+  structured?: boolean;
+  hasTools?: boolean;
+  inputBytes: number;
+  estInputTokens: number;
+  remainingNeurons: number;
+  requestedMaxTokens?: number;
+  freeOnly?: boolean;
+}): { ok: true; maxTokens: number; baseCap: number } | { ok: false; error: string } {
+  const freeOnly = params.freeOnly ?? true;
+  let baseCap = 1024;
+  if (params.requestedMaxTokens && params.requestedMaxTokens > 0) {
+    baseCap = Math.floor(params.requestedMaxTokens);
+  } else if (params.structured) {
+    baseCap = 2048;
+  } else if (params.hasTools) {
+    baseCap = 4096;
+  } else {
+    switch (params.taskCategory) {
+      case "conversation":
+      case "translation":
+        baseCap = 768;
+        break;
+      case "writing":
+      case "research":
+        baseCap = 1536;
+        break;
+      case "math":
+      case "reasoning":
+      case "image_analysis":
+        baseCap = 2048;
+        break;
+      case "code_generation":
+      case "debugging":
+      case "codebase_analysis":
+        baseCap = 3072;
+        break;
+      case "software_development":
+      case "project_modification":
+      case "multi_step_dev":
+        baseCap = 4096;
+        break;
+      default:
+        baseCap = params.inputBytes < 1400 ? 1536 : 3072;
+        break;
+    }
+  }
+
+  const hardCap = freeOnly ? WORKERS_AI_FREE_MAX_OUTPUT_TOKENS : 8192;
+  const targetCap = Math.max(WORKERS_AI_MIN_OUTPUT_TOKENS, Math.min(hardCap, baseCap));
+
+  if (!freeOnly) {
+    return { ok: true, maxTokens: targetCap, baseCap: targetCap };
+  }
+
+  const inputNeurons =
+    (Math.max(0, params.estInputTokens) * WORKERS_AI_EST_INPUT_NEURONS_PER_M) /
+    1_000_000;
+  const neuronBudgetForOutput = params.remainingNeurons - Math.ceil(inputNeurons);
+  const maxByBudget = Math.floor(
+    (neuronBudgetForOutput * 1_000_000) / WORKERS_AI_EST_OUTPUT_NEURONS_PER_M,
+  );
+
+  if (maxByBudget < WORKERS_AI_MIN_OUTPUT_TOKENS) {
+    return {
+      ok: false,
+      error: `Insufficient free Workers AI neuron budget remaining (${Math.max(0, params.remainingNeurons)} neurons).`,
+    };
+  }
+
+  return {
+    ok: true,
+    maxTokens: Math.max(WORKERS_AI_MIN_OUTPUT_TOKENS, Math.min(targetCap, maxByBudget)),
+    baseCap: targetCap,
+  };
+}
+
+/**
+ * Secondary isolate-local UTC-daily neuron guard.
+ * NOT treated as an account-wide guarantee — always paired with
+ * `checkAccountWideWorkersAiQuota()` for fail-closed protection.
+ */
+export class WorkersAiQuotaGuard {
+  private dayKey = utcDayKey();
+  private usedNeurons = 0;
+  private requestCount = 0;
+  private exhausted = false;
+  private lastErrorCode: string | null = null;
+
+  private rollover(now = Date.now()) {
+    const today = utcDayKey(now);
+    if (today !== this.dayKey) {
+      this.dayKey = today;
+      this.usedNeurons = 0;
+      this.requestCount = 0;
+      this.exhausted = false;
+      this.lastErrorCode = null;
+    }
+  }
+
+  canAfford(
+    estimatedNeurons: number,
+    options?: { now?: number; maxDailyNeurons?: number; freeOnly?: boolean },
+  ): { ok: boolean; remaining: number; maxDailyNeurons: number; exhausted: boolean } {
+    this.rollover(options?.now);
+    const cap =
+      options?.maxDailyNeurons ?? getWorkersAiDailyNeuronCap(options?.freeOnly ?? true);
+    const remaining = Math.max(0, cap - this.usedNeurons);
+    if (this.exhausted) {
+      return { ok: false, remaining: 0, maxDailyNeurons: cap, exhausted: true };
+    }
+    return {
+      ok: this.usedNeurons + estimatedNeurons <= cap,
+      remaining,
+      maxDailyNeurons: cap,
+      exhausted: false,
+    };
+  }
+
+  reserve(
+    estimatedNeurons: number,
+    options?: { now?: number; maxDailyNeurons?: number; freeOnly?: boolean },
+  ): { ok: boolean; reserved: number; remaining: number; maxDailyNeurons: number } {
+    const check = this.canAfford(estimatedNeurons, options);
+    if (!check.ok) {
+      return {
+        ok: false,
+        reserved: 0,
+        remaining: check.remaining,
+        maxDailyNeurons: check.maxDailyNeurons,
+      };
+    }
+    const safeReserve = Math.max(1, Math.ceil(estimatedNeurons));
+    this.usedNeurons += safeReserve;
+    this.requestCount += 1;
+    return {
+      ok: true,
+      reserved: safeReserve,
+      remaining: Math.max(0, check.maxDailyNeurons - this.usedNeurons),
+      maxDailyNeurons: check.maxDailyNeurons,
+    };
+  }
+
+  reconcile(reserved: number, actualNeurons: number, now = Date.now()) {
+    this.rollover(now);
+    const safeActual = Math.max(0, Math.ceil(actualNeurons));
+    this.usedNeurons = Math.max(0, this.usedNeurons - Math.max(0, reserved) + safeActual);
+  }
+
+  release(reserved: number, now = Date.now()) {
+    this.rollover(now);
+    this.usedNeurons = Math.max(0, this.usedNeurons - Math.max(0, reserved));
+  }
+
+  markExhausted(code: string | null = "4006", now = Date.now()) {
+    this.rollover(now);
+    this.exhausted = true;
+    this.lastErrorCode = code;
+  }
+
+  snapshot(options?: {
+    now?: number;
+    maxDailyNeurons?: number;
+    freeOnly?: boolean;
+  }): WorkersAiQuotaSnapshot {
+    this.rollover(options?.now);
+    const cap =
+      options?.maxDailyNeurons ?? getWorkersAiDailyNeuronCap(options?.freeOnly ?? true);
+    const reqCap = getWorkersAiDailyRequestCap(options?.freeOnly ?? true);
+    return {
+      binding: WORKERS_AI_BINDING_NAME,
+      model: WORKERS_AI_MODEL_ID,
+      dayKey: this.dayKey,
+      usedNeurons: this.usedNeurons,
+      maxDailyNeurons: cap,
+      remainingNeurons: this.exhausted ? 0 : Math.max(0, cap - this.usedNeurons),
+      maxDailyRequests: reqCap,
+      requestCount: this.requestCount,
+      exhausted: this.exhausted || this.usedNeurons >= cap || this.requestCount >= reqCap,
+      lastErrorCode: this.lastErrorCode,
+      enforcementScope: "account-wide-supabase+isolate-guard+cf-free-tier",
+      note: "Account-wide UTC-daily usage is verified against Supabase usage_records before inference (fails closed if unavailable). Isolate-local counts act only as a secondary fast guard.",
+    };
+  }
+
+  reset(now = Date.now()) {
+    this.dayKey = utcDayKey(now);
+    this.usedNeurons = 0;
+    this.requestCount = 0;
+    this.exhausted = false;
+    this.lastErrorCode = null;
+  }
+}
+
+export const workersAiQuota = new WorkersAiQuotaGuard();
+
+let bindingOverride: WorkersAiBinding | null | undefined = undefined;
+let lastKnownBindingState = false;
+
+export function setWorkersAiBindingForTests(binding: WorkersAiBinding | null | undefined) {
+  bindingOverride = binding;
+  lastKnownBindingState = Boolean(binding && typeof binding.run === "function");
+}
+
+function isValidBinding(candidate: unknown): candidate is WorkersAiBinding {
+  return Boolean(
+    candidate &&
+      typeof candidate === "object" &&
+      typeof (candidate as WorkersAiBinding).run === "function",
+  );
+}
+
+/**
+ * Checks account-wide Workers AI usage since 00:00 UTC across ALL users and
+ * Worker isolates using Supabase `public.usage_records`.
+ * Fails closed (`verified: false`) if the check cannot run reliably.
+ */
+export async function checkAccountWideWorkersAiQuota(
+  now = Date.now(),
+  freeOnly = true,
+): Promise<AccountQuotaCheckResult> {
+  const maxDailyNeurons = getWorkersAiDailyNeuronCap(freeOnly);
+  const maxDailyRequests = getWorkersAiDailyRequestCap(freeOnly);
+  const sinceIso = utcDayStartIso(now);
+
+  try {
+    const { database } = await import("./database.ts");
+    const db = database();
+    let source: AccountQuotaCheckResult["source"] = "supabase-provider";
+    let query = await db
+      .from("usage_records")
+      .select("input_tokens,output_tokens")
+      .eq("provider", WORKERS_AI_PROVIDER_ID)
+      .gte("created_at", sinceIso)
+      .limit(1000);
+
+    // If the optional `provider` column migration hasn't been applied, fall back
+    // conservatively to ALL usage_records created today UTC (over-counting is safer).
+    if (query.error && /column.*provider|does not exist/i.test(query.error.message ?? "")) {
+      source = "supabase-all-usage";
+      query = await db
+        .from("usage_records")
+        .select("input_tokens,output_tokens")
+        .gte("created_at", sinceIso)
+        .limit(1000);
+    }
+
+    if (query.error) {
+      return {
+        verified: false,
+        usedNeurons: maxDailyNeurons,
+        maxDailyNeurons,
+        remainingNeurons: 0,
+        requestCount: 0,
+        maxDailyRequests,
+        source,
+        error: query.error.message || "Database quota query failed.",
+      };
+    }
+
+    const rows = Array.isArray(query.data) ? query.data : [];
+    let usedNeurons = 0;
+    for (const row of rows) {
+      const r = row as { input_tokens?: number | null; output_tokens?: number | null };
+      // Conservative defaults if provider omitted token counts.
+      const inTok =
+        typeof r.input_tokens === "number" && r.input_tokens >= 0 ? r.input_tokens : 1000;
+      const outTok =
+        typeof r.output_tokens === "number" && r.output_tokens >= 0 ? r.output_tokens : 1000;
+      usedNeurons += estimateWorkersAiNeurons(inTok, outTok);
+    }
+
+    return {
+      verified: true,
+      usedNeurons,
+      maxDailyNeurons,
+      remainingNeurons: Math.max(0, maxDailyNeurons - usedNeurons),
+      requestCount: rows.length,
+      maxDailyRequests,
+      source,
+    };
+  } catch (err) {
+    return {
+      verified: false,
+      usedNeurons: maxDailyNeurons,
+      maxDailyNeurons,
+      remainingNeurons: 0,
+      requestCount: 0,
+      maxDailyRequests,
+      source: "supabase-all-usage",
+      error: err instanceof Error ? err.message : "Quota database unavailable.",
+    };
+  }
+}
+
+/**
+ * Persists a usage record with optional `provider` and `model_id` columns,
+ * gracefully falling back if the additive migration is not applied yet.
+ */
+export async function recordUsageRecord(record: {
+  user_id: string;
+  task_id: string;
+  step: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  provider?: string;
+  model_id?: string;
+}) {
+  const { database } = await import("./database.ts");
+  const db = database();
+  const baseRow = {
+    user_id: record.user_id,
+    task_id: record.task_id,
+    step: record.step,
+    input_tokens: record.input_tokens,
+    output_tokens: record.output_tokens,
+  };
+  const withMeta =
+    record.provider || record.model_id
+      ? {
+          ...baseRow,
+          ...(record.provider ? { provider: record.provider } : {}),
+          ...(record.model_id ? { model_id: record.model_id } : {}),
+        }
+      : baseRow;
+
+  const first = await db.from("usage_records").insert(withMeta);
+  if (!first.error) return first;
+  if (
+    (record.provider || record.model_id) &&
+    /column.*(?:provider|model_id)|does not exist/i.test(first.error.message ?? "")
+  ) {
+    return db.from("usage_records").insert(baseRow);
+  }
+  return first;
+}
+
+/**
+ * Resolves the existing Cloudflare Workers AI binding named `"AI"`.
+ * Returns `null` cleanly when running outside Cloudflare Workers (e.g. Node tests).
+ */
+export async function resolveWorkersAiBinding(
+  override?: WorkersAiBinding | null,
+): Promise<WorkersAiBinding | null> {
+  if (override !== undefined) {
+    lastKnownBindingState = isValidBinding(override);
+    return isValidBinding(override) ? override : null;
+  }
+  if (bindingOverride !== undefined) {
+    lastKnownBindingState = isValidBinding(bindingOverride);
+    return isValidBinding(bindingOverride) ? bindingOverride : null;
+  }
+  try {
+    const { getCloudflareContext } = await import("@opennextjs/cloudflare");
+    const env = getCloudflareContext().env as { AI?: unknown } | undefined;
+    const candidate = env?.[WORKERS_AI_BINDING_NAME];
+    const ok = isValidBinding(candidate);
+    lastKnownBindingState = ok;
+    return ok ? candidate : null;
+  } catch {
+    lastKnownBindingState = false;
+    return null;
+  }
+}
+
+export async function isWorkersAiAvailable(
+  override?: WorkersAiBinding | null,
+): Promise<boolean> {
+  return (await resolveWorkersAiBinding(override)) !== null;
+}
+
+export function getLastKnownWorkersAiAvailability(): boolean {
+  return lastKnownBindingState;
+}
+
+export function isWorkersAiQuotaError(err: unknown): {
+  isQuota: boolean;
+  dailyExhausted: boolean;
+  code: string | null;
+  retryAfterSeconds: number;
+} {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const codeMatch = msg.match(/\b(4006|3036)\b/);
+  const status =
+    err && typeof err === "object" && "status" in err
+      ? Number((err as { status?: unknown }).status)
+      : 0;
+  const dailyExhausted =
+    Boolean(codeMatch) ||
+    /daily\s+free\s+allocation|10,?000\s+neurons|neurons.*limit|workers\s+ai.*quota/i.test(msg);
+  const isRateLimit =
+    dailyExhausted || status === 429 || /\b429\b|rate\s*limit|too\s+many\s+requests/i.test(msg);
+
+  const retryMatch = msg.match(/retry\s+in\s+(\d+)/i);
+  const retryAfterSeconds = dailyExhausted
+    ? secondsUntilUtcMidnight()
+    : retryMatch
+      ? Math.max(1, Math.min(180, Number(retryMatch[1])))
+      : 30;
+
+  return {
+    isQuota: isRateLimit,
+    dailyExhausted,
+    code: codeMatch?.[1] ?? (status === 429 ? "429" : null),
+    retryAfterSeconds,
+  };
+}
+
+/**
+ * Strips Qwen `<think>...</think>` reasoning traces from user-visible text.
+ */
+export function stripThinkBlocks(raw: string): { text: string; reasoning: string } {
+  let reasoning = "";
+  const text = raw.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner: string) => {
+    reasoning += inner;
+    return "";
+  });
+  const openIdx = text.search(/<think>/i);
+  if (openIdx >= 0) {
+    reasoning += text.slice(openIdx).replace(/^<think>/i, "");
+    return { text: text.slice(0, openIdx).trim(), reasoning: reasoning.trim() };
+  }
+  return { text: text.trim(), reasoning: reasoning.trim() };
+}
+
+class StreamingThinkFilter {
+  private buffer = "";
+  private inThink = false;
+  public reasoning = "";
+
+  push(chunk: string): string {
+    this.buffer += chunk;
+    let out = "";
+    while (this.buffer.length > 0) {
+      if (this.inThink) {
+        const endIdx = this.buffer.search(/<\/think>/i);
+        if (endIdx < 0) {
+          const keep = Math.min(this.buffer.length, 8);
+          this.reasoning += this.buffer.slice(0, this.buffer.length - keep);
+          this.buffer = this.buffer.slice(this.buffer.length - keep);
+          break;
+        }
+        this.reasoning += this.buffer.slice(0, endIdx);
+        this.buffer = this.buffer.slice(endIdx + "</think>".length);
+        this.inThink = false;
+      } else {
+        const startIdx = this.buffer.search(/<think>/i);
+        if (startIdx < 0) {
+          const ltIdx = this.buffer.lastIndexOf("<");
+          if (ltIdx >= 0 && this.buffer.length - ltIdx < "<think>".length) {
+            out += this.buffer.slice(0, ltIdx);
+            this.buffer = this.buffer.slice(ltIdx);
+          } else {
+            out += this.buffer;
+            this.buffer = "";
+          }
+          break;
+        }
+        out += this.buffer.slice(0, startIdx);
+        this.buffer = this.buffer.slice(startIdx + "<think>".length);
+        this.inThink = true;
+      }
+    }
+    return out;
+  }
+
+  flush(): string {
+    const remaining = this.inThink ? "" : this.buffer;
+    if (this.inThink) this.reasoning += this.buffer;
+    this.buffer = "";
+    return remaining;
+  }
+}
+
+function normalizeToolCallRecord(raw: unknown, idx: number): ToolCallRecord | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as {
+    id?: unknown;
+    name?: unknown;
+    arguments?: unknown;
+    function?: { name?: unknown; arguments?: unknown };
+  };
+  const fnName =
+    typeof obj.function?.name === "string"
+      ? obj.function.name
+      : typeof obj.name === "string"
+        ? obj.name
+        : "";
+  if (!fnName.trim()) return null;
+
+  const rawArgs =
+    obj.function?.arguments !== undefined ? obj.function.arguments : obj.arguments;
+  const argsString =
+    typeof rawArgs === "string"
+      ? rawArgs
+      : rawArgs === undefined || rawArgs === null
+        ? "{}"
+        : JSON.stringify(rawArgs);
+  if (argsString.length > 32_768) {
+    throw new Problem(502, "Tool call arguments exceeded safe limit.");
+  }
+
+  return {
+    id:
+      typeof obj.id === "string" && obj.id.trim()
+        ? obj.id.trim()
+        : `cf_call_${idx}`,
+    type: "function",
+    function: {
+      name: fnName.trim(),
+      arguments: argsString,
+    },
+  };
+}
+
+function isReadableStream(value: unknown): value is ReadableStream<Uint8Array> {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      typeof (value as ReadableStream<Uint8Array>).getReader === "function",
+  );
+}
+
+function extractUsage(usage: unknown): { input: number | null; output: number | null } {
+  if (!usage || typeof usage !== "object") return { input: null, output: null };
+  const u = usage as { prompt_tokens?: unknown; completion_tokens?: unknown };
+  return {
+    input:
+      Number.isSafeInteger(u.prompt_tokens) && Number(u.prompt_tokens) >= 0
+        ? (u.prompt_tokens as number)
+        : null,
+    output:
+      Number.isSafeInteger(u.completion_tokens) && Number(u.completion_tokens) >= 0
+        ? (u.completion_tokens as number)
+        : null,
+  };
+}
+
+function sanitizeWorkersAiError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/kado_live_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
+    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
+    .slice(0, 180);
+}
+
+function removePrefixOverlap(existing: string, continuation: string): string {
+  const tail = existing.slice(-Math.min(120, existing.length));
+  if (!tail || !continuation) return continuation;
+  const maxOverlap = Math.min(tail.length, continuation.length);
+  for (let len = maxOverlap; len >= 16; len--) {
+    if (tail.endsWith(continuation.slice(0, len))) {
+      return continuation.slice(len);
+    }
+  }
+  return continuation;
+}
+
+interface SingleHopResult {
+  text: string;
+  reasoning: string;
+  input: number | null;
+  output: number | null;
+  toolCalls: ToolCallRecord[];
+  done: boolean;
+  truncated: boolean;
+  estimatedNeurons: number;
+}
+
+async function runSingleWorkersAiHop(params: {
+  binding: WorkersAiBinding;
+  modelId: string;
+  messages: Turn[];
+  signal: AbortSignal;
+  delta: (text: string) => void;
+  estInputTokens: number;
+  maxTokens: number;
+  freeOnly: boolean;
+  structured: boolean;
+  enableTools: boolean;
+  tools?: ToolDefinition[];
+  toolChoice?: "auto" | "none";
+  enableThinking: boolean;
+  reasoningEffort?: "low" | "medium" | "xhigh";
+}): Promise<SingleHopResult> {
+  const estimatedNeurons = estimateWorkersAiNeurons(
+    params.estInputTokens,
+    params.maxTokens,
+  );
+  const reservation = workersAiQuota.reserve(estimatedNeurons, {
+    freeOnly: params.freeOnly,
+  });
+  if (!reservation.ok) {
+    throw new Problem(
+      429,
+      `Workers AI daily free neuron limit reached (${reservation.maxDailyNeurons} neurons/day). Retry after 00:00 UTC.`,
+    );
+  }
+
+  const payload: Record<string, unknown> = {
+    messages: params.messages,
+    stream: true,
+    max_tokens: params.maxTokens,
+    chat_template_kwargs: {
+      enable_thinking: params.enableThinking,
+    },
+    ...(params.enableThinking && params.reasoningEffort
+      ? { reasoning_effort: params.reasoningEffort }
+      : {}),
+    ...(params.structured ? { response_format: { type: "json_object" } } : {}),
+    ...(params.enableTools && params.tools?.length
+      ? {
+          tools: params.tools,
+          tool_choice: params.toolChoice ?? "auto",
+        }
+      : {}),
+  };
+
+  let rawResult: unknown;
+  try {
+    rawResult = await params.binding.run(params.modelId, payload, {
+      returnRawResponse: false,
+    });
+  } catch (err) {
+    workersAiQuota.release(reservation.reserved);
+    if (params.signal.aborted) throw params.signal.reason;
+
+    const quota = isWorkersAiQuotaError(err);
+    if (quota.dailyExhausted) {
+      workersAiQuota.markExhausted(quota.code);
+      throw new Problem(
+        429,
+        `Workers AI daily free allocation exhausted${quota.code ? ` (code ${quota.code})` : ""}. Retry in ${quota.retryAfterSeconds} seconds.`,
+      );
+    }
+    if (quota.isQuota) {
+      throw new Problem(
+        429,
+        `Workers AI rate limited. Retry in ${quota.retryAfterSeconds} seconds.`,
+      );
+    }
+
+    const detail = sanitizeWorkersAiError(err);
+    console.error("[orivelo:run] workers_ai_error", {
+      provider: WORKERS_AI_PROVIDER_ID,
+      model: params.modelId,
+      detail,
+    });
+    throw new Problem(
+      502,
+      detail
+        ? `Workers AI could not complete this request (${detail}).`
+        : "Workers AI could not complete this request.",
+    );
+  }
+
+  let text = "";
+  let reasoning = "";
+  let done = false;
+  let truncated = false;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  const toolCallMap = new Map<number, ToolCallRecord>();
+  const thinkFilter = new StreamingThinkFilter();
+
+  try {
+    if (isReadableStream(rawResult)) {
+      let eventCount = 0;
+      for await (const data of events(rawResult, params.signal)) {
+        if (!data) continue;
+        if (data === "[DONE]") {
+          done = true;
+          break;
+        }
+        let event: {
+          error?: unknown;
+          response?: unknown;
+          reasoning_content?: unknown;
+          tool_calls?: unknown[];
+          usage?: unknown;
+          choices?: Array<{
+            finish_reason?: unknown;
+            delta?: {
+              content?: unknown;
+              reasoning_content?: unknown;
+              tool_calls?: Array<{
+                index?: unknown;
+                id?: unknown;
+                type?: unknown;
+                function?: { name?: unknown; arguments?: unknown };
+              }>;
+            };
+          }>;
+        };
+        try {
+          event = JSON.parse(data);
+        } catch {
+          console.error("[orivelo:run] workers_ai_sse_parse_error", { eventCount });
+          throw new Problem(502, "Workers AI returned an unreadable stream event.");
+        }
+        eventCount += 1;
+        if (event.error) {
+          const errStr =
+            typeof event.error === "string" ? event.error : JSON.stringify(event.error);
+          const quota = isWorkersAiQuotaError(errStr);
+          if (quota.dailyExhausted) {
+            workersAiQuota.markExhausted(quota.code);
+            throw new Problem(
+              429,
+              `Workers AI daily free allocation exhausted. Retry in ${quota.retryAfterSeconds} seconds.`,
+            );
+          }
+          throw new Problem(
+            502,
+            `Workers AI returned an error: ${sanitizeWorkersAiError(errStr)}`,
+          );
+        }
+
+        if (event.usage) {
+          const parsedUsage = extractUsage(event.usage);
+          if (parsedUsage.input !== null) inputTokens = parsedUsage.input;
+          if (parsedUsage.output !== null) outputTokens = parsedUsage.output;
+        }
+
+        // Format 1: Native Workers AI SSE (`{"response":"..."}`)
+        // Wait for explicit `data: [DONE]` or OpenAI `finish_reason` before marking complete.
+        if (typeof event.response === "string") {
+          const visible = thinkFilter.push(event.response);
+          if (visible) {
+            text += visible;
+            if (text.length > 24_000) throw new Problem(502, "Response too long.");
+            params.delta(visible);
+          }
+        }
+        if (typeof event.reasoning_content === "string") {
+          reasoning += event.reasoning_content;
+        }
+        if (Array.isArray(event.tool_calls)) {
+          event.tool_calls.forEach((tc, i) => {
+            const norm = normalizeToolCallRecord(tc, i);
+            if (norm) toolCallMap.set(i, norm);
+          });
+        }
+
+        // Format 2: OpenAI-compatible SSE (`{"choices":[{"delta":{...}}]}`)
+        const choice = event.choices?.[0];
+        if (choice) {
+          if (typeof choice.delta?.reasoning_content === "string") {
+            reasoning += choice.delta.reasoning_content;
+          }
+          if (typeof choice.delta?.content === "string") {
+            const visible = thinkFilter.push(choice.delta.content);
+            if (visible) {
+              text += visible;
+              if (text.length > 24_000) throw new Problem(502, "Response too long.");
+              params.delta(visible);
+            }
+          }
+          if (Array.isArray(choice.delta?.tool_calls)) {
+            for (const tc of choice.delta.tool_calls) {
+              const idx =
+                typeof tc.index === "number" && Number.isInteger(tc.index) && tc.index >= 0
+                  ? tc.index
+                  : 0;
+              const existing = toolCallMap.get(idx) ?? {
+                id: typeof tc.id === "string" && tc.id ? tc.id : `cf_call_${idx}`,
+                type: "function" as const,
+                function: { name: "", arguments: "" },
+              };
+              if (typeof tc.id === "string" && tc.id) existing.id = tc.id;
+              if (typeof tc.function?.name === "string") {
+                existing.function.name += tc.function.name;
+              }
+              if (typeof tc.function?.arguments === "string") {
+                existing.function.arguments += tc.function.arguments;
+              }
+              if (existing.function.arguments.length > 32_768) {
+                throw new Problem(502, "Tool call arguments exceeded safe limit.");
+              }
+              toolCallMap.set(idx, existing);
+            }
+          }
+          if (choice.finish_reason === "stop" || choice.finish_reason === "tool_calls") {
+            done = true;
+          }
+          if (choice.finish_reason === "length" || choice.finish_reason === "content_filter") {
+            truncated = true;
+          }
+        }
+      }
+
+      const flushed = thinkFilter.flush();
+      if (flushed) {
+        text += flushed;
+        if (text.length > 24_000) throw new Problem(502, "Response too long.");
+        params.delta(flushed);
+      }
+      if (thinkFilter.reasoning) {
+        reasoning = [reasoning, thinkFilter.reasoning].filter(Boolean).join("\n");
+      }
+    } else if (rawResult && typeof rawResult === "object") {
+      const obj = rawResult as {
+        response?: unknown;
+        reasoning_content?: unknown;
+        tool_calls?: unknown[];
+        usage?: unknown;
+        choices?: Array<{
+          finish_reason?: unknown;
+          message?: {
+            content?: unknown;
+            reasoning_content?: unknown;
+            tool_calls?: unknown[];
+          };
+        }>;
+      };
+      const parsedUsage = extractUsage(obj.usage);
+      inputTokens = parsedUsage.input;
+      outputTokens = parsedUsage.output;
+
+      const choice = obj.choices?.[0];
+      const rawText =
+        typeof obj.response === "string"
+          ? obj.response
+          : typeof choice?.message?.content === "string"
+            ? choice.message.content
+            : "";
+      if (rawText) {
+        const cleaned = stripThinkBlocks(rawText);
+        text = cleaned.text;
+        if (cleaned.reasoning) reasoning = cleaned.reasoning;
+        if (text.length > 24_000) throw new Problem(502, "Response too long.");
+        if (text) params.delta(text);
+      }
+      if (typeof obj.reasoning_content === "string") {
+        reasoning = [reasoning, obj.reasoning_content].filter(Boolean).join("\n");
+      } else if (typeof choice?.message?.reasoning_content === "string") {
+        reasoning = [reasoning, choice.message.reasoning_content].filter(Boolean).join("\n");
+      }
+
+      const rawCalls = Array.isArray(choice?.message?.tool_calls)
+        ? choice!.message!.tool_calls!
+        : Array.isArray(obj.tool_calls)
+          ? obj.tool_calls
+          : [];
+      rawCalls.forEach((tc, i) => {
+        const norm = normalizeToolCallRecord(tc, i);
+        if (norm) toolCallMap.set(i, norm);
+      });
+
+      if (choice?.finish_reason === "length" || choice?.finish_reason === "content_filter") {
+        truncated = true;
+      } else {
+        done = true;
+      }
+    } else {
+      throw new Problem(502, "Workers AI returned an empty or unsupported response.");
+    }
+  } finally {
+    const actualOut = outputTokens ?? Math.ceil((text.length + reasoning.length) / 3.5);
+    const actualIn = inputTokens ?? params.estInputTokens;
+    const actualNeurons = estimateWorkersAiNeurons(actualIn, actualOut);
+    workersAiQuota.reconcile(reservation.reserved, actualNeurons);
+  }
+
+  const toolCalls = [...toolCallMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, call]) => call)
+    .filter((call) => call.function.name.trim().length > 0);
+
+  const actualNeurons = estimateWorkersAiNeurons(
+    inputTokens ?? params.estInputTokens,
+    outputTokens ?? Math.ceil((text.length + reasoning.length) / 3.5),
+  );
+
+  return {
+    text,
+    reasoning: reasoning.trim(),
+    input: inputTokens,
+    output: outputTokens,
+    toolCalls,
+    done,
+    truncated,
+    estimatedNeurons: actualNeurons,
+  };
+}
+
+/**
+ * Executes a strictly free-only inference call on Cloudflare Workers AI
+ * using the existing `AI` binding (`@cf/qwen/qwen3.8-27b`).
+ *
+ * Enforces account-wide quota verification (fail-closed), adaptive output
+ * budgets, and safe automatic continuation on truncation.
+ */
+export async function runWorkersAiCompletion(
+  modelId: string,
+  messages: Turn[],
+  signal: AbortSignal,
+  delta: (text: string) => void,
+  options?: WorkersAiRunOptions,
+): Promise<WorkersAiCompletionResult> {
+  const freeOnly = options?.freeOnly ?? true;
+  const cleanModel = modelId.trim();
+  const modelEntry = WORKERS_AI_MODELS.find((m) => m.id === cleanModel);
+  if (!modelEntry || (freeOnly && !isVerifiedFreeModel(modelEntry))) {
+    throw new Problem(
+      403,
+      `Free-only mode blocked unapproved Workers AI model "${cleanModel}".`,
+    );
+  }
+
+  const binding = await resolveWorkersAiBinding(options?.binding);
+  if (!binding) {
+    throw new Problem(
+      503,
+      "Cloudflare Workers AI binding (AI) is unavailable in this environment.",
+    );
+  }
+
+  const combinedSignal = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+  combinedSignal.throwIfAborted();
+
+  // Enforce account-wide UTC-daily free quota (fails closed if unverifiable).
+  let quotaState: AccountQuotaCheckResult;
+  if (options?.accountQuotaCheck) {
+    quotaState = await options.accountQuotaCheck(Date.now(), freeOnly);
+  } else if (options?.binding !== undefined || bindingOverride !== undefined) {
+    // Explicit test binding injection uses isolate guard unless caller injects accountQuotaCheck.
+    const snap = workersAiQuota.snapshot({ freeOnly });
+    quotaState = {
+      verified: true,
+      usedNeurons: snap.usedNeurons,
+      maxDailyNeurons: snap.maxDailyNeurons,
+      remainingNeurons: snap.remainingNeurons,
+      requestCount: snap.requestCount,
+      maxDailyRequests: snap.maxDailyRequests,
+      source: "injected-test",
+    };
+  } else {
+    quotaState = await checkAccountWideWorkersAiQuota(Date.now(), freeOnly);
+  }
+
+  if (freeOnly && !quotaState.verified) {
+    console.error("[orivelo:run] workers_ai_quota_unverified_fail_closed", {
+      model: cleanModel,
+      error: quotaState.error ?? "Account-wide quota check failed.",
+    });
+    throw new Problem(
+      503,
+      "Workers AI free-only quota check is unavailable; failing closed to protect the free tier.",
+    );
+  }
+
+  if (freeOnly && quotaState.requestCount >= quotaState.maxDailyRequests) {
+    throw new Problem(
+      429,
+      `Workers AI daily free request cap reached (${quotaState.maxDailyRequests}/day). Retry after 00:00 UTC.`,
+    );
+  }
+
+  const isolateRemaining = workersAiQuota.snapshot({ freeOnly }).remainingNeurons;
+  let remainingNeurons = freeOnly
+    ? Math.min(quotaState.remainingNeurons, isolateRemaining)
+    : quotaState.remainingNeurons;
+
+  const enableTools = Boolean(options?.tools?.length) && !options?.structured;
+  const maxContinuations =
+    options?.allowContinuation === false || options?.structured
+      ? 0
+      : Math.max(0, Math.min(WORKERS_AI_MAX_CONTINUATIONS, options?.maxContinuations ?? WORKERS_AI_MAX_CONTINUATIONS));
+
+  let activeMessages = [...messages];
+  let totalText = "";
+  let totalReasoning = "";
+  let totalInput: number | null = null;
+  let totalOutput: number | null = null;
+  let totalNeurons = 0;
+  let firstBudget = 0;
+  let continuationsUsed = 0;
+  let finalToolCalls: ToolCallRecord[] = [];
+  let finishedCleanly = false;
+  let stillTruncated = false;
+
+  for (let hop = 0; hop <= maxContinuations; hop++) {
+    combinedSignal.throwIfAborted();
+    const bytes = new TextEncoder().encode(JSON.stringify(activeMessages)).length;
+    const estInputTokens = Math.max(1, Math.ceil(bytes / 3));
+    if (freeOnly && estInputTokens > WORKERS_AI_FREE_MAX_INPUT_TOKENS) {
+      if (hop > 0) break;
+      throw new Problem(
+        413,
+        "Shorten the request or attachments to fit the free Workers AI context budget.",
+      );
+    }
+
+    const budget = computeAdaptiveOutputBudget({
+      taskCategory: options?.taskCategory,
+      structured: options?.structured,
+      hasTools: enableTools && hop === 0,
+      inputBytes: bytes,
+      estInputTokens,
+      remainingNeurons,
+      requestedMaxTokens: options?.maxTokens,
+      freeOnly,
+    });
+    if (!budget.ok) {
+      if (hop === 0) {
+        throw new Problem(
+          429,
+          `Workers AI daily free neuron limit reached (${quotaState.maxDailyNeurons} neurons/day). Retry after 00:00 UTC.`,
+        );
+      }
+      break;
+    }
+    if (hop === 0) firstBudget = budget.maxTokens;
+
+    console.info("[orivelo:run] workers_ai_request", {
+      provider: WORKERS_AI_PROVIDER_ID,
+      binding: WORKERS_AI_BINDING_NAME,
+      model: cleanModel,
+      hop,
+      taskCategory: options?.taskCategory ?? "unspecified",
+      structured: Boolean(options?.structured),
+      messageCount: activeMessages.length,
+      toolCount: hop === 0 && enableTools ? options!.tools!.length : 0,
+      maxTokens: budget.maxTokens,
+      remainingNeurons,
+      quotaSource: quotaState.source,
+    });
+
+    const hopResult = await runSingleWorkersAiHop({
+      binding,
+      modelId: cleanModel,
+      messages: activeMessages,
+      signal: combinedSignal,
+      delta: (chunk) => {
+        if (hop === 0) {
+          delta(chunk);
+        }
+      },
+      estInputTokens,
+      maxTokens: budget.maxTokens,
+      freeOnly,
+      structured: Boolean(options?.structured),
+      enableTools: enableTools && hop === 0,
+      tools: options?.tools,
+      toolChoice: options?.toolChoice,
+      enableThinking: options?.enableThinking ?? false,
+      reasoningEffort: options?.reasoningEffort,
+    });
+
+    if (hop === 0) {
+      totalText = hopResult.text;
+    } else {
+      const fresh = removePrefixOverlap(totalText, hopResult.text);
+      if (!fresh.trim()) {
+        // Loop guard: continuation produced no new text.
+        stillTruncated = true;
+        break;
+      }
+      if (totalText.length + fresh.length > 24_000) {
+        stillTruncated = true;
+        break;
+      }
+      totalText += fresh;
+      delta(fresh);
+      continuationsUsed += 1;
+    }
+
+    if (hopResult.reasoning) {
+      totalReasoning = [totalReasoning, hopResult.reasoning].filter(Boolean).join("\n");
+    }
+    if (hopResult.input !== null) totalInput = (totalInput ?? 0) + hopResult.input;
+    if (hopResult.output !== null) totalOutput = (totalOutput ?? 0) + hopResult.output;
+    totalNeurons += hopResult.estimatedNeurons;
+    remainingNeurons = Math.max(0, remainingNeurons - hopResult.estimatedNeurons);
+    if (hopResult.toolCalls.length > 0) finalToolCalls = hopResult.toolCalls;
+
+    if (hopResult.done && !hopResult.truncated) {
+      finishedCleanly = true;
+      stillTruncated = false;
+      break;
+    }
+    if (!hopResult.truncated) {
+      finishedCleanly = false;
+      stillTruncated = false;
+      break;
+    }
+
+    stillTruncated = true;
+    if (
+      hop >= maxContinuations ||
+      finalToolCalls.length > 0 ||
+      totalText.length >= 22_000 ||
+      remainingNeurons < estimateWorkersAiNeurons(estInputTokens, WORKERS_AI_MIN_OUTPUT_TOKENS)
+    ) {
+      break;
+    }
+
+    activeMessages = [
+      ...activeMessages,
+      { role: "assistant", content: totalText.slice(-8000) },
+      {
+        role: "user",
+        content:
+          "Continue immediately from the exact character where you stopped. Do not repeat prior text, do not add preamble, and finish cleanly.",
+      },
+    ];
+  }
+
+  if (stillTruncated) {
+    throw new Problem(
+      502,
+      "The model stopped before completing the response within the free output budget. Request a smaller or sequential change.",
+    );
+  }
+  if (!finishedCleanly || (!totalText.trim() && finalToolCalls.length === 0)) {
+    throw new Problem(502, "Incomplete response from Workers AI. Retry shortly.");
+  }
+
+  console.info("[orivelo:run] workers_ai_complete", {
+    provider: WORKERS_AI_PROVIDER_ID,
+    model: cleanModel,
+    textLength: totalText.length,
+    toolCallCount: finalToolCalls.length,
+    inputTokens: totalInput,
+    outputTokens: totalOutput,
+    outputBudgetUsed: firstBudget,
+    continuationsUsed,
+    estimatedNeurons: totalNeurons,
+    quotaSource: quotaState.source,
+  });
+
+  return {
+    text: totalText,
+    input: totalInput,
+    output: totalOutput,
+    ...(finalToolCalls.length ? { toolCalls: finalToolCalls } : {}),
+    ...(totalReasoning.trim() ? { reasoning: totalReasoning.trim() } : {}),
+    estimatedNeurons: totalNeurons,
+    outputBudgetUsed: firstBudget,
+    continuationsUsed,
+    quotaSource: quotaState.source,
+  };
+}

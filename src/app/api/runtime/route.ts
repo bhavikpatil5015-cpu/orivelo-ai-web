@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { identity } from "@/server/auth";
-import { database } from "@/server/database";
 import { finish, reserve } from "@/server/usage";
+import { recordUsageRecord } from "@/server/workers-ai";
 import { body, Problem, route } from "@/server/security";
 import {
   globalRuntimeSessions,
@@ -163,7 +163,6 @@ export const POST = route(async (req) => {
       {
         prompt: input.prompt ?? input.messages.at(-1)?.content ?? "Build web app",
         freeOnly,
-        clineAvailable: true,
       },
       { catalog: activeCatalog.models, signal: req.signal },
     );
@@ -177,7 +176,7 @@ export const POST = route(async (req) => {
     if (!initialModel) {
       throw new Problem(
         503,
-        "No authorized Kado model is currently available. Verify KADO_API_KEY is configured.",
+        "No authorized free model is currently available. Verify the Workers AI binding (AI) or KADO_API_KEY.",
       );
     }
     const tools = (input.tools ?? []) as ToolDefinition[];
@@ -216,7 +215,7 @@ export const POST = route(async (req) => {
     await reserve(id, turnRequestId, "agent");
     let turnOutcome: {
       result: Awaited<ReturnType<typeof complete>>;
-      modelUsed: { id: string };
+      modelUsed: { id: string; provider: string };
       fallbacksUsed: number;
     };
     try {
@@ -231,7 +230,21 @@ export const POST = route(async (req) => {
         freeOnly,
         maxFallbacks: 2,
         toolCallAttempted: false,
-        run: (model) => complete(messages, signal, () => {}, false, id, model.id),
+        run: (model) =>
+          complete(
+            messages,
+            signal,
+            () => {},
+            false,
+            id,
+            model.id,
+            {
+              taskCategory: routePlan.decision.classification.category,
+              ...(model.capabilities.tools && tools.length > 0
+                ? { tools, toolChoice: "auto" as const }
+                : {}),
+            },
+          ),
       });
     } catch (err) {
       await finish(id, turnRequestId, signal.aborted ? "cancelled" : "failed").catch(
@@ -242,12 +255,14 @@ export const POST = route(async (req) => {
     const { result, modelUsed, fallbacksUsed } = turnOutcome;
     await finish(id, turnRequestId, "done").catch(() => undefined);
     try {
-      await database().from("usage_records").insert({
+      await recordUsageRecord({
         user_id: id,
         task_id: turnRequestId,
         step: 0,
         input_tokens: typeof result.input === "number" ? result.input : null,
         output_tokens: typeof result.output === "number" ? result.output : null,
+        provider: modelUsed.provider,
+        model_id: modelUsed.id,
       });
     } catch {
       console.warn("[orivelo:runtime] usage_record_insert_failed");
@@ -269,7 +284,7 @@ export const POST = route(async (req) => {
         : structuredToolCalls;
     console.info("[orivelo:runtime] sandbox_model_turn", {
       sessionId: input.sessionId,
-      provider: "kado",
+      provider: modelUsed.provider,
       runtimeTarget: useLinux ? "linux" : "browser",
       modelUsed: modelUsed.id,
       catalogSource: activeCatalog.source,
@@ -282,6 +297,7 @@ export const POST = route(async (req) => {
     return {
       ok: true,
       sessionId: input.sessionId,
+      provider: modelUsed.provider,
       modelUsed: modelUsed.id,
       catalogSource: activeCatalog.source,
       fallbacksUsed,
