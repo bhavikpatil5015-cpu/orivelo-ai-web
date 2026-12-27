@@ -225,7 +225,7 @@ export async function runLinuxChatAgent(
     files: existingFiles,
     existingSnapshot: rt.getSnapshot(),
   });
-  let guestActive = schedule.analysis.needsLinux || schedule.reuseExistingSession;
+  let guestActive = schedule.analysis.needsLinux;
   const autoInstalledAlpine = new Set<string>();
   const analysisDetail = `${schedule.analysis.projectKind} · ${schedule.target}${
     schedule.analysis.requiredAlpinePackages.length
@@ -351,7 +351,11 @@ export async function runLinuxChatAgent(
   const getMissingPhases = (): string[] => {
     const missing: string[] = [];
     if (changedFiles.size === 0) missing.push("write_file (create or update project files)");
-    if (commandsExecuted === 0 && (guestActive || !previewReady)) missing.push(guestActive || !fileContents.has("index.html") ? "exec (verify files in /workspace)" : "preview_url (validate static preview and local assets)");
+    if (commandsExecuted === 0 && (guestActive || !previewReady)) missing.push(
+      guestActive ? "exec (verify files in /workspace)" :
+        !fileContents.has("index.html") ? (schedule.analysis.projectKind === "static-web" ? "write_file (create index.html for static preview)" : "exec (verify files in /workspace)") :
+        previewError ? `write_file (resolve ${previewError}; write each missing file, one per turn)` : "preview_url (validate static preview and local assets)"
+    );
     if (!previewReady && guestActive && fileContents.has("index.html")) {
       missing.push("preview_url (prepare IDE preview)");
     }
@@ -505,6 +509,7 @@ export async function runLinuxChatAgent(
         if (sync.ok || sync.synced.includes(path)) {
           previewReady = false;
           changedFiles.add(path);
+          continuationNudges = 0;
           fileContents.set(path, content);
           if (path === "package.json") hasPackageJson = true;
           if (guestActive) syncCloudFilesToLocalProject(
@@ -548,6 +553,7 @@ export async function runLinuxChatAgent(
         if (sync.ok || sync.synced.includes(path)) {
           previewReady = false;
           changedFiles.add(path);
+          continuationNudges = 0;
           fileContents.set(path, updated);
           if (guestActive) syncCloudFilesToLocalProject(
             options.userId,
@@ -822,6 +828,13 @@ export async function runLinuxChatAgent(
     }
 
     if (toolResults.length > 0) {
+      if (!guestActive && !hasPackageJson && fileContents.has("index.html") &&
+          toolResults.some(result => /^\[(?:write_file|patch_file)\] OK/.test(result))) {
+        try {
+          const check = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
+          if (check.missing.length) toolResults.push(`Required local preview assets are missing: ${check.missing.join(", ")}. Write each missing file now, one complete write_file action per turn. Do not summarize until all are written.`);
+        } catch { /* Full validation will report the error before marking preview ready. */ }
+      }
       messages.push({
         role: "user",
         content: `[TOOL_RESULTS]\n${toolResults.join("\n")}\n[/TOOL_RESULTS]\nContinue with the next required step, fix any errors, or summarize once verification is complete.`,

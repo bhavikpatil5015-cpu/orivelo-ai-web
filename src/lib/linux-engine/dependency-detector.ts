@@ -527,9 +527,9 @@ export function analyzeProjectDependencies(input: {
   }
 
   const staticPrompt =
-    /\b(static\s+(html|site|website|page)|html\/css\/js|landing\s+page|portfolio\s+page|simple\s+website|hello\s+page|calculator\s+page)\b/i.test(
+    /\b(static(?:\s+[\w-]+){0,4}\s+(?:html|site|website|page|app)|html\/css\/js|landing\s+page|portfolio\s+page|simple\s+website|hello\s+page|calculator\s+page)\b/i.test(
       prompt,
-    );
+    ) || (/\bindex\.html\b/i.test(prompt) && /\b[\w-]+\.(?:css|js)\b/i.test(prompt));
 
   // 4. Classify project kind & lightest compatible runtime
   const ecosystems = [

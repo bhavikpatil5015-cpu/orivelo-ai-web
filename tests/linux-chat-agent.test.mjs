@@ -330,8 +330,9 @@ test("sequential static files get verified without a model preview action or Lin
   ];
   const result = await runLinuxChatAgent({
     userId: "auto-preview-test", conversationId: "auto-preview", sessionId: "00000000-0000-4000-8000-000000000007",
-    prompt: "Build a static counter website using three files", signal: new AbortController().signal,
-    onProgress: () => {}, runtimeOverride: runtime, fetchImpl: async () => {
+    prompt: "Build a static counter website using exactly three files index.html, styles.css, app.js. No dependencies or Linux.", signal: new AbortController().signal,
+    onProgress: () => {}, runtimeOverride: runtime, fetchImpl: async (_url, init) => {
+      if (turns === 1) assert.match(init.body, /Required local preview assets are missing:.*styles.css.*app.js/);
       const file = files[turns++];
       return new Response(JSON.stringify({ ok: true, text: file ? "" : "Complete.", toolCalls: file ? [
         { id: file.path, type: "function", function: { name: "write_file", arguments: JSON.stringify(file) } },

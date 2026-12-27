@@ -29,6 +29,10 @@ test("1. dependency detector selects minimal runtime for JS, React, Next.js, Vit
   assert.equal(staticSite.needsAlpine, false);
   assert.deepEqual(staticSite.requiredAlpinePackages, []);
 
+  const coldCounter = analyzeProjectDependencies({ prompt: "Build a NEW tiny static counter website using exactly three files index.html, styles.css, app.js. No dependencies or Linux." });
+  assert.equal(coldCounter.projectKind, "static-web");
+  assert.equal(coldCounter.needsLinux, false);
+
   const viteReact = analyzeProjectDependencies({
     prompt: "Add a dark mode toggle",
     files: [
