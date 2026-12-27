@@ -465,7 +465,16 @@ export function useConversations(
               ...(failedTimeline?.length ? { executionTimeline: failedTimeline } : {}),
               ...(artifacts.length ? { artifacts } : {}),
             };
-            await update((state) => deliver(state, id, failureAnswer));
+            await update((state) => {
+              const next = deliver(state, id, failureAnswer);
+              if (!failed?.projectId) return next;
+              return {
+                ...next,
+                conversations: next.conversations.map((c) =>
+                  c.id === id && !c.project ? { ...c, project: failed.projectId } : c,
+                ),
+              };
+            });
             delivered = true;
           }
         }

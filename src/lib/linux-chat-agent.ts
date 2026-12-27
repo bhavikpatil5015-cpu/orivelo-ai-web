@@ -24,6 +24,7 @@ import { loadProjects } from "./dev-workspace.ts";
 import { buildLivePreview } from "./preview.ts";
 import { getSharedSandboxFilesystem } from "./sandbox/filesystem.ts";
 import {
+  deleteLocalProjectFile,
   isDestructiveCommand,
   syncCloudFilesToLocalProject,
 } from "./ide/sync-bridge.ts";
@@ -113,6 +114,10 @@ function isTestCmd(cmd: string): boolean {
   );
 }
 
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 export async function runLinuxChatAgent(
   options: RunLinuxChatAgentOptions,
 ): Promise<RunLinuxChatAgentResult> {
@@ -137,7 +142,7 @@ export async function runLinuxChatAgent(
   const logEntries: TerminalLogEntry[] = [];
   const fileContents = new Map<string, string>();
   const changedFiles = new Set<string>();
-  const selfHeal = createSelfHealState(maxErrorRetries);
+  let selfHeal = createSelfHealState(maxErrorRetries);
 
   const workspaceRoot = "/workspace";
   const previewUrl: string | null = null;
@@ -150,6 +155,7 @@ export async function runLinuxChatAgent(
   let buildReport: BuildReport | null = null;
   let testReport: TestReport | null = null;
   let previewReady = false;
+  let previewFailed = false;
   let commandsExecuted = 0;
   let errorRetriesUsed = 0;
   let continuationNudges = 0;
@@ -507,17 +513,27 @@ export async function runLinuxChatAgent(
           setStep("files", "done", `${changedFiles.size} file(s) synced`);
           toolResults.push(`[patch_file] OK ${path}`);
         } else {
+          errorRetriesUsed += 1;
           toolResults.push(`[patch_file] ERROR: ${sync.error ?? "Patch failed"}`);
         }
       } else if (toolName === "delete_file") {
         const path = String(parsedInput.path ?? "");
-        const del = await rt.exec(`rm -f -- ${JSON.stringify(`/workspace/${path}`)}`, {
+        if (getSharedSandboxFilesystem(options.userId).getUnsavedPaths(projectId).has(path)) {
+          toolResults.push(`[delete_file] ERROR: Unsaved IDE edit on ${path}: save or reconcile before deleting.`);
+          continue;
+        }
+        const del = await rt.exec(`rm -f -- ${shellSingleQuote(`/workspace/${path}`)}`, {
           approved: true,
           signal: options.signal,
         });
         if (del.ok && del.exitCode === 0) {
           fileContents.delete(path);
           changedFiles.add(path);
+          const localDel = deleteLocalProjectFile(options.userId, projectId, path);
+          if (!localDel.ok) {
+            toolResults.push(`[delete_file] ERROR: Deleted in Linux, but IDE sync failed: ${localDel.error ?? "storage error"}`);
+            continue;
+          }
           toolResults.push(`[delete_file] OK ${path}`);
         } else {
           toolResults.push(`[delete_file] ERROR: ${del.error ?? "Delete failed"}`);
@@ -692,15 +708,22 @@ export async function runLinuxChatAgent(
             buildSucceeded = true;
             setStep("build", "done", `Exit 0 · ${entry.durationMs}ms`);
             if (timeline.find((s) => s.id === "fix")?.status === "running") {
-              markSelfHealRetest(selfHeal, true, true);
+              selfHeal = markSelfHealRetest(selfHeal, true, true);
               setStep("fix", "done", "Resolved");
             }
           } else {
             errorRetriesUsed += 1;
             const classified = classifyError(`${entry.stderr}\n${entry.stdout}`);
-            recordFailureAndCheckLoop(selfHeal, classified);
+            const check = recordFailureAndCheckLoop(selfHeal, classified);
+            selfHeal = check.next;
             setStep("build", "failed", `Exit ${res.exitCode ?? "?"}`);
-            setStep("fix", "running", classified.category);
+            setStep("fix", check.allowRepair ? "running" : "failed", check.reason ?? classified.category);
+            if (!check.allowRepair) {
+              throw new Error(
+                check.reason ??
+                  `Build failed repeatedly (${classified.category}). Stopping to prevent loop.`,
+              );
+            }
           }
         } else if (isTestCmd(command)) {
           testReport = {
@@ -731,6 +754,7 @@ export async function runLinuxChatAgent(
               setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
             } catch (err) {
               previewReady = false;
+              previewFailed = true;
               const message = err instanceof Error ? err.message : "Preview compilation failed";
               setStep("preview", "failed", message);
               emit("Preview validation failed");
@@ -738,6 +762,7 @@ export async function runLinuxChatAgent(
               continue;
             }
           }
+          previewFailed = false;
           previewReady = true;
           setStep("preview", "done", "Ready in IDE Preview");
           emit("IDE preview ready");
@@ -789,9 +814,20 @@ export async function runLinuxChatAgent(
     );
   }
 
-  if (!previewReady && fileContents.has("index.html")) {
-    previewReady = true;
-    setStep("preview", "done", "Ready in IDE Preview");
+  if (!previewReady && !previewFailed && fileContents.has("index.html")) {
+    try {
+      const result = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
+      if (result.missing.length) {
+        previewFailed = true;
+        setStep("preview", "failed", `Missing preview assets: ${result.missing.join(", ")}`);
+      } else {
+        previewReady = true;
+        setStep("preview", "done", "Ready in IDE Preview");
+      }
+    } catch (err) {
+      previewFailed = true;
+      setStep("preview", "failed", err instanceof Error ? err.message : "Preview compilation failed");
+    }
   }
 
   for (const s of timeline) {
@@ -879,7 +915,7 @@ export async function runLinuxChatAgent(
 
   const summary =
     lastText ||
-    `Updated ${changedFiles.size} file(s) in ${guestActive ? "Orivelo Linux (/workspace) and synced to" : ""} Orivelo IDE.`;
+    `Updated ${changedFiles.size} file(s) in ${guestActive ? "Orivelo Linux (/workspace) and synced to Orivelo IDE." : "Orivelo IDE."}`;
 
   return {
     text: guestActive ? summary : `${summary}\n\nStatic preview compiled and local assets checked without starting Linux. JavaScript behavior has not been tested.`,

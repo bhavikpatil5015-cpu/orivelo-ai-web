@@ -200,3 +200,118 @@ test("cold lightweight workspace promotes only when a genuine command is request
   assert.equal(guestFiles.get("index.html"), "<h1>Promote</h1>");
   assert.equal(result.commandsExecuted, 1);
 });
+
+test("repeated identical build failure stops early via self-heal loop guard", async () => {
+  let turns = 0;
+  const runtime = {
+    getSnapshot: () => ({ state: "ready", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => ({ ok: true }),
+    syncFilesToGuest: async () => ({ ok: true, synced: ["index.html"], skipped: [] }),
+    exec: async () => ({ ok: true, exitCode: 1, stdout: "", stderr: "SyntaxError: Unexpected token }", durationMs: 2 }),
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  await assert.rejects(
+    runLinuxChatAgent({
+      userId: "loop-test",
+      conversationId: "loop-conv",
+      sessionId: "00000000-0000-4000-8000-000000000004",
+      prompt: "Build and run npm run build",
+      signal: new AbortController().signal,
+      runtimeOverride: runtime,
+      maxErrorRetries: 4,
+      onProgress: () => {},
+      fetchImpl: async () => {
+        turns++;
+        return new Response(JSON.stringify({
+          ok: true,
+          text: "",
+          toolCalls: [
+            action("write_file", { path: "index.html", content: "<h1>Broken</h1>" }),
+            action("exec", { command: "npm run build" }),
+          ],
+        }));
+      },
+    }),
+    /Repeated syntax failure detected/i,
+  );
+  assert.equal(turns, 2);
+});
+
+test("delete_file uses safe single-quote escaping and respects unsaved IDE edits", async () => {
+  const { getSharedSandboxFilesystem } = await import("../src/lib/sandbox/filesystem.ts");
+  const executed = [];
+  const runtime = {
+    getSnapshot: () => ({ state: "ready", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => ({ ok: true }),
+    syncFilesToGuest: async () => ({ ok: true, synced: ["a.js"], skipped: [] }),
+    exec: async (cmd) => {
+      executed.push(cmd);
+      return { ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 1 };
+    },
+  };
+  const projectId = "proj_delconv";
+  getSharedSandboxFilesystem("del-test").setUnsavedPaths(projectId, ["locked.js"]);
+  let turns = 0;
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  await runLinuxChatAgent({
+    userId: "del-test",
+    conversationId: "delconv",
+    sessionId: "00000000-0000-4000-8000-000000000005",
+    projectId,
+    prompt: "Remove files",
+    signal: new AbortController().signal,
+    runtimeOverride: runtime,
+    onApprovalRequired: async () => true,
+    onProgress: () => {},
+    fetchImpl: async () => {
+      turns++;
+      return new Response(JSON.stringify({
+        ok: true,
+        text: "Done.",
+        toolCalls: turns === 1 ? [
+          action("delete_file", { path: "locked.js" }),
+          action("delete_file", { path: "a$b.js" }),
+          action("exec", { command: "ls /workspace" }),
+        ] : [],
+      }));
+    },
+  });
+  assert.equal(executed.length, 2);
+  assert.equal(executed[0], "rm -f -- '/workspace/a$b.js'");
+  assert.equal(executed[1], "ls /workspace");
+});
+
+test("missing static preview asset is not marked ready after loop exit", async () => {
+  let turns = 0;
+  const runtime = {
+    getSnapshot: () => ({ state: "uninitialized", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => { throw new Error("Unexpected Linux boot"); },
+    exec: async () => { throw new Error("Unexpected Linux exec"); },
+    syncFilesToGuest: async () => { throw new Error("Unexpected Linux sync"); },
+    readFileFromGuest: async () => { throw new Error("Unexpected Linux read"); },
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  await assert.rejects(
+    runLinuxChatAgent({
+      userId: "missing-asset-test",
+      conversationId: "missing-asset",
+      sessionId: "00000000-0000-4000-8000-000000000006",
+      prompt: "Build a static HTML website",
+      signal: new AbortController().signal,
+      runtimeOverride: runtime,
+      onProgress: () => {},
+      fetchImpl: async () => {
+        turns++;
+        return new Response(JSON.stringify({
+          ok: true,
+          text: "Attempted preview.",
+          toolCalls: turns === 1 ? [
+            action("write_file", { path: "index.html", content: '<!doctype html><script src="missing.js"></script>' }),
+            action("preview_url", { port: 3000 }),
+          ] : [],
+        }));
+      },
+    }),
+    /no verification commands were executed/i,
+  );
+});
