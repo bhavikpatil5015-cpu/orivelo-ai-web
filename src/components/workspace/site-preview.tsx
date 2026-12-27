@@ -39,6 +39,7 @@ export default function SitePreview({ files }: { files: ProjectFile[] }) {
     [logs, setLogs] = useState<string[]>([]),
     [expanded, setExpanded] = useState(false),
     [copied, setCopied] = useState(false),
+    [entryPath, setEntryPath] = useState<string | undefined>(undefined),
     [debouncedFiles, setDebouncedFiles] = useState(files);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -53,17 +54,18 @@ export default function SitePreview({ files }: { files: ProjectFile[] }) {
   const plan = useMemo(() => {
     try {
       return buildLivePreview(debouncedFiles, {
+        entryPath,
         transpile: transpilePreviewScript,
-        nonce: `orv_v${version}_${debouncedFiles.length}`,
+        nonce: `orv_v${version}_${debouncedFiles.length}_${entryPath ?? "index"}`,
       });
     } catch (e) {
       return e instanceof Error ? e.message : String(e);
     }
-  }, [debouncedFiles, version]);
+  }, [debouncedFiles, entryPath, version]);
 
   const activeNonce = typeof plan === "string" ? null : plan.nonce;
 
-  // Receive genuine console output and runtime exceptions from the sandboxed iframe.
+  // Receive genuine console output, runtime exceptions, and local HTML page navigation from the sandboxed iframe.
   useEffect(() => {
     if (!activeNonce) return;
     const onMessage = (event: MessageEvent) => {
@@ -82,13 +84,21 @@ export default function SitePreview({ files }: { files: ProjectFile[] }) {
       ) {
         return;
       }
+      if (data.type === "navigate" && typeof data.path === "string") {
+        const nextPage = data.path.trim();
+        if (debouncedFiles.some((f) => f.path === nextPage && /\.html$/i.test(f.path))) {
+          setStatus("Loading…");
+          setEntryPath(nextPage);
+        }
+        return;
+      }
       const level = String(data.level ?? "log").toUpperCase();
       const text = String(data.text ?? "").slice(0, 2000);
       setLogs((prev) => [...prev.slice(-99), `[${level}] ${text}`]);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [activeNonce]);
+  }, [activeNonce, debouncedFiles]);
 
   const output = logs.join("\n");
 
@@ -131,6 +141,24 @@ export default function SitePreview({ files }: { files: ProjectFile[] }) {
             </button>
           ))}
         </div>
+        {plan.availablePages.length > 1 && (
+          <div className="preview-toolbar-group" role="group" aria-label="Preview pages">
+            {plan.availablePages.map((page) => (
+              <button
+                key={page}
+                type="button"
+                className={`studio-tool-btn ${plan.entryPath === page ? "active" : ""}`}
+                aria-pressed={plan.entryPath === page}
+                onClick={() => {
+                  setStatus("Loading…");
+                  setEntryPath(page);
+                }}
+              >
+                <span>{page}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="preview-toolbar-group">
           <span
             className={`pill ${status === "Loaded" ? "pill-success" : status === "Load failed" ? "pill-danger" : ""}`}

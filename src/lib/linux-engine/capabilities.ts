@@ -49,15 +49,15 @@ export const RUNTIME_EVALUATION_MATRIX: ReadonlyArray<RuntimeEvaluationEntry> = 
   },
   {
     id: "webcontainers",
-    license: "Proprietary (StackBlitz)",
+    license: "Proprietary (StackBlitz — free POC/evaluation; paid commercial license for production)",
     openSource: false,
     requiresCoopCoep: true,
-    cloudflareAssetFriendly: false,
-    androidChromeCompatible: false,
-    typicalAssetMb: "N/A (hosted runtime)",
+    cloudflareAssetFriendly: true,
+    androidChromeCompatible: true,
+    typicalAssetMb: "NPM package @webcontainer/api 1.6.4 (lazy loaded on isolated route)",
     selected: false,
     notes:
-      "Commercial runtime with COOP/COEP requirement and limited Android Chrome reliability; not a full Linux kernel.",
+      "Optional additional runtime gated behind NEXT_PUBLIC_ORIVELO_WEBCONTAINER_ENABLED=1 and cross-origin isolation (COOP: same-origin + COEP: credentialless). Android Chrome has beta support with mobile RAM limits. Default headers keep Google Drive GIS popup auth intact.",
   },
   {
     id: "container2wasm-qemu",

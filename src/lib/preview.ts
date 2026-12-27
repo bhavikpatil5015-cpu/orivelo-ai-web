@@ -91,6 +91,7 @@ export function preview(
 export interface LivePreviewResult {
   html: string;
   entryPath: string;
+  availablePages: string[];
   missing: string[];
   hasJS: boolean;
   warnings: string[];
@@ -166,10 +167,23 @@ export function buildLivePreview(
   files: ProjectFile[],
   options?: {
     nonce?: string;
+    entryPath?: string;
     transpile?: (code: string, path: string) => string;
   },
 ): LivePreviewResult {
+  const availablePages = files
+    .filter((f) => /\.html$/i.test(f.path))
+    .map((f) => f.path)
+    .sort((a, b) => {
+      if (/(^|\/)index\.html$/i.test(a)) return -1;
+      if (/(^|\/)index\.html$/i.test(b)) return 1;
+      return a.localeCompare(b);
+    });
+  const requestedEntry = options?.entryPath
+    ? files.find((f) => f.path === options.entryPath && /\.html$/i.test(f.path))
+    : undefined;
   const entry =
+    requestedEntry ??
     files.find((f) => /(^|\/)index\.html$/i.test(f.path)) ??
     files.find((f) => f.path.endsWith(".html"));
   if (!entry) {
@@ -356,6 +370,17 @@ export function buildLivePreview(
   window.addEventListener("unhandledrejection",function(ev){
     send("error",["Unhandled promise rejection:",ev.reason]);
   });
+  document.addEventListener("click",function(ev){
+    var target=ev.target;
+    while(target&&target.tagName!=="A"){target=target.parentElement;}
+    if(!target)return;
+    var href=target.getAttribute("href");
+    if(!href||/^(?:#|https?:|data:|mailto:|tel:|javascript:)/i.test(href))return;
+    if(/\.html(?:[?#]|$)/i.test(href)){
+      ev.preventDefault();
+      try{parent.postMessage({source:"orivelo-preview",nonce:N,type:"navigate",path:href.split(/[?#]/)[0].replace(/^\.\//,"").replace(/^\//,"")},"*");}catch(_){}
+    }
+  });
 })();`;
 
   const inlineScripts = scriptBlocks
@@ -393,6 +418,7 @@ ${inlineScripts}
   return {
     html,
     entryPath: entry.path,
+    availablePages,
     missing: Array.from(new Set(missing)),
     hasJS,
     warnings,
