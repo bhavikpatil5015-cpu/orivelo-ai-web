@@ -117,9 +117,11 @@ function isMarkdownPath(p: string | null | undefined): boolean {
 export function IdeWorkspace({
   userId,
   memory,
+  openRequest = 0,
 }: {
   userId: string;
   memory: ReturnType<typeof projectMemory>;
+  openRequest?: number;
 }) {
   const storageKey = `forge:dev-projects:${userId}`;
 
@@ -283,18 +285,23 @@ export function IdeWorkspace({
 
   const hydratedRef = useRef(false);
   useEffect(() => {
-    if (hydratedRef.current) return;
     const pending = consumePendingIdeOpen(userId);
+    if (hydratedRef.current && !pending) return;
     const targetProject = pending
       ? projects.find((p) => p.id === pending.projectId) ?? activeProject
       : activeProject;
     if (!targetProject) return;
+    const alreadyHydrated = hydratedRef.current;
     hydratedRef.current = true;
     const id = requestAnimationFrame(() => {
+      if (alreadyHydrated && targetProject.id !== activeProjectId && hasUnsaved) {
+        setStatusMessage("Save unsaved edits before opening another project.");
+        return;
+      }
       if (pending && targetProject.id !== activeProjectId) {
         setActiveProjectId(targetProject.id);
       }
-      restoreProjectView(targetProject);
+      if (!alreadyHydrated || targetProject.id !== activeProjectId) restoreProjectView(targetProject);
       if (
         pending?.filePath &&
         targetProject.files.some((f) => f.path === pending.filePath)
@@ -306,7 +313,7 @@ export function IdeWorkspace({
       }
     });
     return () => cancelAnimationFrame(id);
-  }, [userId, projects, activeProject, activeProjectId, restoreProjectView]);
+  }, [userId, projects, activeProject, activeProjectId, restoreProjectView, openRequest, hasUnsaved]);
 
   useEffect(() => {
     if (!activeProject) return;

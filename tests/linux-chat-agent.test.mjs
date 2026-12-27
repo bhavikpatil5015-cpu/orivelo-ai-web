@@ -144,3 +144,174 @@ test("runLinuxChatAgent drives file write, patch, exec, and preview against Oriv
   assert.ok(res.artifacts.some((a) => a.kind === "terminal"));
   assert.ok(progressStages.includes("Orivelo Linux ready"));
 });
+
+test("cold static website compiles its preview without Linux boot or guest calls", async () => {
+  let turns = 0;
+  const never = async () => { throw new Error("Unexpected Linux operation"); };
+  const runtime = {
+    getSnapshot: () => ({ state: "uninitialized", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: never, exec: never, syncFilesToGuest: never, readFileFromGuest: never,
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  const fetchImpl = async () => {
+    turns++;
+    return new Response(JSON.stringify({ ok: true, text: turns === 1 ? "" : "Preview prepared.", toolCalls: turns === 1 ? [
+      action("write_file", { path: "index.html", content: "<h1>Hello</h1>" }),
+      action("preview_url", { port: 3000 }),
+    ] : [] }), { status: 200 });
+  };
+  const result = await runLinuxChatAgent({
+    userId: "static-test", conversationId: "static-test", sessionId: "00000000-0000-4000-8000-000000000002",
+    prompt: "Build a static HTML website", signal: new AbortController().signal,
+    onProgress: () => {}, fetchImpl, runtimeOverride: runtime,
+  });
+  assert.equal(result.commandsExecuted, 0);
+  assert.ok(result.artifacts.some((a) => a.kind === "preview" && a.status === "ready"));
+  assert.match(result.text, /without starting Linux/);
+});
+
+test("cold lightweight workspace promotes only when a genuine command is requested", async () => {
+  let state = "uninitialized", boots = 0, turns = 0;
+  const guestFiles = new Map();
+  const runtime = {
+    getSnapshot: () => ({ state, storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => { boots++; state = "ready"; return { ok: true }; },
+    syncFilesToGuest: async (entries) => {
+      entries.forEach(({ path, content }) => guestFiles.set(path, content));
+      return { ok: true, synced: entries.map(({ path }) => path), skipped: [] };
+    },
+    exec: async () => ({ ok: true, exitCode: 0, stdout: "index.html", stderr: "", durationMs: 1 }),
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  const result = await runLinuxChatAgent({
+    userId: "promote-test", conversationId: "promote", sessionId: "00000000-0000-4000-8000-000000000003",
+    prompt: "Build a static HTML website", signal: new AbortController().signal, runtimeOverride: runtime,
+    onProgress: () => {}, fetchImpl: async () => {
+      turns++;
+      if (turns === 1) assert.equal(boots, 0);
+      return new Response(JSON.stringify({ ok: true, text: "Done.", toolCalls: turns === 1 ? [
+        action("write_file", { path: "index.html", content: "<h1>Promote</h1>" }),
+        action("exec", { command: "ls /workspace" }),
+        action("preview_url", { port: 3000 }),
+      ] : [] }));
+    },
+  });
+  assert.equal(boots, 1);
+  assert.equal(guestFiles.get("index.html"), "<h1>Promote</h1>");
+  assert.equal(result.commandsExecuted, 1);
+});
+
+test("repeated identical build failure stops early via self-heal loop guard", async () => {
+  let turns = 0;
+  const runtime = {
+    getSnapshot: () => ({ state: "ready", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => ({ ok: true }),
+    syncFilesToGuest: async () => ({ ok: true, synced: ["index.html"], skipped: [] }),
+    exec: async () => ({ ok: true, exitCode: 1, stdout: "", stderr: "SyntaxError: Unexpected token }", durationMs: 2 }),
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  await assert.rejects(
+    runLinuxChatAgent({
+      userId: "loop-test",
+      conversationId: "loop-conv",
+      sessionId: "00000000-0000-4000-8000-000000000004",
+      prompt: "Build and run npm run build",
+      signal: new AbortController().signal,
+      runtimeOverride: runtime,
+      maxErrorRetries: 4,
+      onProgress: () => {},
+      fetchImpl: async () => {
+        turns++;
+        return new Response(JSON.stringify({
+          ok: true,
+          text: "",
+          toolCalls: [
+            action("write_file", { path: "index.html", content: "<h1>Broken</h1>" }),
+            action("exec", { command: "npm run build" }),
+          ],
+        }));
+      },
+    }),
+    /Repeated syntax failure detected/i,
+  );
+  assert.equal(turns, 2);
+});
+
+test("delete_file uses safe single-quote escaping and respects unsaved IDE edits", async () => {
+  const { getSharedSandboxFilesystem } = await import("../src/lib/sandbox/filesystem.ts");
+  const executed = [];
+  const runtime = {
+    getSnapshot: () => ({ state: "ready", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => ({ ok: true }),
+    syncFilesToGuest: async () => ({ ok: true, synced: ["a.js"], skipped: [] }),
+    exec: async (cmd) => {
+      executed.push(cmd);
+      return { ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 1 };
+    },
+  };
+  const projectId = "proj_delconv";
+  getSharedSandboxFilesystem("del-test").setUnsavedPaths(projectId, ["locked.js"]);
+  let turns = 0;
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  await runLinuxChatAgent({
+    userId: "del-test",
+    conversationId: "delconv",
+    sessionId: "00000000-0000-4000-8000-000000000005",
+    projectId,
+    prompt: "Remove files",
+    signal: new AbortController().signal,
+    runtimeOverride: runtime,
+    onApprovalRequired: async () => true,
+    onProgress: () => {},
+    fetchImpl: async () => {
+      turns++;
+      return new Response(JSON.stringify({
+        ok: true,
+        text: "Done.",
+        toolCalls: turns === 1 ? [
+          action("delete_file", { path: "locked.js" }),
+          action("delete_file", { path: "a$b.js" }),
+          action("exec", { command: "ls /workspace" }),
+        ] : [],
+      }));
+    },
+  });
+  assert.equal(executed.length, 2);
+  assert.equal(executed[0], "rm -f -- '/workspace/a$b.js'");
+  assert.equal(executed[1], "ls /workspace");
+});
+
+test("missing static preview asset is not marked ready after loop exit", async () => {
+  let turns = 0;
+  const runtime = {
+    getSnapshot: () => ({ state: "uninitialized", storageBackend: "opfs", metrics: { allocatedMemoryMb: 64 } }),
+    start: async () => { throw new Error("Unexpected Linux boot"); },
+    exec: async () => { throw new Error("Unexpected Linux exec"); },
+    syncFilesToGuest: async () => { throw new Error("Unexpected Linux sync"); },
+    readFileFromGuest: async () => { throw new Error("Unexpected Linux read"); },
+  };
+  const action = (name, input) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(input) } });
+  await assert.rejects(
+    runLinuxChatAgent({
+      userId: "missing-asset-test",
+      conversationId: "missing-asset",
+      sessionId: "00000000-0000-4000-8000-000000000006",
+      prompt: "Build a static HTML website",
+      signal: new AbortController().signal,
+      runtimeOverride: runtime,
+      onProgress: () => {},
+      fetchImpl: async () => {
+        turns++;
+        return new Response(JSON.stringify({
+          ok: true,
+          text: "Attempted preview.",
+          toolCalls: turns === 1 ? [
+            action("write_file", { path: "index.html", content: '<!doctype html><script src="missing.js"></script>' }),
+            action("preview_url", { port: 3000 }),
+          ] : [],
+        }));
+      },
+    }),
+    /no verification commands were executed/i,
+  );
+});

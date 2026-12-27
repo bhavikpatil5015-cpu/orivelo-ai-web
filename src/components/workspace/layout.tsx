@@ -1,7 +1,7 @@
 "use client";
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useState } from "react";
-import { Menu, RefreshCw } from "lucide-react";
+import { ArrowLeft, Menu, RefreshCw } from "lucide-react";
 import {
   initialState,
   type Conversation,
@@ -65,6 +65,8 @@ export function Workspace({
   } = useWorkspace(userId);
   const [memory] = useState(projectMemory);
   const [mobile, setMobile] = useState(false);
+  const [ideRetained, setIdeRetained] = useState(false);
+  const [ideOpenRequest, setIdeOpenRequest] = useState(0);
   const chat = useConversations(
     state.conversations,
     current,
@@ -81,7 +83,7 @@ export function Workspace({
         discard("new:assistant");
         discard("new:agent");
       }
-      if (v !== "settings" && v !== "profile") setCurrentId(null);
+      if (v !== "settings" && v !== "profile" && v !== "studio") setCurrentId(null);
       setView(v);
       setMobile(false);
     },
@@ -91,6 +93,7 @@ export function Workspace({
   const handleOpenIde = useCallback(
     (projectId: string, filePath?: string) => {
       setPendingIdeOpen(userId, projectId, filePath);
+      setIdeOpenRequest((n) => n + 1);
       navigate("studio");
     },
     [userId, navigate],
@@ -187,7 +190,8 @@ export function Workspace({
         : names[view];
 
   return (
-    <div className="workspace">
+    <div className={`workspace${view === "studio" ? " workspace-ide-focus" : ""}`}>
+      {view !== "studio" && <>
       <div
         className={`overlay ${mobile ? "show" : ""}`}
         onClick={() => setMobile(false)}
@@ -205,18 +209,25 @@ export function Workspace({
           currentId={current?.id ?? null}
         />
       </div>
+      </>}
 
       <div className="app-main">
         <header className="app-top">
           <div className="app-top-left">
-            <button
+            {view === "studio" ? (
+              <button type="button" className="iconbtn" aria-label="Back to Chat" title="Back to Chat"
+                onClick={() => { setIdeRetained(true); setView(current?.mode ?? "assistant"); }}>
+                <ArrowLeft size={18} />
+              </button>
+            ) : <button
               type="button"
               className="iconbtn mobile-menu"
               aria-label="Open menu"
               onClick={() => setMobile(true)}
             >
               <Menu size={18} />
-            </button>
+            </button>}
+            {view === "studio" && <span>Back to Chat</span>}
             <strong className="app-top-title">{ready ? title : ""}</strong>
           </div>
         </header>
@@ -236,7 +247,8 @@ export function Workspace({
 
         <div className="app-workspace-row">
           <main className="app-content">
-            {!ready ? null : view === "assistant" ? (
+            {ready && (view === "studio" || ideRetained) && <div style={{ display: view === "studio" ? "flex" : "none", flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column" }}><IdeWorkspace memory={memory} key={userId} userId={userId} openRequest={ideOpenRequest} /></div>}
+            {!ready || view === "studio" ? null : view === "assistant" ? (
               <AssistantWorkspace
                 userId={userId}
                 current={current}
@@ -254,8 +266,6 @@ export function Workspace({
                 onOpenStudio={() => navigate("studio")}
                 onOpenIde={handleOpenIde}
               />
-            ) : view === "studio" ? (
-              <IdeWorkspace memory={memory} key={userId} userId={userId} />
             ) : view === "team" || view === "operations" ? (
               <AgentWorkspace
                 userId={userId}

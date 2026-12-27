@@ -294,13 +294,6 @@ export default function IdeTerminal({
 
     if (isLocalLinux) {
       const rt = getOrCreateLinuxRuntime({ userId, projectId: project.id });
-      const st = rt.getSnapshot().state;
-      if (st !== "ready" && st !== "running") {
-        term?.writeln(
-          `\x1b[33m[linux not running]\x1b[0m "${cmd}" not executed. Click Start to boot Orivelo Linux.`,
-        );
-        return;
-      }
       const needsConfirm = requiresExecutionConfirmation(cmd);
       const approved = needsConfirm
         ? typeof window !== "undefined" &&
@@ -316,6 +309,11 @@ export default function IdeTerminal({
       setCmdInput("");
       setRunning(true);
       try {
+        if (rt.getSnapshot().state !== "ready" && rt.getSnapshot().state !== "running") {
+          term?.writeln("[linux] Starting on demand…");
+          const boot = await rt.start({ projectFiles: project.files.map(({ path, content, updatedAt }) => ({ path, content, updatedAt })) });
+          if (!boot.ok) { term?.writeln(`[linux unavailable] ${boot.error ?? "Boot failed"}`); return; }
+        }
         const result = await rt.exec(cmd, { approved });
         if (result.error) {
           term?.writeln(`\r\n\x1b[31m[error]\x1b[0m ${result.error}`);
@@ -324,6 +322,8 @@ export default function IdeTerminal({
             `\r\n\x1b[31m[exit ${result.exitCode} · ${result.durationMs}ms]\x1b[0m`,
           );
         }
+      } catch (err) {
+        term?.writeln(`[linux error] ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         setRunning(false);
       }
@@ -444,7 +444,7 @@ export default function IdeTerminal({
           placeholder={
             isConnected
               ? "Run shell command…"
-              : `${runtime?.label ?? "Runtime disconnected"}`
+              : "Run command to start Linux…"
           }
           value={cmdInput}
           disabled={running}

@@ -179,6 +179,7 @@ export function useConversations(
       setBusy((s) => new Set(s).add(id));
       let finalStage = "Failed";
       let delivered = false;
+      let requestId: string | undefined;
       activeRunRef.current.set(id, { promptId: prompt.id, original });
       const initialMeta: Progress = { stage: "Thinking…", content: "" };
       streamMetaRef.current.set(id, initialMeta);
@@ -268,16 +269,17 @@ export function useConversations(
             ),
           }));
         }
-        const requestId = crypto.randomUUID();
+        requestId = crypto.randomUUID();
+        const runId = requestId;
         const runtime = runtimeRef.current;
-        runtime?.startSession("orivelo", requestId);
+        runtime?.startSession("orivelo", runId);
         runtime?.recordEvent("task_started", {
-          sessionId: requestId,
+          sessionId: runId,
           message: `Started ${resolvedMode ?? current?.mode ?? mode} run`,
         });
         const onAbortRuntime = () => {
-          runtime?.cancel("Cancelled by user", requestId);
-          void cancelRuntimeSession(userId, requestId, "Cancelled by user");
+          runtime?.cancel("Cancelled by user", runId);
+          void cancelRuntimeSession(userId, runId, "Cancelled by user");
         };
         signal.addEventListener("abort", onAbortRuntime, { once: true });
         const convProjectId =
@@ -310,7 +312,7 @@ export function useConversations(
           ? await runLinuxChatAgent({
               userId,
               conversationId: id,
-              sessionId: requestId,
+              sessionId: runId,
               projectId: convProjectId,
               prompt: prompt.content,
               signal,
@@ -328,7 +330,7 @@ export function useConversations(
                   logs: p.logs,
                   previewUrl: p.previewUrl,
                   projectId: p.projectId,
-                  sessionId: requestId,
+                  sessionId: runId,
                 });
               },
             })
@@ -361,7 +363,7 @@ export function useConversations(
           signal,
           report,
           {
-            sessionId: requestId,
+            sessionId: runId,
             onToolRequest: async (toolRequest, reqSignal) => {
               await handleBrowserToolRequest({
                 userId,
@@ -384,13 +386,13 @@ export function useConversations(
             onEvent: (ev) => {
               if (ev.stage) {
                 runtime?.recordEvent("tool_executed", {
-                  sessionId: requestId,
+                  sessionId: runId,
                   externalSeq: ev.seq,
                   message: ev.stage,
                   data: { persistenceMode: ev.persistenceMode },
                 });
               } else if (ev.heartbeat) {
-                runtime?.recordHeartbeat(requestId);
+                runtime?.recordHeartbeat(runId);
               }
             },
           },
@@ -398,13 +400,13 @@ export function useConversations(
           signal.removeEventListener("abort", onAbortRuntime);
         });
         runtime?.recordEvent("task_completed", {
-          sessionId: requestId,
+          sessionId: runId,
           message: "Response completed",
         });
         runtime?.saveCheckpoint(
           "Response completed",
           { conversationId: id, promptId: prompt.id },
-          requestId,
+          runId,
         );
         if (signal.aborted) return;
         const content =
@@ -445,6 +447,11 @@ export function useConversations(
         if (!signal.aborted) {
           const partial = buffer.stop().trim();
           const msg = error instanceof Error ? error.message : "Response failed.";
+          if (requestId) runtimeRef.current?.recordEvent("task_failed", { sessionId: requestId, message: "Response failed" });
+          const failed = streamMetaRef.current.get(id);
+          const failedTimeline = failed?.timeline?.map((step): ExecutionTimelineStep => ({ ...step, status: step.status === "running" ? "failed" : step.status === "pending" ? "skipped" : step.status }));
+          const timestamp = Date.now();
+          const artifacts: ChatArtifact[] = failed?.projectId && failed.logs?.length ? [{ id: makeId(), kind: "terminal", title: "Agent execution logs", conversationId: id, projectId: failed.projectId, createdAt: timestamp, updatedAt: timestamp, entries: failed.logs }] : [];
           flash((original ? "Original response preserved. " : "") + msg);
           if (!original) {
             const failureAnswer: Message = {
@@ -455,9 +462,20 @@ export function useConversations(
                 : `Couldn’t complete that response.\n\n${msg}`,
               createdAt: Date.now(),
               replyTo: prompt.id,
+              ...(failedTimeline?.length ? { executionTimeline: failedTimeline } : {}),
+              ...(artifacts.length ? { artifacts } : {}),
             };
+            await update((state) => {
+              const next = deliver(state, id, failureAnswer);
+              if (!failed?.projectId) return next;
+              return {
+                ...next,
+                conversations: next.conversations.map((c) =>
+                  c.id === id && !c.project ? { ...c, project: failed.projectId } : c,
+                ),
+              };
+            });
             delivered = true;
-            await update((state) => deliver(state, id, failureAnswer));
           }
         }
       } finally {
@@ -474,7 +492,7 @@ export function useConversations(
             const next = { ...old };
             if (
               !delivered &&
-              (old[id]?.site ||
+              (old[id]?.site || old[id]?.timeline?.length || old[id]?.logs?.length ||
                 old[id]?.steps?.some((s) => s.startsWith("Planned ")))
             ) {
               next[id] = {

@@ -131,3 +131,24 @@ jobs:
           ORIVELO_TEST_ALPINE: "1"
           ORIVELO_TEST_GCC: "1"
         run: node --test tests/linux-engine-runtime.integration.mjs
+
+  phase26-browser:
+    name: Phase 2.6 Chat-to-IDE browser fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.22.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Verify chat build, interactive preview and IDE return
+        run: |
+          export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium)"
+          test -n "$CHROMIUM_PATH"
+          node tests/phase2.6.browser.mjs

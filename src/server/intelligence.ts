@@ -305,6 +305,7 @@ export async function complete(
   }
   let text = "",
     done = false,
+    truncated = false,
     input: number | null = null,
     output: number | null = null,
     eventCount = 0;
@@ -391,8 +392,11 @@ export async function complete(
         toolCallMap.set(idx, existing);
       }
     }
-    if (choice?.finish_reason === "tool_calls") {
+    if (choice?.finish_reason === "stop" || choice?.finish_reason === "tool_calls") {
       done = true;
+    }
+    if (choice?.finish_reason === "length" || choice?.finish_reason === "content_filter") {
+      truncated = true;
     }
   }
   const toolCalls = [...toolCallMap.entries()]
@@ -409,6 +413,8 @@ export async function complete(
     inputTokens: input,
     outputTokens: output,
   });
+  if (truncated)
+    throw new Problem(502, "The model stopped before completing the response. Request a smaller change.");
   if (!done || (!text.trim() && toolCalls.length === 0))
     throw new Problem(502, "Incomplete response. Retry when connected.");
   return toolCalls.length

@@ -119,7 +119,7 @@ export function syncCloudFilesToLocalProject(
 
   const fs = getSharedSandboxFilesystem(userId);
   const storageKey = `forge:dev-projects:${userId}`;
-  const unsaved = options?.unsavedPaths ?? new Set<string>();
+  const unsaved = new Set([...fs.getUnsavedPaths(projectId), ...(options?.unsavedPaths ?? [])]);
   const now = Date.now();
 
   // Read existing projects from localStorage when available so we never
@@ -197,7 +197,9 @@ export function syncCloudFilesToLocalProject(
     : existingProjects.map((p) => (p.id === projectId ? updatedProject : p));
 
   if (typeof localStorage !== "undefined") {
-    saveProjects(storageKey, nextProjects);
+    if (!saveProjects(storageKey, nextProjects)) {
+      return { synced: [], skipped: [...skipped, ...synced], projectId };
+    }
   }
   fs.syncFromStorage();
 
@@ -211,6 +213,59 @@ export function syncCloudFilesToLocalProject(
   }
 
   return { synced, skipped, projectId };
+}
+
+/**
+ * Removes a file from the shared `SandboxFilesystem` and `localStorage` mirror
+ * while respecting unsaved IDE edits.
+ */
+export function deleteLocalProjectFile(
+  userId: string,
+  projectId: string,
+  filePath: string,
+): { ok: boolean; error?: string } {
+  if (!userId || !projectId) {
+    return { ok: false, error: "Missing user or project identity." };
+  }
+  const clean = normalizePath(filePath);
+  if (!clean) {
+    return { ok: false, error: "Invalid file path." };
+  }
+  const fs = getSharedSandboxFilesystem(userId);
+  if (fs.getUnsavedPaths(projectId).has(clean)) {
+    return { ok: false, error: "Unsaved IDE edit: save or reconcile before deleting." };
+  }
+  const storageKey = `forge:dev-projects:${userId}`;
+  const existingProjects: DevProject[] =
+    typeof localStorage !== "undefined"
+      ? loadProjects(storageKey)
+      : fs.listProjects();
+  const project = existingProjects.find((p) => p.id === projectId);
+  if (!project) return { ok: true };
+  const nextFiles = project.files.filter((f) => f.path !== clean);
+  if (nextFiles.length === project.files.length) return { ok: true };
+  const updatedProject: DevProject = {
+    ...project,
+    updatedAt: Date.now(),
+    files: nextFiles,
+  };
+  const nextProjects = existingProjects.map((p) =>
+    p.id === projectId ? updatedProject : p,
+  );
+  if (typeof localStorage !== "undefined") {
+    if (!saveProjects(storageKey, nextProjects)) {
+      return { ok: false, error: "Could not persist deletion to IDE storage." };
+    }
+  }
+  fs.syncFromStorage();
+  if (typeof window !== "undefined") {
+    try {
+      window.dispatchEvent(new Event(storageKey));
+    } catch {
+      // Ignore environments without Event dispatch.
+    }
+  }
+  return { ok: true };
 }
 
 /**
