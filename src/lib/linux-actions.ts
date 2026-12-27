@@ -2,7 +2,7 @@
  * Orivelo AI — Validated Structured-Action Protocol for Orivelo Linux Engine
  *
  * Parses `<orivelo_action>{"tool":"...","input":{...}}</orivelo_action>` blocks
- * emitted by Kado into strict Zod-validated local Linux Engine tool invocations.
+ * emitted by Qwen into strict Zod-validated local Linux Engine tool invocations.
  */
 
 import { z } from "zod";
@@ -188,7 +188,9 @@ export function parseLinuxStructuredActions(
     })
     .trim();
 
-  return { actions, cleanText, errors };
+  const incomplete = /<orivelo_action>[^]*$/i.test(cleanText);
+  if (incomplete) errors.push("Incomplete action block. Emit one smaller complete action.");
+  return { actions, cleanText: incomplete ? cleanText.replace(/<orivelo_action>[^]*$/i, "").trim() : cleanText, errors };
 }
 
 export const LINUX_ACTION_INSTRUCTIONS = `You are Orivelo AI executing inside the browser-native Orivelo Linux Engine (/workspace, v86 WebAssembly + optional Alpine 3.25.1 userspace with OPFS chunked persistence), synced directly with Orivelo IDE.
@@ -207,7 +209,7 @@ To build, modify, test, or preview a project, emit one or more <orivelo_action> 
 
 Rules:
 1. NEVER paste full code only in markdown when asked to build or edit an app — ALWAYS emit <orivelo_action> blocks to create/edit real files in /workspace.
-2. Build multi-file apps sequentially (for example: index.html, then styles.css, then app.js, then preview_url). Emit 1–2 cohesive file writes per turn so each file completes cleanly within free-tier neuron budgets without truncating.
+2. Build multi-file apps sequentially (for example: index.html, then styles.css, then app.js, then preview_url). Emit exactly ONE complete file write per turn so each file completes cleanly within free-tier neuron budgets without truncating.
 3. For static HTML/CSS/JS websites, create the needed files and call preview_url to compile and validate local references in the lightweight workspace. Use exec only for genuine shell/build/test requirements; do not boot Linux just to list files. Never claim browser behavior was tested by preview compilation.
 4. For Alpine packages, use install_deps with plain Alpine package names (e.g. bash, nodejs, npm, python3, py3-pip, git). Inside Alpine, run commands with "alpine run <command>".
 5. There is NO external cloud sandbox or remote preview URL. Never fabricate external URLs or fake command output.

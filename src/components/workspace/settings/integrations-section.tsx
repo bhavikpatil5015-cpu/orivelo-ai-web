@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ChevronDown, RefreshCw, Terminal, Globe } from "lucide-react";
+import { RefreshCw, Terminal, Globe } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 interface IntegrationStatus {
@@ -32,40 +32,21 @@ interface IntegrationStatus {
       source: string;
     } | null;
   };
-  kado: {
-    configured: boolean;
-    keyStatus: "configured-server" | "missing";
-    activeProvider: string;
-    freeOnly: boolean;
-    defaultModel: string | null;
-    source: string | null;
-    availableModelCount: number | null;
-    checks?: {
-      apiKey: string;
-      catalog: string;
-      nativeToolCalling: string;
-      authenticatedInference: string;
-      streaming: string;
-      sandboxExecution: string;
-    };
-  };
+
 }
 
 export function IntegrationsSection({ userId: _userId }: { userId: string }) {
   void _userId;
   const [status, setStatus] = useState<IntegrationStatus | null>(null);
   const [testingWorkersAi, setTestingWorkersAi] = useState(false);
-  const [testingKado, setTestingKado] = useState(false);
   const [workersAiTestMsg, setWorkersAiTestMsg] = useState("");
-  const [kadoTestMsg, setKadoTestMsg] = useState("");
-  const [kadoAdvanced, setKadoAdvanced] = useState(false);
 
   useEffect(() => {
     let active = true;
     fetch("/api/integrations", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (active && data?.kado) setStatus(data);
+        if (active && data?.workersAi) setStatus(data);
       })
       .catch(() => {
         /* Leave honest unavailable state */
@@ -99,27 +80,6 @@ export function IntegrationsSection({ userId: _userId }: { userId: string }) {
       setWorkersAiTestMsg("Unable to reach Workers AI status check.");
     } finally {
       setTestingWorkersAi(false);
-    }
-  }
-
-  async function testKado() {
-    setTestingKado(true);
-    setKadoTestMsg("");
-    try {
-      const res = await fetch("/api/integrations?check=1", { cache: "no-store" });
-      if (!res.ok) throw Error("Check failed");
-      const data = (await res.json()) as IntegrationStatus;
-      setStatus(data);
-      const count = data.kado.availableModelCount ?? 0;
-      setKadoTestMsg(
-        data.kado.configured
-          ? `Kado configured (${count} available model${count === 1 ? "" : "s"}).`
-          : "KADO_API_KEY is not configured on the server.",
-      );
-    } catch {
-      setKadoTestMsg("Unable to reach Kado status check.");
-    } finally {
-      setTestingKado(false);
     }
   }
 
@@ -205,104 +165,6 @@ export function IntegrationsSection({ userId: _userId }: { userId: string }) {
         )}
       </div>
 
-      {/* Card C — Kado Model Provider */}
-      <div className="card task-panel" style={{ display: "grid", gap: 0 }}>
-        <div className="settings-row" style={{ borderTop: 0, paddingTop: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Globe size={17} aria-hidden="true" />
-            <div className="settings-row-info">
-              <strong>Kado</strong>
-              <span>Preserved Kado Managed Free inference provider.</span>
-            </div>
-          </div>
-          <span className="pill">
-            {status?.kado.configured ? "Connected" : "No key"}
-          </span>
-        </div>
-
-        <div className="settings-row">
-          <div className="settings-row-info">
-            <strong>API key status</strong>
-            <span>
-              {status?.kado.keyStatus === "configured-server"
-                ? "Server-managed KADO_API_KEY configured (never exposed to browser)."
-                : "Set KADO_API_KEY in server/Cloudflare environment secrets."}
-            </span>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={testingKado}
-            onClick={() => void testKado()}
-          >
-            <RefreshCw size={12} />
-            {testingKado ? "Checking…" : "Test"}
-          </Button>
-        </div>
-
-        <div className="settings-row">
-          <div className="settings-row-info">
-            <strong>Execution mode</strong>
-            <span>
-              Preferred for general conversation and automatic free fallback for Workers AI.
-            </span>
-          </div>
-          <span className="pill">Free-only</span>
-        </div>
-
-        {kadoTestMsg && (
-          <p className="muted" style={{ fontSize: 12, margin: "8px 0 4px" }}>
-            {kadoTestMsg}
-          </p>
-        )}
-
-        <button
-          type="button"
-          className="settings-row"
-          style={{
-            background: "transparent",
-            borderLeft: 0,
-            borderRight: 0,
-            borderBottom: 0,
-            cursor: "pointer",
-            width: "100%",
-            textAlign: "left",
-          }}
-          aria-expanded={kadoAdvanced}
-          onClick={() => setKadoAdvanced((v) => !v)}
-        >
-          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--color-muted)" }}>
-            Advanced configuration
-          </span>
-          <ChevronDown
-            size={14}
-            style={{
-              color: "var(--color-muted)",
-              transform: kadoAdvanced ? "rotate(180deg)" : "none",
-            }}
-          />
-        </button>
-
-        {kadoAdvanced && (
-          <div style={{ paddingTop: 8, fontSize: 12, color: "var(--color-muted)", display: "grid", gap: 6 }}>
-            <p style={{ margin: 0 }}>
-              Active provider: {status?.kado.activeProvider ?? "none"}
-            </p>
-            <p style={{ margin: 0 }}>
-              Default model: {status?.kado.defaultModel ?? "Not configured"}
-            </p>
-            {status?.kado.checks && (
-              <p style={{ margin: 0 }}>
-                Checks · key: {status.kado.checks.apiKey} · catalog:{" "}
-                {status.kado.checks.catalog} · inference:{" "}
-                {status.kado.checks.authenticatedInference} · streaming:{" "}
-                {status.kado.checks.streaming} · actions:{" "}
-                {status.kado.checks.nativeToolCalling}
-              </p>
-            )}
-          </div>
-        )}
-      </div>
     </div>
   );
 }

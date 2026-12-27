@@ -1,7 +1,7 @@
 /**
- * Orivelo AI — Strictly Validated Structured-Action Protocol for Kado
+ * Orivelo AI — Strictly Validated Structured-Action Protocol for Qwen
  *
- * When a provider (such as Kado Managed Free) does not expose native tool
+ * When a provider (such as Qwen free-tier) does not expose native tool
  * calling, the model emits explicit `<orivelo_action>{...}</orivelo_action>`
  * JSON blocks. Every block is strictly validated with Zod against
  * `SANDBOX_TOOL_NAMES` and `sandboxToolInputSchemas` before execution.
@@ -83,7 +83,7 @@ export function parseStructuredActions(
         return "";
       }
       actions.push({
-        id: `kado_act_${turnIndex}_${seq}`,
+        id: `action_${turnIndex}_${seq}`,
         tool: toolName,
         input: check.data as Record<string, unknown>,
       });

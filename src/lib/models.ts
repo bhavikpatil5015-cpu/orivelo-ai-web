@@ -1,9 +1,9 @@
 /**
- * Orivelo AI — Model Catalog & Policy (Kado + Cloudflare Workers AI Free Tier)
+ * Orivelo AI — Model Catalog & Policy (Cloudflare Workers AI Free Tier)
  *
  * Shared, browser-safe model descriptors and capability-aware selection
  * backed by Cloudflare Workers AI (`@cf/qwen/qwen3.8-27b` via existing `AI`
- * binding) and the preserved Kado Managed Free provider.
+ * binding).
  * No OpenRouter or external paid model catalogs are used.
  */
 
@@ -55,31 +55,6 @@ export interface ModelPreference {
   modelId: string;
 }
 
-export const KADO_MODELS: readonly ModelOption[] = [
-  {
-    id: "kado",
-    label: "Kado Managed Free",
-    shortLabel: "Kado",
-    provider: "kado",
-    free: true,
-    contextLimit: 16384,
-    category: "general",
-    description:
-      "Default Kado Managed Free model for Assistant, Agent planning, and structured-action Sandbox execution.",
-    capabilities: {
-      coding: true,
-      reasoning: true,
-      vision: false,
-      tools: false,
-      structuredOutputs: false,
-    },
-    pricing: { promptPerMillion: 0, completionPerMillion: 0, isFree: true },
-    status: "available",
-  },
-] as const;
-
-export const DEFAULT_KADO_MODEL = KADO_MODELS[0].id;
-
 export const WORKERS_AI_MODELS: readonly ModelOption[] = [
   {
     id: "@cf/qwen/qwen3.8-27b",
@@ -115,7 +90,6 @@ export const WORKERS_AI_MODELS: readonly ModelOption[] = [
 export const DEFAULT_WORKERS_AI_MODEL = WORKERS_AI_MODELS[0].id;
 
 export const ORIVELO_MODELS: readonly ModelOption[] = [
-  ...KADO_MODELS,
   ...WORKERS_AI_MODELS,
 ] as const;
 
@@ -133,7 +107,7 @@ export function formatContextWindow(tokens: number): string {
 }
 
 /**
- * Checks whether a model ID is a valid Kado model identifier.
+ * Checks whether a model ID is syntactically valid (catalog validation follows).
  * Does NOT require any OpenRouter `:free` suffix.
  */
 export function isFreeModelId(modelId: string): boolean {
@@ -154,7 +128,7 @@ export function isVerifiedFreeModel(model: ModelOption): boolean {
 export function findAllowedModel(
   modelId: string,
   freeOnly = true,
-  catalog: readonly ModelOption[] = KADO_MODELS,
+  catalog: readonly ModelOption[] = WORKERS_AI_MODELS,
 ): ModelOption | null {
   const clean = modelId.trim();
   const match = catalog.find((m) => m.id === clean);
@@ -166,13 +140,13 @@ export function findAllowedModel(
 export function validateModelSelection(
   modelId: string | undefined | null,
   freeOnly = true,
-  catalog: readonly ModelOption[] = KADO_MODELS,
+  catalog: readonly ModelOption[] = WORKERS_AI_MODELS,
 ): { ok: true; model: string } | { ok: false; error: string } {
   if (!modelId || !modelId.trim()) {
     const first = catalog.find(
       (m) => m.status === "available" && (!freeOnly || isVerifiedFreeModel(m)),
     );
-    return { ok: true, model: first?.id ?? DEFAULT_KADO_MODEL };
+    return { ok: true, model: first?.id ?? DEFAULT_WORKERS_AI_MODEL };
   }
   const clean = modelId.trim();
   const allowed = findAllowedModel(clean, freeOnly, catalog);

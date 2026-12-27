@@ -1,8 +1,8 @@
 /**
- * Orivelo AI — Verified Free Model Registry (Kado + Cloudflare Workers AI)
+ * Orivelo AI — Verified Free Model Registry (Cloudflare Workers AI)
  *
  * Returns only verified free models supported by configured server providers
- * (existing Cloudflare Workers AI binding `AI` and preserved `KADO_API_KEY`).
+ * (existing Cloudflare Workers AI binding `AI`).
  * No OpenRouter or third-party model discovery endpoints are called.
  */
 
@@ -11,13 +11,10 @@ import {
   isVerifiedFreeModel,
   type ModelOption,
 } from "../lib/models.ts";
-import { runtime } from "./providers.ts";
 import { isWorkersAiAvailable, workersAiQuota } from "./workers-ai.ts";
 
 export type ModelRegistrySource =
-  | "kado-provider"
   | "workers-ai-binding"
-  | "hybrid-free"
   | "unconfigured";
 
 export interface DiscoveryResult {
@@ -76,12 +73,6 @@ export async function discoverModels(
     if (cached && cached.until > now) return cached.result;
   }
 
-  let kadoConfigured = false;
-  try {
-    kadoConfigured = runtime().kado;
-  } catch {
-    kadoConfigured = false;
-  }
   const workersAiConfigured = await isWorkersAiAvailable();
   const workersAiExhausted =
     workersAiConfigured && freeOnly && workersAiQuota.snapshot({ freeOnly }).exhausted;
@@ -92,26 +83,14 @@ export async function discoverModels(
       !isModelInvalidated(m.id, now) &&
       (!freeOnly || isVerifiedFreeModel(m)),
   ).map((m) => {
-    const isAvailable =
-      m.provider === "kado"
-        ? kadoConfigured
-        : m.provider === "cloudflare-workers-ai"
-          ? workersAiConfigured && !workersAiExhausted
-          : false;
+    const isAvailable = workersAiConfigured && !workersAiExhausted;
     return {
       ...m,
       status: isAvailable ? ("available" as const) : ("unavailable" as const),
     };
   });
 
-  const source: ModelRegistrySource =
-    workersAiConfigured && kadoConfigured
-      ? "hybrid-free"
-      : workersAiConfigured
-        ? "workers-ai-binding"
-        : kadoConfigured
-          ? "kado-provider"
-          : "unconfigured";
+  const source: ModelRegistrySource = workersAiConfigured ? "workers-ai-binding" : "unconfigured";
 
   const result: DiscoveryResult = {
     source,

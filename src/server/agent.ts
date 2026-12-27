@@ -180,15 +180,15 @@ export async function execute(
     index: number,
     proposal?: ReturnType<typeof preparePlan>,
   ) => Promise<string>,
-  managedKado = false,
+  boundedFreeTurn = false,
   proposal?: ReturnType<typeof preparePlan>,
   internalPlan?: ReturnType<typeof routeInternalCapabilities>,
   toolStatus?: VerifiedToolStatus,
 ) {
-  // Kado is intended for interactive, everyday assistance rather than heavy
+  // Free inference is intended for interactive, everyday assistance rather than heavy
   // coding-agent loops. Produce a useful plan and response in one bounded turn.
   const plan =
-    (managedKado || input.automatic) && input.kind === "agent"
+    (boundedFreeTurn || input.automatic) && input.kind === "agent"
       ? ([
           [
             "Plan and response",

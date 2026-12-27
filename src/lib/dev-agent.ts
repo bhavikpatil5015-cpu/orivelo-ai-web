@@ -219,7 +219,7 @@ function providerHonestyNotice(codingRuntimeAvailable = false): string {
   if (codingRuntimeAvailable) {
     return "Authorized coding runtime active.";
   }
-  return "Authorized coding model (coding-runtime) is unavailable; Kado is restricted to text planning. Running deterministic local Architect/Developer/Tester/Reviewer workflows on Code Studio files.";
+  return "Authorized coding model (coding-runtime) is unavailable; the external coding runtime is disabled. Running deterministic local Architect/Developer/Tester/Reviewer workflows on Code Studio files.";
 }
 
 function extractTitleFromPrompt(prompt: string, fallback: string): string {

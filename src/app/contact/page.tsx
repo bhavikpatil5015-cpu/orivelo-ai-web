@@ -37,7 +37,7 @@ export default function ContactPage() {
         <article className="orv-info-card">
           <h3>Frequently Asked Questions</h3>
           <p>
-            Find straightforward answers on runtime availability, free-only Kado
+            Find straightforward answers on runtime availability, free-only Qwen
             routing, Hindi/Hinglish/Gujarati support, and security controls in the{" "}
             <Link href="/faq">FAQ</Link>.
           </p>

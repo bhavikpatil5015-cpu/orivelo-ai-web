@@ -729,11 +729,10 @@ export function Settings({
               </div>
               <div className="settings-row">
                 <div className="settings-row-info">
-                  <strong>AI provider &amp; sponsored content</strong>
+                  <strong>AI provider &amp; privacy</strong>
                   <span>
-                    When Kado is connected, prompts and selected document
-                    excerpts are sent to Kado; responses may include disclosed
-                    sponsored offers.
+                    When Workers AI is connected, prompts and selected document
+                    excerpts are processed by Qwen. Review generated responses before use.
                   </span>
                 </div>
                 <span className="pill">Notice</span>

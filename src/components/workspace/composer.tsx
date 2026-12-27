@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { ArrowUp, Paperclip, Plus, Square, X } from "lucide-react";
 import type { Chat } from "./use-conversations";
 import type { Mode } from "@/lib/workspace";
-import { RouteIcon } from "./route-icon";
+import { ModelPickerButton } from "./model-picker";
 
 function Attachments({
   files,
@@ -105,14 +105,7 @@ export function Composer({
               <Plus size={16} strokeWidth={1.9} />
             </button>
 
-            <span
-              className="cmp-route-pill"
-              aria-label="Route automatic model and mode selection enabled"
-              title="Route automatically selects the best free model and execution mode"
-            >
-              <RouteIcon size={16} className="cmp-route-icon" />
-              <span className="cmp-route-label">Route</span>
-            </span>
+            <ModelPickerButton />
           </div>
 
           <div className="cmp-right">

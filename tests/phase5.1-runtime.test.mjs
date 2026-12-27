@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { orchestrate } from "../src/server/agent.ts";
 import { complete, context } from "../src/server/intelligence.ts";
+import { setWorkersAiBindingForTests } from "../src/server/workers-ai.ts";
 
 test("orchestrate connects internal-router for selective role & skill activation", () => {
   const simple = orchestrate(
@@ -46,45 +47,19 @@ test("context compacts older turns via conversation-budget summarizer", () => {
   assert.ok(packed[0].content.includes("Earlier context"));
 });
 
-test("complete accumulates streaming tool_calls and retries short 429", async (t) => {
-  const prevUrl = process.env.ORIVELO_AI_URL;
-  const prevModel = process.env.ORIVELO_AI_MODEL;
-  const prevToken = process.env.ORIVELO_AI_TOKEN;
-  const prevOr = process.env.OPENROUTER_API_KEY;
-  delete process.env.OPENROUTER_API_KEY;
-  process.env.ORIVELO_AI_URL = "https://mock.local/v1/chat/completions";
-  process.env.ORIVELO_AI_MODEL = "mock-model";
-  process.env.ORIVELO_AI_TOKEN = "mock-token";
-  t.after(() => {
-    if (prevUrl === undefined) delete process.env.ORIVELO_AI_URL;
-    else process.env.ORIVELO_AI_URL = prevUrl;
-    if (prevModel === undefined) delete process.env.ORIVELO_AI_MODEL;
-    else process.env.ORIVELO_AI_MODEL = prevModel;
-    if (prevToken === undefined) delete process.env.ORIVELO_AI_TOKEN;
-    else process.env.ORIVELO_AI_TOKEN = prevToken;
-    if (prevOr === undefined) delete process.env.OPENROUTER_API_KEY;
-    else process.env.OPENROUTER_API_KEY = prevOr;
-  });
-
+test("complete accumulates streaming tool_calls through Qwen binding", async (t) => {
   let attempts = 0;
-  t.mock.method(globalThis, "fetch", async () => {
+  t.after(() => setWorkersAiBindingForTests(undefined));
+  setWorkersAiBindingForTests({ run: async (model) => {
+    assert.equal(model, "@cf/qwen/qwen3.8-27b");
     attempts++;
-    if (attempts === 1) {
-      return new Response("rate limited", {
-        status: 429,
-        headers: { "retry-after": "1" },
-      });
-    }
     const sse = [
       'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_","arguments":"{\\"path\\":\\""}}]}}]}\n\n',
       'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"index.html\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
       "data: [DONE]\n\n",
     ].join("");
-    return new Response(sse, {
-      status: 200,
-      headers: { "content-type": "text/event-stream" },
-    });
-  });
+    return new Response(sse).body;
+  }});
 
   const res = await complete(
     [{ role: "user", content: "Read index.html" }],
@@ -106,9 +81,20 @@ test("complete accumulates streaming tool_calls and retries short 429", async (t
       ],
     },
   );
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 1);
   assert.equal(res.toolCalls.length, 1);
   assert.equal(res.toolCalls[0].id, "call_1");
   assert.equal(res.toolCalls[0].function.name, "read_file");
   assert.equal(res.toolCalls[0].function.arguments, '{"path":"index.html"}');
+});
+
+test("complete reports Qwen rate limit without calling another provider", async (t) => {
+  let attempts = 0;
+  t.after(() => setWorkersAiBindingForTests(undefined));
+  setWorkersAiBindingForTests({ run: async () => {
+    attempts++;
+    throw new Error("429 rate limited");
+  }});
+  await assert.rejects(complete([{ role: "user", content: "Hello" }], new AbortController().signal, () => {}), /rate limited/i);
+  assert.equal(attempts, 1);
 });

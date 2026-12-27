@@ -5,7 +5,7 @@
  * Supports English, Hindi (Devanagari), and Hinglish requests.
  *
  * Provider honesty rule:
- * - "development" intent never routes autonomous coding loops through Kado.
+ * - "development" intent never routes autonomous coding loops through an external provider.
  * - On the web runtime (no remote shell/coding provider), "development" maps
  *   to bounded text-only "agent" planning with a clear hint to use Code Studio.
  */
@@ -144,7 +144,7 @@ export function routeIntent(
   ) {
     return {
       intent: "development",
-      // Respect Kado / web-runtime restriction: bounded text planning only.
+      // Respect free web-runtime restriction: bounded text planning only.
       executionMode: "agent",
       label: "Auto → Dev Plan",
       reason:

@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { globalRuntimeSessions } from "@/lib/engine/session-manager";
 import { discoverModels } from "@/server/model-registry";
-import { isFreeOnlyMode, providerCapabilities } from "@/server/providers";
-import { DEFAULT_KADO_MODEL, DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
+import { isFreeOnlyMode } from "@/server/providers";
+import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import {
   checkAccountWideWorkersAiQuota,
   isWorkersAiAvailable,
@@ -14,9 +14,6 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request) {
   const check = new URL(req.url).searchParams.get("check") === "1";
   const workersAiConfigured = await isWorkersAiAvailable();
-  const providers = providerCapabilities({ workersAiConfigured });
-  const active = providers.find((p) => p.configured);
-  const kadoConfigured = Boolean(process.env.KADO_API_KEY?.trim());
   const freeOnly = isFreeOnlyMode();
   const isolateQuota = workersAiQuota.snapshot({ freeOnly });
   const accountQuota =
@@ -25,14 +22,10 @@ export async function GET(req: Request) {
       : null;
 
   let discoverySource: string | null = null;
-  let availableModelCount = 0;
 
   if (check) {
     const result = await discoverModels(freeOnly, req.signal);
     discoverySource = result.source;
-    availableModelCount = result.models.filter(
-      (m) => m.status === "available",
-    ).length;
   }
 
   return NextResponse.json(
@@ -79,32 +72,6 @@ export async function GET(req: Request) {
             : isolateQuota.exhausted
               ? "daily-limit-reached"
               : "enforced-fail-closed",
-        },
-      },
-      kado: {
-        configured: kadoConfigured,
-        keyStatus: kadoConfigured ? "configured-server" : "missing",
-        activeProvider: active?.id ?? "none",
-        freeOnly,
-        defaultModel:
-          active?.id === "cloudflare-workers-ai"
-            ? DEFAULT_WORKERS_AI_MODEL
-            : kadoConfigured
-              ? DEFAULT_KADO_MODEL
-              : null,
-        source: discoverySource,
-        availableModelCount: check ? availableModelCount : null,
-        checks: {
-          apiKey: kadoConfigured ? "configured" : "missing",
-          catalog: check ? discoverySource ?? "unconfigured" : "not-run",
-          nativeToolCalling: "structured-action-protocol",
-          authenticatedInference: kadoConfigured
-            ? "ready-not-run"
-            : "unverified-no-key",
-          streaming: kadoConfigured
-            ? "supported-not-run"
-            : "unverified-no-key",
-          sandboxExecution: "ready",
         },
       },
       linux: {

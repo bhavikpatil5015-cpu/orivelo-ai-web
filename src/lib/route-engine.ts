@@ -16,7 +16,7 @@
  */
 
 import {
-  KADO_MODELS,
+  WORKERS_AI_MODELS,
   isFreeModelId,
   isVerifiedFreeModel,
   type ModelOption,
@@ -1131,7 +1131,7 @@ export function planWorkflowStages(
  */
 export function decideExecutionRoute(
   signals: RouteContextSignals,
-  catalog: readonly ModelOption[] = KADO_MODELS,
+  catalog: readonly ModelOption[] = WORKERS_AI_MODELS,
   options?: {
     tracker?: RoutePerformanceTracker;
     excludeIds?: ReadonlySet<string>;

@@ -51,38 +51,11 @@ Use `http://localhost:3000` consistently in this setup. The origin of a state-ch
 
 After hosted setup and permission to start the service, use the existing pnpm installation and `pnpm dev`. The production commands are `pnpm build` and `pnpm start`.
 
-## Kado Managed Free inference (Phase 4)
+## Cloudflare Workers AI inference
 
-Create a Managed Free API key for Orivelo AI Web at [Kado](https://kado.so/dashboard/keys).
-Set these **runtime secrets** on the `orivelo-ai-web` Cloudflare Worker (or in
-the Git-ignored local environment for development):
+Use the existing Workers AI binding named AI. Qwen 3.8 27B is the only authorized model for Assistant and Agent. No external API keys or alternate inference endpoints are used. Keep SUPABASE_SECRET_KEY server-only for usage reservation and metering, and preserve APP_ORIGIN and existing Supabase configuration.
 
-- `KADO_API_KEY`: the Managed Free key, not a BYOK key.
-- `SUPABASE_SECRET_KEY`: secret key from the **web** Supabase project, required
-  by the existing server-side usage reservation and metering code.
-
-Never prefix these keys with `NEXT_PUBLIC_`, print them, or commit them to Git.
-Keep the existing Supabase public configuration and APP_ORIGIN. The endpoint
-and model are fixed to Kado's official chat-completions API and `kado`.
-Do not configure a paid provider or retry using another provider if Kado fails.
-
-Each inference request includes a stable pseudonymous hash of the verified
-Supabase user UUID. Raw account identifiers, emails and client IP addresses
-are not explicitly sent as metadata. Prompts, enabled context, and attached
-document excerpts are processed by the provider; avoid sensitive information.
-Preserve sponsored-offer disclosures. See [Kado API docs](https://kado.so/docs)
-and its [workload guidance](https://kado.so/docs/what-not-to-use-it-for).
-
-Assistant supports streamed conversation; Agent supports one bounded,
-interactive text-only planning/answer turn. Built-in web search stays disabled
-until tool/citation support is implemented. Heavy Dev Team and automation
-execution are disabled when Kado is selected. No external tools or code are
-executed. Existing database quotas and cancellation remain in effect; free
-access is subject to the provider's user and workspace limits.
-
-The local and hosted database migrations are unrelated to these code changes.
-Do not reapply previously hosted migrations. Actual Kado connectivity still
-requires a valid key and an authenticated smoke check.
+Free inference is limited by the Workers Free account allocation and conservative application caps. Do not upgrade to paid usage or disable quota checks. Check the binding and account quota in Settings → Integrations. Real inference requires the deployed Worker and an authenticated session.
 
 ## Web project only
 

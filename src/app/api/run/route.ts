@@ -1,3 +1,4 @@
+import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { checkResearchAccess } from "@/server/research";
 import { verify } from "@/server/verification";
 import { identity } from "@/server/auth";
@@ -5,7 +6,6 @@ import { body, route, Problem, privateHeaders } from "@/server/security";
 import { database, checked } from "@/server/database";
 import { readWorkspace } from "@/server/conversations";
 import {
-  runtime,
   complete,
   context,
   sanitizeErrorMessage,
@@ -116,19 +116,8 @@ export const POST = route(async (req) => {
   });
   checkResearchAccess(pipeline.web);
   const workersAiReady = pipeline.web ? false : await isWorkersAiAvailable();
-  let provider: ReturnType<typeof runtime> | undefined;
-  if (!pipeline.web) {
-    try {
-      provider = runtime();
-    } catch (err) {
-      if (!workersAiReady) throw err;
-    }
-  }
-  const hasFreeRouteModel = Boolean(
-    routeDecision.selectedModel &&
-      (routeDecision.selectedModel.provider === "cloudflare-workers-ai" ||
-        provider?.kado),
-  );
+  if (!pipeline.web && !workersAiReady) throw new Problem(503, "Workers AI binding (AI) unavailable.");
+  const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
   const requestId = input.request;
   console.info("[orivelo:run] request_validated", {
     requestId,
@@ -140,21 +129,20 @@ export const POST = route(async (req) => {
     complexity: routeDecision.classification.complexity,
     pipeline: routeDecision.executionPipeline,
     engine: routeDecision.executionEngine,
-    selectedModel: routeDecision.selectedModel?.id ?? provider?.model ?? null,
+    selectedModel: routeDecision.selectedModel?.id ?? null,
     catalogSource: activeCatalog.source,
     catalogCount: activeCatalog.models.length,
     workersAiConfigured: workersAiReady,
-    kadoKeyConfigured: Boolean(process.env.KADO_API_KEY?.trim()),
     sandboxCapable: Boolean(input.sandboxCapable),
     routingOverheadMs: routeDecision.routingOverheadMs,
     provider: pipeline.web
       ? "research"
-      : routeDecision.selectedModel?.provider ?? (provider?.kado ? "kado" : "legacy"),
+      : "cloudflare-workers-ai",
     hasConversation: Boolean(input.conversation),
     fileCount: input.files.length,
     structured: input.structured,
   });
-  if ((provider?.kado || (!provider && workersAiReady)) && (input.kind === "team" || input.kind === "workflow"))
+  if (workersAiReady && (input.kind === "team" || input.kind === "workflow"))
     throw new Problem(
       503,
       "Free-tier providers support interactive Assistant and Agent requests. Dev Team and automation execution require a separately approved runtime.",
@@ -297,7 +285,7 @@ export const POST = route(async (req) => {
                 .join(". "),
               combinedSignal,
               send,
-              Boolean(provider?.kado || (!provider && workersAiReady)),
+              Boolean(workersAiReady),
               async (label, messages, last, step, proposal) => {
                 console.info("[orivelo:run] stage_start", {
                   requestId: key,
@@ -315,9 +303,9 @@ export const POST = route(async (req) => {
                   (routeDecision.classification.category === "reasoning" ||
                     routeDecision.classification.category === "math");
                 let usedProvider =
-                  stageModel?.provider ?? (provider?.kado ? "kado" : "legacy");
+                  stageModel?.provider ?? "cloudflare-workers-ai";
                 let usedModelId =
-                  stageModel?.id ?? provider?.model ?? "unknown";
+                  stageModel?.id ?? DEFAULT_WORKERS_AI_MODEL;
                 const answer = useRouteFallback
                   ? await (async () => {
                       const fbOut = await executeWithRouteFallback({
@@ -326,6 +314,7 @@ export const POST = route(async (req) => {
                         catalog: activeCatalog.models,
                         signal: combinedSignal,
                         freeOnly,
+                        maxFallbacks: 0,
                         onFallback: (fb) => {
                           send({
                             event: "model_fallback",
@@ -358,7 +347,7 @@ export const POST = route(async (req) => {
                       () => {},
                       input.structured && last,
                       id,
-                      routeDecision.selectedModel?.id ?? input.model,
+                      DEFAULT_WORKERS_AI_MODEL,
                       {
                         taskCategory: routeDecision.classification.category,
                         ...(enableThinking

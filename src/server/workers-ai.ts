@@ -19,7 +19,7 @@
  * - Performs bounded automatic continuation (max 2 hops) on `length` truncation
  *   when safe (non-structured, no pending tool calls, sufficient budget)
  * - Detects Cloudflare free-tier exhaustion codes (4006 / 3036 / HTTP 429)
- *   and trips a UTC-midnight stop so callers fall back to Kado or fail closed
+ *   and trips a UTC-midnight stop so callers fail closed
  */
 
 import {
@@ -80,6 +80,7 @@ export interface AccountQuotaCheckResult {
 }
 
 export interface WorkersAiRunOptions {
+  actionTurn?: boolean;
   tools?: ToolDefinition[];
   toolChoice?: "auto" | "none";
   structured?: boolean;
@@ -95,6 +96,7 @@ export interface WorkersAiRunOptions {
 }
 
 export interface WorkersAiCompletionResult {
+  partial?: boolean;
   text: string;
   input: number | null;
   output: number | null;
@@ -772,6 +774,7 @@ async function runSingleWorkersAiHop(params: {
   tools?: ToolDefinition[];
   toolChoice?: "auto" | "none";
   enableThinking: boolean;
+  actionTurn?: boolean;
   reasoningEffort?: "low" | "medium" | "xhigh";
 }): Promise<SingleHopResult> {
   params.signal.throwIfAborted();
@@ -791,7 +794,7 @@ async function runSingleWorkersAiHop(params: {
 
   const payload: Record<string, unknown> = {
     messages: params.messages,
-    stream: true,
+    stream: !params.actionTurn,
     max_completion_tokens: params.maxTokens,
     chat_template_kwargs: {
       enable_thinking: params.enableThinking,
@@ -1179,7 +1182,7 @@ export async function runWorkersAiCompletion(
 
   const enableTools = Boolean(options?.tools?.length) && !options?.structured;
   const maxContinuations =
-    options?.allowContinuation === false || options?.structured
+    options?.allowContinuation === false || options?.structured || options?.actionTurn
       ? 0
       : Math.max(0, Math.min(WORKERS_AI_MAX_CONTINUATIONS, options?.maxContinuations ?? WORKERS_AI_MAX_CONTINUATIONS));
 
@@ -1260,6 +1263,7 @@ export async function runWorkersAiCompletion(
       tools: options?.tools,
       toolChoice: options?.toolChoice,
       enableThinking: options?.enableThinking ?? false,
+      actionTurn: options?.actionTurn,
       reasoningEffort: options?.reasoningEffort,
     });
 
@@ -1322,13 +1326,14 @@ export async function runWorkersAiCompletion(
     ];
   }
 
-  if (stillTruncated) {
+  const partial = Boolean(options?.actionTurn && stillTruncated && totalText.trim());
+  if (stillTruncated && !partial) {
     throw new Problem(
       502,
       "The model stopped before completing the response within the free output budget. Request a smaller or sequential change.",
     );
   }
-  if (!finishedCleanly || (!totalText.trim() && finalToolCalls.length === 0)) {
+  if ((!finishedCleanly && !partial) || (!totalText.trim() && finalToolCalls.length === 0)) {
     throw new Problem(502, "Incomplete response from Workers AI. Retry shortly.");
   }
 
@@ -1347,6 +1352,7 @@ export async function runWorkersAiCompletion(
 
   return {
     text: totalText,
+    ...(partial ? { partial: true } : {}),
     input: totalInput,
     output: totalOutput,
     ...(finalToolCalls.length ? { toolCalls: finalToolCalls } : {}),

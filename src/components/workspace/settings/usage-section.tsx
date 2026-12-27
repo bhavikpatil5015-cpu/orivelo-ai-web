@@ -20,8 +20,8 @@ export function UsageSection({ usage }: { usage: string }) {
         <div className="settings-row-info">
           <strong>Billing policy</strong>
           <span>
-            Kado Managed Free mode is active. Inference runs strictly through the
-            server-configured Kado provider.
+            Qwen free-tier mode is active. Inference runs strictly through the
+            Cloudflare AI binding.
           </span>
         </div>
         <span className="pill">Free-only</span>

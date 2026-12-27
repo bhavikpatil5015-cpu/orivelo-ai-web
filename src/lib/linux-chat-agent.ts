@@ -340,6 +340,17 @@ export async function runLinuxChatAgent(
     options.signal.throwIfAborted();
     emit(iter === 0 ? "Planning implementation" : `Agent step ${iter + 1}`);
 
+    // Retain the original request and recent tool feedback without growing past the
+    // API request-body and free context limits. Earlier files remain in the workspace.
+    const requestMessages = [messages[0]];
+    let budget = 36_000 - new TextEncoder().encode(JSON.stringify(messages[0])).length;
+    for (let i = messages.length - 1; i > 0 && budget > 0; i--) {
+      const item = messages[i];
+      const cost = new TextEncoder().encode(JSON.stringify(item)).length;
+      if (cost > budget) break;
+      requestMessages.splice(1, 0, item);
+      budget -= cost;
+    }
     const turnSignal = AbortSignal.any([options.signal, AbortSignal.timeout(120_000)]);
     let turn: {
       ok: boolean;
@@ -361,7 +372,7 @@ export async function runLinuxChatAgent(
           runtimeTarget: "linux",
           sessionId: options.sessionId,
           prompt: options.prompt,
-          messages,
+          messages: requestMessages,
           timezone:
             typeof Intl !== "undefined"
               ? Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -398,7 +409,7 @@ export async function runLinuxChatAgent(
       messages.push({ role: "assistant", content: turn.text ?? "" });
       messages.push({
         role: "user",
-        content: `Invalid <orivelo_action> block(s): ${actionErrors.join("; ")}. Re-emit valid JSON matching the Linux tool schema.`,
+        content: `Invalid <orivelo_action> block(s): ${actionErrors.join("; ")}. Emit exactly one smaller complete action, with valid JSON matching the Linux tool schema.`,
       });
       continue;
     }

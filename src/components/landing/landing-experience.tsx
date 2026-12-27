@@ -322,7 +322,7 @@ export function LandingExperience() {
               <div>
                 <h3>Terms &amp; AI Provider</h3>
                 <p>
-                  {BRAND.name} Web is powered solely by Kado (free-only routing)
+                  {BRAND.name} Web is powered solely by Qwen (free-only routing)
                   with browser-local IDE execution, QuickJS WebAssembly, and
                   row-level-secured persistence. Review AI output independently
                   and never upload secrets. <Link href="/terms">Terms of Service</Link>{" "}

@@ -30,7 +30,7 @@ export default function LicensesPage() {
               Row-Level Security, and private attachment storage.
             </li>
             <li>
-              <strong>Kado:</strong> Sole AI inference provider.
+              <strong>Cloudflare Workers AI:</strong> Sole AI inference provider.
             </li>
             <li>
               <strong>Tavily (optional, server-configured):</strong> Read-only web

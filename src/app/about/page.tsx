@@ -48,7 +48,7 @@ export default function AboutPage() {
               browser-local by default with checkpoints, diffs, and ZIP export.
             </li>
             <li>
-              <strong>One AI provider, clearly routed:</strong> Kado is the sole
+              <strong>One AI provider, clearly routed:</strong> Qwen via Cloudflare Workers AI is the sole
               AI provider, routed deterministically by the Orivelo Route Engine
               with strict free-only enforcement.
             </li>
