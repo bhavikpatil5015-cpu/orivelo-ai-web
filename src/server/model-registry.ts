@@ -1,19 +1,27 @@
 /**
- * Orivelo AI — Kado Model Registry
+ * Orivelo AI — Verified Free Model Registry (Kado + Cloudflare Workers AI)
  *
- * Returns only verified models supported by the configured Kado provider.
+ * Returns only verified free models supported by configured server providers
+ * (existing Cloudflare Workers AI binding `AI` and preserved `KADO_API_KEY`).
  * No OpenRouter or third-party model discovery endpoints are called.
  */
 
 import {
-  KADO_MODELS,
+  ORIVELO_MODELS,
   isVerifiedFreeModel,
   type ModelOption,
 } from "../lib/models.ts";
 import { runtime } from "./providers.ts";
+import { isWorkersAiAvailable, workersAiQuota } from "./workers-ai.ts";
+
+export type ModelRegistrySource =
+  | "kado-provider"
+  | "workers-ai-binding"
+  | "hybrid-free"
+  | "unconfigured";
 
 export interface DiscoveryResult {
-  source: "kado-provider" | "unconfigured";
+  source: ModelRegistrySource;
   fetchedAt: string;
   models: ModelOption[];
 }
@@ -74,19 +82,39 @@ export async function discoverModels(
   } catch {
     kadoConfigured = false;
   }
+  const workersAiConfigured = await isWorkersAiAvailable();
+  const workersAiExhausted =
+    workersAiConfigured && freeOnly && workersAiQuota.snapshot({ freeOnly }).exhausted;
 
-  const models = KADO_MODELS.filter(
+  const models = ORIVELO_MODELS.filter(
     (m) =>
       m.status === "available" &&
       !isModelInvalidated(m.id, now) &&
       (!freeOnly || isVerifiedFreeModel(m)),
-  ).map((m) => ({
-    ...m,
-    status: kadoConfigured ? ("available" as const) : ("unavailable" as const),
-  }));
+  ).map((m) => {
+    const isAvailable =
+      m.provider === "kado"
+        ? kadoConfigured
+        : m.provider === "cloudflare-workers-ai"
+          ? workersAiConfigured && !workersAiExhausted
+          : false;
+    return {
+      ...m,
+      status: isAvailable ? ("available" as const) : ("unavailable" as const),
+    };
+  });
+
+  const source: ModelRegistrySource =
+    workersAiConfigured && kadoConfigured
+      ? "hybrid-free"
+      : workersAiConfigured
+        ? "workers-ai-binding"
+        : kadoConfigured
+          ? "kado-provider"
+          : "unconfigured";
 
   const result: DiscoveryResult = {
-    source: kadoConfigured ? "kado-provider" : "unconfigured",
+    source,
     fetchedAt: new Date(now).toISOString(),
     models,
   };

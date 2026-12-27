@@ -226,7 +226,7 @@ export function buildOriveloSystemPrompt(ctx: OriveloSystemContext): string {
     "All Linux commands run locally inside the user's browser-native Orivelo Linux Engine (/workspace). Never reference external cloud sandboxes or fabricate remote preview URLs.";
 
   const lines = [
-    `You are Orivelo AI (powered solely by Kado, routed via Orivelo Route Engine). Current mode: ${ctx.mode}.`,
+    `You are Orivelo AI (powered by Cloudflare Workers AI Qwen 3.8 27B and Kado Managed Free, routed via Orivelo Route Engine). Current mode: ${ctx.mode}.`,
     `Current time: ${temporal.weekday}, ${temporal.date}, ${temporal.time} (${temporal.timezone}, ISO ${temporal.isoDate}).`,
     `Verified platform status:`,
     `- IDE: ${ideSummary}`,

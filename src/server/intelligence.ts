@@ -20,8 +20,17 @@ export type Turn = {
   tool_call_id?: string;
   tool_calls?: ToolCallRecord[];
 };
+import {
+  DEFAULT_WORKERS_AI_MODEL,
+  isWorkersAiModelId,
+} from "../lib/models.ts";
 import { runtime, providerCapabilities, resolveModel, isFreeOnlyMode } from "./providers.ts";
 import { getCachedModelsSnapshot } from "./model-registry.ts";
+import {
+  isWorkersAiAvailable,
+  runWorkersAiCompletion,
+  type AdaptiveBudgetTask,
+} from "./workers-ai.ts";
 export { runtime };
 // Stable, pseudonymous and scoped to Orivelo AI Web. Never send raw email,
 // name, IP address, or a browser-supplied end-user identifier.
@@ -116,13 +125,72 @@ export async function complete(
   options?: {
     tools?: ToolDefinition[];
     toolChoice?: "auto" | "none";
+    taskCategory?: AdaptiveBudgetTask;
+    enableThinking?: boolean;
+    reasoningEffort?: "low" | "medium" | "xhigh";
+    allowContinuation?: boolean;
   },
 ) {
-  const { url, token, kado } = runtime();
+  const freeOnly = isFreeOnlyMode();
+  const cleanRequested = requestedModel?.trim();
+  if (cleanRequested && isWorkersAiModelId(cleanRequested)) {
+    const out = await runWorkersAiCompletion(
+      cleanRequested,
+      messages,
+      signal,
+      delta,
+      {
+        tools: options?.tools,
+        toolChoice: options?.toolChoice,
+        structured,
+        taskCategory: options?.taskCategory,
+        enableThinking: options?.enableThinking,
+        reasoningEffort: options?.reasoningEffort,
+        allowContinuation: options?.allowContinuation,
+        freeOnly,
+      },
+    );
+    return out.toolCalls?.length
+      ? { text: out.text, input: out.input, output: out.output, toolCalls: out.toolCalls }
+      : { text: out.text, input: out.input, output: out.output };
+  }
+
+  let activeRuntime: ReturnType<typeof runtime>;
+  try {
+    activeRuntime = runtime();
+  } catch (err) {
+    // No Kado/legacy key configured: allow zero-key fallback to existing Workers AI binding.
+    if (!cleanRequested && (await isWorkersAiAvailable())) {
+      const out = await runWorkersAiCompletion(
+        DEFAULT_WORKERS_AI_MODEL,
+        messages,
+        signal,
+        delta,
+        {
+          tools: options?.tools,
+          toolChoice: options?.toolChoice,
+          structured,
+          taskCategory: options?.taskCategory,
+          enableThinking: options?.enableThinking,
+          reasoningEffort: options?.reasoningEffort,
+          allowContinuation: options?.allowContinuation,
+          freeOnly,
+        },
+      );
+      return out.toolCalls?.length
+        ? { text: out.text, input: out.input, output: out.output, toolCalls: out.toolCalls }
+        : { text: out.text, input: out.input, output: out.output };
+    }
+    throw err;
+  }
+
+  const { url, token, kado } = activeRuntime;
   const cachedCatalog = kado
-    ? getCachedModelsSnapshot(isFreeOnlyMode())?.models
+    ? getCachedModelsSnapshot(freeOnly)?.models
     : undefined;
-  const model = resolveModel(requestedModel, cachedCatalog);
+  const model = resolveModel(requestedModel, cachedCatalog, {
+    workersAiConfigured: false,
+  });
   const provider = kado ? "kado" : "legacy";
   signal = AbortSignal.any([signal, AbortSignal.timeout(60000)]);
   signal.throwIfAborted();

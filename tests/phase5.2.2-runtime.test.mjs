@@ -12,11 +12,9 @@ import {
   createEventDeduplicator,
   nextReconnectDelayMs,
 } from "../src/lib/sse.ts";
-import {
-  parseToolArgumentsSafely,
-  selectFreeFallbackModel,
-} from "../src/server/cline-bridge.ts";
 import { isFreeModelId } from "../src/lib/models.ts";
+import { selectNextCompatibleModel } from "../src/server/route-engine.ts";
+import { classifyPrompt } from "../src/lib/route-engine.ts";
 
 const TEST_FREE_CATALOG = [
   {
@@ -46,7 +44,6 @@ const TEST_FREE_CATALOG = [
     status: "available",
   },
 ];
-import { runClineAgentTurn } from "../src/lib/engine/cline-runtime.ts";
 import {
   PYODIDE_CDN_BASE,
   PYODIDE_VERSION,
@@ -173,75 +170,17 @@ test("Phase 5.2.2: SSE deduplicator & backoff helper", () => {
   assert.equal(d3, 2500);
 });
 
-test("Phase 5.2.2: Cline bridge malformed tool JSON & free-only fallback", () => {
-  assert.equal(parseToolArgumentsSafely("").ok, true);
-  assert.deepEqual(parseToolArgumentsSafely('{"path":"index.html"}'), {
-    ok: true,
-    input: { path: "index.html" },
-  });
-  assert.equal(parseToolArgumentsSafely("{broken").ok, false);
-  assert.equal(parseToolArgumentsSafely("[]").ok, false);
-
+test("Phase 5.2.2: Route Engine free-only fallback selects distinct compatible model", () => {
   const primary = TEST_FREE_CATALOG[0].id;
-  const fallback = selectFreeFallbackModel(primary, true, TEST_FREE_CATALOG);
+  const fallback = selectNextCompatibleModel(
+    TEST_FREE_CATALOG,
+    classifyPrompt({ prompt: "Fix bug and update code" }),
+    new Set([primary]),
+    true,
+  );
   assert.ok(fallback);
-  assert.notEqual(fallback, primary);
-  assert.equal(isFreeModelId(fallback), true);
-});
-
-test("Phase 5.2.2: @cline/agents executes runScript tool and emits validation/error events", async () => {
-  let step = 0;
-  const model = {
-    async *stream() {
-      step += 1;
-      if (step === 1) {
-        yield {
-          type: "tool-call-delta",
-          index: 0,
-          toolCallId: "exec_1",
-          toolName: "execute_script",
-          input: { path: "app.js" },
-        };
-        yield { type: "finish", reason: "tool-calls" };
-        return;
-      }
-      if (step === 2) {
-        yield {
-          type: "tool-call-delta",
-          index: 0,
-          toolCallId: "exec_2",
-          toolName: "execute_script",
-          input: { path: "broken.js" },
-        };
-        yield { type: "finish", reason: "tool-calls" };
-        return;
-      }
-      yield { type: "text-delta", text: "Checked scripts." };
-      yield { type: "finish", reason: "stop" };
-    },
-  };
-
-  const out = await runClineAgentTurn({
-    userId: "user-1",
-    prompt: "Run app.js and broken.js",
-    model,
-    executor: {
-      listFiles: async () => ["app.js", "broken.js"],
-      readFile: async () => "console.log('hi')",
-      createFile: async () => "ok",
-      patchFile: async () => "ok",
-      searchCode: async () => "",
-      runScript: async (path) => {
-        if (path === "broken.js") throw Error("ReferenceError: x is not defined");
-        return "stdout: ok";
-      },
-    },
-  });
-
-  assert.equal(out.text, "Checked scripts.");
-  assert.ok(out.events.some((e) => e.type === "validation_started"));
-  assert.ok(out.events.some((e) => e.type === "error_detected"));
-  assert.ok(out.events.some((e) => e.type === "task_completed"));
+  assert.notEqual(fallback.id, primary);
+  assert.equal(isFreeModelId(fallback.id), true);
 });
 
 test("Phase 5.2.2: Pyodide runner stays pinned, lazy, and honest in Node", () => {

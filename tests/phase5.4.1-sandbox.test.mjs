@@ -4,7 +4,6 @@ import { SandboxFilesystem } from "../src/lib/sandbox/filesystem.ts";
 import { SandboxEngine } from "../src/lib/sandbox/engine.ts";
 import { buildLivePreview, preview } from "../src/lib/preview.ts";
 import { globalToolBridge } from "../src/server/tool-bridge.ts";
-import { runClineAgentTurn } from "../src/lib/engine/cline-runtime.ts";
 import { SANDBOX_TOOL_NAMES } from "../src/lib/sandbox/types.ts";
 import { classifyPrompt } from "../src/lib/route-engine.ts";
 import {
@@ -306,119 +305,42 @@ test("Phase 5.4.1 — ServerToolBridge enforces session auth, tool match, dedupe
   assert.match(dup.message, /Duplicate/i);
 });
 
-test("Phase 5.4.1 — Fixture-based Cline loop creates, validates, repairs, and previews a working calculator project", async () => {
-  // Explicitly a fixture-driven test (NOT live OpenRouter inference).
-  const engine = new SandboxEngine({ userId: "user-fixture-cline" });
-  await engine.initialize();
-  const sessionId = crypto.randomUUID();
-  let turn = 0;
-
-  const fixtureModel = {
-    async *stream() {
-      turn += 1;
-      if (turn === 1) {
-        yield {
-          type: "tool-call-delta",
-          index: 0,
-          toolCallId: "t1",
-          toolName: "create_project",
-          input: { name: "Fixture Calc", template: "web" },
-        };
-        yield { type: "finish", reason: "tool-calls" };
-        return;
-      }
-      if (turn === 2) {
-        yield {
-          type: "tool-call-delta",
-          index: 0,
-          toolCallId: "t2",
-          toolName: "write_file",
-          input: {
-            path: "app.js",
-            content: "function calc(a, b) { return a + b; // missing brace",
-          },
-        };
-        yield { type: "finish", reason: "tool-calls" };
-        return;
-      }
-      if (turn === 3) {
-        yield {
-          type: "tool-call-delta",
-          index: 0,
-          toolCallId: "t3",
-          toolName: "validate_project",
-          input: {},
-        };
-        yield { type: "finish", reason: "tool-calls" };
-        return;
-      }
-      if (turn === 4) {
-        yield {
-          type: "tool-call-delta",
-          index: 0,
-          toolCallId: "t4",
-          toolName: "patch_file",
-          input: {
-            path: "app.js",
-            before: "// missing brace",
-            content: "}",
-          },
-        };
-        yield { type: "finish", reason: "tool-calls" };
-        return;
-      }
-      if (turn === 5) {
-        yield {
-          type: "tool-call-delta",
-          index: 0,
-          toolCallId: "t5",
-          toolName: "preview_project",
-          input: {},
-        };
-        yield { type: "finish", reason: "tool-calls" };
-        return;
-      }
-      yield { type: "text-delta", text: "Created and validated Fixture Calc." };
-      yield { type: "finish", reason: "stop" };
-    },
-  };
-
-  const callTool = async (tool, input) => {
-    const res = await engine.executeTool({
-      callId: `${tool}_${Math.random().toString(36).slice(2, 7)}`,
-      sessionId,
-      tool,
-      input,
-    });
-    return res.ok ? res.output : `ERROR: ${res.error}`;
-  };
-
-  const out = await runClineAgentTurn({
-    userId: "user-fixture-cline",
-    prompt: "Build a working calculator",
-    model: fixtureModel,
-    approvedWrites: true,
-    sessionId,
-    executor: {
-      createProject: (name, template) => callTool("create_project", { name, template }),
-      listFiles: async () => JSON.parse(await callTool("list_files", {})),
-      readFile: (path) => callTool("read_file", { path }),
-      createFile: (path, content) => callTool("create_file", { path, content }),
-      writeFile: (path, content) => callTool("write_file", { path, content }),
-      patchFile: (path, before, content) => callTool("patch_file", { path, before, content }),
-      searchCode: (query) => callTool("search_code", { query }),
-      compileProject: () => callTool("compile_project", {}),
-      previewProject: () => callTool("preview_project", {}),
-      validateProject: () => callTool("validate_project", {}),
-      createCheckpoint: (label) => callTool("create_checkpoint", { label }),
-      rollbackCheckpoint: (checkpointId) => callTool("rollback_checkpoint", { checkpointId }),
-    },
-  });
-
-  assert.match(out.text, /Fixture Calc/);
-  assert.equal(engine.compileProject().ok, true);
-  assert.ok(engine.getLastPreview()?.html.includes("Fixture Calc"));
-  engine.dispose();
+test("Phase 5.4.1 — Orivelo SandboxEngine creates, validates, repairs, and previews a working calculator project", async () => {
+  const engine = new SandboxEngine({ userId: "user-fixture-orivelo" });
+  try {
+    await engine.initialize();
+    const sessionId = crypto.randomUUID();
+    const callTool = async (tool, input) =>
+      engine.executeTool({
+        callId: `${tool}_${Math.random().toString(36).slice(2, 7)}`,
+        sessionId,
+        tool,
+        input,
+      });
+    assert.equal((await callTool("create_project", { name: "Fixture Calc", template: "web" })).ok, true);
+    assert.equal(
+      (await callTool("write_file", {
+        path: "app.js",
+        content: "function calc(a, b) { return a + b; // missing brace",
+      })).ok,
+      true,
+    );
+    const invalidCheck = await callTool("validate_project", {});
+    assert.equal(invalidCheck.ok, false);
+    assert.equal(
+      (await callTool("patch_file", {
+        path: "app.js",
+        before: "// missing brace",
+        content: "}",
+      })).ok,
+      true,
+    );
+    assert.equal((await callTool("preview_project", {})).ok, true);
+    assert.equal(engine.compileProject().ok, true);
+    assert.ok(engine.getLastPreview()?.html.includes("Fixture Calc"));
+  } finally {
+    engine.dispose();
+  }
 });
 
 test("P0 Hotfix — Route classifies calculator and app prompts as Agent while keeping chat/questions in Assistant", () => {

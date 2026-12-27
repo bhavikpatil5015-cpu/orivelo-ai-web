@@ -6,8 +6,10 @@
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "keep_vars": true,
   "browser": { "binding": "ORIVELO_BROWSER" },
+  "ai": { "binding": "AI" },
   "previews": {
-    "browser": { "binding": "ORIVELO_BROWSER" }
+    "browser": { "binding": "ORIVELO_BROWSER" },
+    "ai": { "binding": "AI" }
   },
   "assets": {
     "directory": ".open-next/assets",

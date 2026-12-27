@@ -22,7 +22,7 @@ import {
 } from "./session-manager.ts";
 import { nextReconnectDelayMs } from "../sse.ts";
 
-export type RuntimeEngineKind = "orivelo" | "cline";
+export type RuntimeEngineKind = "orivelo";
 
 export interface UnifiedRuntimeSnapshot {
   sessionId: string;
@@ -368,7 +368,7 @@ export class UnifiedRuntimeController {
       return {
         sessionId: parsed.sessionId,
         userId: parsed.userId,
-        engine: parsed.engine === "cline" ? "cline" : "orivelo",
+        engine: "orivelo",
         state: parsed.state ?? "idle",
         lastSeq: typeof parsed.lastSeq === "number" ? parsed.lastSeq : 0,
         lastHeartbeatAt:

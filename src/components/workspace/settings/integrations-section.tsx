@@ -3,22 +3,34 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, RefreshCw, Terminal, Globe } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import {
-  readClineEnabled,
-  writeClineEnabled,
-  selectActiveAgentEngine,
-  CLINE_TARGET_SDK_VERSION,
-} from "@/lib/engine/cline-adapter";
 
 interface IntegrationStatus {
-  cline: {
-    sdkTargetVersion: string;
-    license: string;
-    installedInWorkerBundle: boolean;
-    supportedNodeEngine: string;
-    fallbackEngine: string;
-    reason: string;
-    tools: { name: string; requiresApproval: boolean }[];
+  agentEngine?: {
+    id: string;
+    label: string;
+    status: string;
+    tools: string[];
+    note: string;
+  };
+  workersAi?: {
+    configured: boolean;
+    binding: string;
+    model: string;
+    freeOnly: boolean;
+    requiresExternalKey: boolean;
+    quota?: {
+      usedNeurons: number;
+      maxDailyNeurons: number;
+      remainingNeurons: number;
+      exhausted: boolean;
+    };
+    accountQuota?: {
+      verified: boolean;
+      usedNeurons: number;
+      maxDailyNeurons: number;
+      remainingNeurons: number;
+      source: string;
+    } | null;
   };
   kado: {
     configured: boolean;
@@ -39,14 +51,13 @@ interface IntegrationStatus {
   };
 }
 
-export function IntegrationsSection({ userId }: { userId: string }) {
-  const [clineEnabled, setClineEnabled] = useState(() => readClineEnabled(userId));
+export function IntegrationsSection({ userId: _userId }: { userId: string }) {
+  void _userId;
   const [status, setStatus] = useState<IntegrationStatus | null>(null);
-  const [testingCline, setTestingCline] = useState(false);
+  const [testingWorkersAi, setTestingWorkersAi] = useState(false);
   const [testingKado, setTestingKado] = useState(false);
-  const [clineTestMsg, setClineTestMsg] = useState("");
+  const [workersAiTestMsg, setWorkersAiTestMsg] = useState("");
   const [kadoTestMsg, setKadoTestMsg] = useState("");
-  const [clineAdvanced, setClineAdvanced] = useState(false);
   const [kadoAdvanced, setKadoAdvanced] = useState(false);
 
   useEffect(() => {
@@ -54,7 +65,7 @@ export function IntegrationsSection({ userId }: { userId: string }) {
     fetch("/api/integrations", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (active && data?.cline && data?.kado) setStatus(data);
+        if (active && data?.kado) setStatus(data);
       })
       .catch(() => {
         /* Leave honest unavailable state */
@@ -64,35 +75,30 @@ export function IntegrationsSection({ userId }: { userId: string }) {
     };
   }, []);
 
-  const engine = selectActiveAgentEngine({
-    clineEnabled,
-    clineRuntimeReady: Boolean(status?.cline.installedInWorkerBundle),
-  });
-
-  function toggleCline() {
-    const next = !clineEnabled;
-    setClineEnabled(next);
-    writeClineEnabled(userId, next);
-    setClineTestMsg("");
-  }
-
-  async function testCline() {
-    setTestingCline(true);
-    setClineTestMsg("");
+  async function testWorkersAi() {
+    setTestingWorkersAi(true);
+    setWorkersAiTestMsg("");
     try {
       const res = await fetch("/api/integrations?check=1", { cache: "no-store" });
-      if (!res.ok) throw Error("Status check failed");
+      if (!res.ok) throw Error("Check failed");
       const data = (await res.json()) as IntegrationStatus;
       setStatus(data);
-      setClineTestMsg(
-        data.cline.installedInWorkerBundle
-          ? `Connected: @cline/agents ${data.cline.sdkTargetVersion}`
-          : `Unavailable in Worker bundle — falling back to Orivelo native engine.`,
-      );
+      const w = data.workersAi;
+      if (!w?.configured) {
+        setWorkersAiTestMsg("Workers AI binding (AI) is not available in this environment.");
+      } else if (w.accountQuota && !w.accountQuota.verified) {
+        setWorkersAiTestMsg("Binding active, but account-wide quota check failed (fail-closed enabled).");
+      } else if (w.accountQuota) {
+        setWorkersAiTestMsg(
+          `Bound: ${w.model} · ${w.accountQuota.usedNeurons}/${w.accountQuota.maxDailyNeurons} neurons today (${w.accountQuota.source}).`,
+        );
+      } else {
+        setWorkersAiTestMsg(`Bound: ${w.model}.`);
+      }
     } catch {
-      setClineTestMsg("Unable to verify runtime status.");
+      setWorkersAiTestMsg("Unable to reach Workers AI status check.");
     } finally {
-      setTestingCline(false);
+      setTestingWorkersAi(false);
     }
   }
 
@@ -117,132 +123,96 @@ export function IntegrationsSection({ userId }: { userId: string }) {
     }
   }
 
+  const displayedQuota = status?.workersAi?.accountQuota?.verified
+    ? status.workersAi.accountQuota
+    : status?.workersAi?.quota;
+
   return (
     <div className="settings-section" style={{ gap: 18 }}>
       <div>
         <h3>Integrations</h3>
         <p className="muted">
-          Manage agent runtime and model provider configuration.
+          Manage Orivelo Agent Engine and free-tier model providers.
         </p>
       </div>
 
-      {/* Card A — Cline Agent Runtime */}
+      {/* Card A — Orivelo Agent Engine */}
       <div className="card task-panel" style={{ display: "grid", gap: 0 }}>
         <div className="settings-row" style={{ borderTop: 0, paddingTop: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <Terminal size={17} aria-hidden="true" />
             <div className="settings-row-info">
-              <strong>Cline</strong>
-              <span>Agent runtime and development tools.</span>
+              <strong>{status?.agentEngine?.label ?? "Orivelo Agent Engine"}</strong>
+              <span>Native orchestration, validated structured actions, and browser Linux runtime.</span>
             </div>
           </div>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-            <span style={{ fontSize: 12, color: "var(--color-muted)" }}>
-              {clineEnabled ? "On" : "Off"}
-            </span>
-            <input
-              type="checkbox"
-              aria-label="Enable Cline agent runtime"
-              checked={clineEnabled}
-              onChange={toggleCline}
-              style={{ width: 16, height: 16, accentColor: "var(--color-ink)" }}
-            />
-          </label>
+          <span className="pill">Active</span>
         </div>
-
         <div className="settings-row">
           <div className="settings-row-info">
-            <strong>Runtime status</strong>
+            <strong>Tools ({status?.agentEngine?.tools.length ?? 10})</strong>
             <span>
-              {engine.status === "active"
-                ? `Active (@cline/agents ${engine.sdkVersion})`
-                : engine.status === "unavailable"
-                  ? "Unavailable in Worker bundle · Using Orivelo fallback"
-                  : "Disabled · Using Orivelo native Agent engine"}
+              {status?.agentEngine?.tools.join(", ") ||
+                "write_file, patch_file, delete_file, read_file, list_files, exec, install_deps, run_tests, start_dev_server, preview_url"}
             </span>
           </div>
+        </div>
+      </div>
+
+      {/* Card B — Cloudflare Workers AI */}
+      <div className="card task-panel" style={{ display: "grid", gap: 0 }}>
+        <div className="settings-row" style={{ borderTop: 0, paddingTop: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <Globe size={17} aria-hidden="true" />
+            <div className="settings-row-info">
+              <strong>Cloudflare Workers AI</strong>
+              <span>{status?.workersAi?.model ?? "@cf/qwen/qwen3.8-27b"} via existing AI binding.</span>
+            </div>
+          </div>
           <span className="pill">
-            {engine.status === "active"
-              ? "Active"
-              : engine.status === "unavailable"
-                ? "Fallback"
-                : "Disabled"}
+            {status?.workersAi?.configured
+              ? status.workersAi.quota?.exhausted
+                ? "Daily cap"
+                : "Bound"
+              : "Unavailable"}
           </span>
         </div>
 
         <div className="settings-row">
           <div className="settings-row-info">
-            <strong>SDK target</strong>
+            <strong>Free-only guard</strong>
             <span>
-              @cline/agents {status?.cline.sdkTargetVersion ?? CLINE_TARGET_SDK_VERSION} ({status?.cline.license ?? "Apache-2.0"}) · Requires Node {status?.cline.supportedNodeEngine ?? ">=22"}
+              {displayedQuota
+                ? `${displayedQuota.usedNeurons} / ${displayedQuota.maxDailyNeurons} estimated neurons today (resets 00:00 UTC). Fails closed if unverifiable.`
+                : "Account-wide UTC-daily neuron ceiling enforced (<= 10,000/day). Fails closed if unverifiable."}
             </span>
           </div>
           <Button
             variant="outline"
             size="sm"
-            disabled={testingCline}
-            onClick={() => void testCline()}
+            disabled={testingWorkersAi}
+            onClick={() => void testWorkersAi()}
           >
             <RefreshCw size={12} />
-            {testingCline ? "Checking…" : "Test"}
+            {testingWorkersAi ? "Checking…" : "Test"}
           </Button>
         </div>
 
-        {clineTestMsg && (
+        {workersAiTestMsg && (
           <p className="muted" style={{ fontSize: 12, margin: "8px 0 4px" }}>
-            {clineTestMsg}
+            {workersAiTestMsg}
           </p>
-        )}
-
-        <button
-          type="button"
-          className="settings-row"
-          style={{
-            background: "transparent",
-            borderLeft: 0,
-            borderRight: 0,
-            borderBottom: 0,
-            cursor: "pointer",
-            width: "100%",
-            textAlign: "left",
-          }}
-          aria-expanded={clineAdvanced}
-          onClick={() => setClineAdvanced((v) => !v)}
-        >
-          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--color-muted)" }}>
-            Advanced configuration
-          </span>
-          <ChevronDown
-            size={14}
-            style={{
-              color: "var(--color-muted)",
-              transform: clineAdvanced ? "rotate(180deg)" : "none",
-            }}
-          />
-        </button>
-
-        {clineAdvanced && (
-          <div style={{ paddingTop: 8, fontSize: 12, color: "var(--color-muted)", display: "grid", gap: 6 }}>
-            <p style={{ margin: 0 }}>{status?.cline.reason}</p>
-            <p style={{ margin: 0 }}>
-              Registered safe tools ({status?.cline.tools.length ?? 0}):{" "}
-              {status?.cline.tools.map((t) => t.name).join(", ") || "—"}
-            </p>
-            <p style={{ margin: 0 }}>
-              Unrestricted shell, Python, and host Node.js execution remain disabled.
-            </p>
-          </div>
         )}
       </div>
 
-      {/* Card B — Kado Model Provider */}
+      {/* Card C — Kado Model Provider */}
       <div className="card task-panel" style={{ display: "grid", gap: 0 }}>
         <div className="settings-row" style={{ borderTop: 0, paddingTop: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <Globe size={17} aria-hidden="true" />
             <div className="settings-row-info">
               <strong>Kado</strong>
-              <span>Sole active AI inference provider.</span>
+              <span>Preserved Kado Managed Free inference provider.</span>
             </div>
           </div>
           <span className="pill">
@@ -274,7 +244,7 @@ export function IntegrationsSection({ userId }: { userId: string }) {
           <div className="settings-row-info">
             <strong>Execution mode</strong>
             <span>
-              Streaming Kado Managed Free with validated structured-action Sandbox tools.
+              Preferred for general conversation and automatic free fallback for Workers AI.
             </span>
           </div>
           <span className="pill">Free-only</span>
@@ -330,9 +300,6 @@ export function IntegrationsSection({ userId }: { userId: string }) {
                 {status.kado.checks.nativeToolCalling}
               </p>
             )}
-            <p style={{ margin: 0 }}>
-              Cline and Sandbox share the authorized server Kado key — no duplicate key required.
-            </p>
           </div>
         )}
       </div>

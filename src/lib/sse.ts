@@ -34,7 +34,7 @@ export async function* events(
 export interface RuntimeSSEEvent {
   seq?: number;
   sessionId?: string;
-  engine?: "orivelo" | "cline";
+  engine?: "orivelo";
   event?: string;
   stage?: string;
   step?: number;

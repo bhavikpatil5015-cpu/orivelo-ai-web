@@ -1,7 +1,7 @@
 /**
  * Orivelo AI — Phase 5.4.1 Authoritative Persistent Filesystem
  *
- * Single source of truth for project files shared by Agent, Cline,
+ * Single source of truth for project files shared by Agent,
  * Code Studio, Live Preview, and browser execution runtimes.
  *
  * Persistence priority:

@@ -4,7 +4,7 @@
  * Centralized, zero-dependency, deterministic routing engine that analyzes
  * every prompt, classifies intent/complexity/requirements, filters strictly
  * for verified free models, ranks eligible models with task-aware weights,
- * selects the appropriate Assistant / Agent / Cline / Research pipeline,
+ * selects the appropriate Assistant / Agent / Research pipeline,
  * plans sequential multi-model stages when beneficial, and tracks bounded,
  * privacy-preserving operational performance telemetry.
  *
@@ -45,7 +45,6 @@ export type RoutePipeline = "assistant" | "agent";
 export type RouteExecutionEngine =
   | "assistant"
   | "research"
-  | "cline"
   | "native-agent";
 
 export type RouteWorkflowStage =
@@ -68,7 +67,6 @@ export interface RouteContextSignals {
   structuredOutput?: boolean;
   projectFileCount?: number;
   freeOnly?: boolean;
-  clineAvailable?: boolean;
 }
 
 export interface PromptClassification {
@@ -1156,10 +1154,7 @@ export function decideExecutionRoute(
   if (classification.requiresResearch) {
     executionEngine = "research";
   } else if (classification.pipeline === "agent") {
-    executionEngine =
-      signals.clineAvailable && classification.requiresTools && selectedModel?.capabilities.tools
-        ? "cline"
-        : "native-agent";
+    executionEngine = "native-agent";
   }
 
   const workflowStages =

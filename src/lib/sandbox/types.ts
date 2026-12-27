@@ -2,7 +2,7 @@
  * Orivelo AI — Phase 5.4.1 Unified Sandbox Execution Contract
  *
  * Shared, strictly typed contract used across:
- * - Server Route & Cline Agent runtime
+ * - Server Route & Orivelo Agent Engine
  * - Authenticated Server <-> Browser Tool Execution Bridge
  * - Sandbox Engine & Persistent Filesystem
  * - Code Studio & Live Preview Engine

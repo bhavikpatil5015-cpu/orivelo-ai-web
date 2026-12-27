@@ -1,9 +1,12 @@
 import { Problem } from "./security.ts";
 import {
   DEFAULT_KADO_MODEL,
+  DEFAULT_WORKERS_AI_MODEL,
+  isWorkersAiModelId,
   validateModelSelection,
   type ModelOption,
 } from "../lib/models.ts";
+import { getLastKnownWorkersAiAvailability } from "./workers-ai.ts";
 
 const KADO_ENDPOINT = "https://api.kado.so/v1/chat/completions";
 
@@ -50,16 +53,29 @@ export function runtime() {
 export function resolveModel(
   requestedModel?: string | null,
   catalog?: readonly ModelOption[],
+  options?: { workersAiConfigured?: boolean },
 ): string {
+  const clean = requestedModel?.trim();
+  const workersAiReady =
+    options?.workersAiConfigured ?? getLastKnownWorkersAiAvailability();
+  if (clean && isWorkersAiModelId(clean) && workersAiReady) {
+    const check = validateModelSelection(clean, isFreeOnlyMode(), catalog);
+    if (check.ok) return check.model;
+    return DEFAULT_WORKERS_AI_MODEL;
+  }
   const active = runtime();
   if (!active.kado) return active.model;
-  if (!requestedModel || !requestedModel.trim()) return active.model;
-  const check = validateModelSelection(requestedModel, active.freeOnly, catalog);
+  if (!clean) return active.model;
+  const check = validateModelSelection(clean, active.freeOnly, catalog);
   if (!check.ok) return active.model;
   return check.model;
 }
 
-export type ProviderId = "kado" | "legacy" | "coding-runtime";
+export type ProviderId =
+  | "cloudflare-workers-ai"
+  | "kado"
+  | "legacy"
+  | "coding-runtime";
 
 export interface ProviderDescriptor {
   contextLimit?: number;
@@ -75,9 +91,14 @@ export interface ProviderDescriptor {
 }
 
 /**
- * Provider registry preserving Kado Managed Free as the sole active provider.
+ * Provider registry exposing Cloudflare Workers AI (`@cf/qwen/qwen3.8-27b` via
+ * existing `AI` binding) alongside preserved Kado Managed Free.
  */
-export function providerCapabilities(): ProviderDescriptor[] {
+export function providerCapabilities(options?: {
+  workersAiConfigured?: boolean;
+}): ProviderDescriptor[] {
+  const activeWorkersAi =
+    options?.workersAiConfigured ?? getLastKnownWorkersAiAvailability();
   let activeKado = false;
   let activeLegacy = false;
   try {
@@ -85,10 +106,21 @@ export function providerCapabilities(): ProviderDescriptor[] {
     activeKado = active.kado;
     activeLegacy = !active.kado;
   } catch {
-    // No runtime configured; report honestly.
+    // No Kado/legacy runtime configured; report honestly.
   }
 
   return [
+    {
+      id: "cloudflare-workers-ai",
+      label: "Cloudflare Workers AI (Qwen 3.8 27B)",
+      contextLimit: 262144,
+      configured: activeWorkersAi,
+      supportsStreaming: true,
+      supportsAutonomousCoding: true,
+      supportsToolExecution: true,
+      requiresSafetyIdentifier: false,
+      note: "Uses the existing production Workers AI binding (AI) with zero external API keys. Enforces strict free-only 10,000 Neurons/day cap with Kado fallback.",
+    },
     {
       id: "kado",
       label: "Kado Managed Free",
@@ -98,7 +130,7 @@ export function providerCapabilities(): ProviderDescriptor[] {
       supportsAutonomousCoding: false,
       supportsToolExecution: false, // native tool calling not assumed; uses validated structured-action protocol
       requiresSafetyIdentifier: true,
-      note: "Sole active inference provider. Supports streaming responses and structured-action Sandbox execution with strict Zod validation. Web search remains disabled.",
+      note: "Preserved Kado Managed Free provider. Supports streaming responses and structured-action Sandbox execution with strict Zod validation. Web search remains disabled.",
     },
     {
       id: "legacy",
