@@ -1,7 +1,7 @@
 "use client";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useState } from "react";
-import { Menu, RefreshCw, WifiOff } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Menu, RefreshCw, WifiOff, X } from "lucide-react";
 import {
   initialState,
   type Conversation,
@@ -51,6 +51,16 @@ export function Workspace({
     update,
   } = useWorkspace(userId);
   const [mobile, setMobile] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const drawer = useRef<HTMLDivElement>(null);
+  const isChat = view === "assistant" || view === "agent";
+
+  const closeMenu = useCallback(() => {
+    setMobile(false);
+    requestAnimationFrame(() => {
+      if (menuButton.current?.getClientRects().length) menuButton.current.focus();
+    });
+  }, []);
   const chat = useConversations(
     state.conversations,
     current,
@@ -67,11 +77,13 @@ export function Workspace({
         discard("new:assistant");
         discard("new:agent");
       }
-      if (v !== "settings" && v !== "profile") setCurrentId(null);
+      if (fresh || ((v === "assistant" || v === "agent") && current?.mode !== v)) {
+        setCurrentId(null);
+      }
       setView(v);
-      setMobile(false);
+      if (mobile) closeMenu();
     },
-    [setCurrentId, setView, discard],
+    [current?.mode, setCurrentId, setView, discard, mobile, closeMenu],
   );
 
   const handleModeChange = useCallback(
@@ -80,6 +92,7 @@ export function Workspace({
         setCurrentId(null);
       }
       setView(nextMode);
+      setMobile(false);
     },
     [current, setCurrentId, setView],
   );
@@ -88,9 +101,9 @@ export function Workspace({
     (c: Conversation) => {
       setCurrentId(c.id);
       setView(c.mode);
-      setMobile(false);
+      if (mobile) closeMenu();
     },
-    [setCurrentId, setView],
+    [setCurrentId, setView, mobile, closeMenu],
   );
 
   const remove = useCallback(
@@ -130,32 +143,42 @@ export function Workspace({
 
   useEffect(() => {
     if (!mobile) return;
-    function escape(e: KeyboardEvent) {
-      if (e.key === "Escape") setMobile(false);
+    drawer.current?.querySelector<HTMLButtonElement>(".drawer-close")?.focus();
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMenu();
+      }
+      if (e.key !== "Tab" || !drawer.current) return;
+      const controls = [...drawer.current.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), a[href], input:not(:disabled)',
+      )].filter((el) => el.getClientRects().length > 0);
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last?.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first?.focus();
+      }
     }
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [mobile]);
-
-  useEffect(() => {
-    if (!mobile) return;
-    const marker = "orivelo-drawer";
-    if (window.history.state?.[marker]) return;
-    try {
-      window.history.pushState(
-        { ...(window.history.state ?? {}), [marker]: true },
-        "",
-        window.location.href,
-      );
-    } catch {
-      return;
+    const desktop = window.matchMedia("(min-width: 1025px)");
+    function onResize() {
+      if (desktop.matches) setMobile(false);
     }
     function onPopState() {
       setMobile(false);
     }
+    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, [mobile]);
+    desktop.addEventListener("change", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("popstate", onPopState);
+      desktop.removeEventListener("change", onResize);
+    };
+  }, [mobile, closeMenu]);
 
   const title =
     (view === "agent" || view === "assistant") && current?.title
@@ -167,32 +190,53 @@ export function Workspace({
         : names[view];
 
   return (
-    <div className="workspace">
+    <div className={`workspace ${isChat ? "workspace-chat" : "workspace-module"}`}>
       <div
         className={`overlay ${mobile ? "show" : ""}`}
-        onClick={() => setMobile(false)}
+        onClick={closeMenu}
+        aria-hidden="true"
       />
-      <div className={`workspace-nav-shell ${mobile ? "mobile-open" : ""}`}>
+      <div
+        className={`workspace-nav-shell ${mobile ? "mobile-open" : ""}`}
+        id="workspace-navigation"
+        ref={drawer}
+        role={mobile ? "dialog" : undefined}
+        aria-modal={mobile ? true : undefined}
+        aria-label={mobile ? "Workspace menu" : undefined}
+      >
+        <div className="drawer-header">
+          <strong>Orivelo AI</strong>
+          <button type="button" className="iconbtn drawer-close" aria-label="Close menu" onClick={closeMenu}>
+            <X size={18} />
+          </button>
+        </div>
+        <div className="workspace-nav-content">
         <NavRail
           view={view}
           navigate={navigate}
           avatarUrl={avatarUrl}
           name={state.name}
         />
-        <Sidebar
-          {...{ mobile, view, mode, state, update, navigate, choose, remove }}
-          onModeChange={handleModeChange}
-          currentId={current?.id ?? null}
-        />
+        {isChat && (
+          <Sidebar
+            {...{ mobile, view, mode, state, update, navigate, choose, remove }}
+            onModeChange={handleModeChange}
+            currentId={current?.id ?? null}
+          />
+        )}
+        </div>
       </div>
 
-      <div className="app-main">
+      <div className="app-main" inert={mobile}>
         <header className="app-top">
           <div className="app-top-left">
             <button
               type="button"
               className="iconbtn mobile-menu"
+              ref={menuButton}
               aria-label="Open menu"
+              aria-expanded={mobile}
+              aria-controls="workspace-navigation"
               onClick={() => setMobile(true)}
             >
               <Menu size={18} />
