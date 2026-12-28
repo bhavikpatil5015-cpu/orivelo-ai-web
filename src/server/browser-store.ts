@@ -18,6 +18,7 @@ import type {
   BrowserTabInfo,
   BrowserTaskStatus,
 } from "../lib/browser.ts";
+import { redactSensitiveUrl } from "./browser-security.ts";
 import { Problem } from "./security.ts";
 
 export interface PersistedBrowserSession {
@@ -79,11 +80,24 @@ const MEM_USAGE = new Map<string, { usedMs: number; sessionCount: number }>();
 const MISSING_TABLE_COOLDOWN_MS = 5 * 60_000;
 let supabaseUnavailableUntil = 0;
 
+// Test-only hook for simulating Supabase DB errors to prove fail-closed behavior.
+let dbOverrideForTests:
+  | {
+      rpc: (name: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: { code?: string; message?: string } | null }>;
+      from?: (table: string) => unknown;
+    }
+  | null = null;
+
+export function setBrowserStoreDbOverrideForTests(override: typeof dbOverrideForTests) {
+  dbOverrideForTests = override;
+}
+
 export function resetBrowserStoreForTests() {
   MEM_SESSIONS.clear();
   MEM_TASKS.clear();
   MEM_USAGE.clear();
   supabaseUnavailableUntil = 0;
+  dbOverrideForTests = null;
 }
 
 function isMissingSchemaError(err: unknown): boolean {
@@ -101,6 +115,7 @@ function isMissingSchemaError(err: unknown): boolean {
 }
 
 function canUseSupabase(userId?: string): boolean {
+  if (dbOverrideForTests) return true;
   if (Date.now() < supabaseUnavailableUntil) return false;
   if (!process.env.SUPABASE_SECRET_KEY) return false;
   if (userId && !UUID_RE.test(userId)) return false;
@@ -108,6 +123,7 @@ function canUseSupabase(userId?: string): boolean {
 }
 
 async function getDb() {
+  if (dbOverrideForTests) return dbOverrideForTests as unknown as Awaited<ReturnType<(typeof import("./database.ts"))["database"]>>;
   const { database } = await import("./database.ts");
   return database();
 }
@@ -264,50 +280,144 @@ export async function loadBrowserSession(
 
 export async function saveBrowserTask(
   record: PersistedBrowserTask,
-): Promise<void> {
-  MEM_TASKS.set(record.taskId, record);
-  if (!canUseSupabase(record.userId)) return;
+): Promise<{
+  saved: boolean;
+  cancelRequested: boolean;
+  pauseRequested: boolean;
+  effectiveStatus: BrowserTaskStatus;
+}> {
+  const sanitizedUrl = record.currentUrl
+    ? redactSensitiveUrl(record.currentUrl).slice(0, 500)
+    : undefined;
+  const sanitizedCheckpoints = record.checkpoints.slice(-20).map((c) => ({
+    ...c,
+    url: redactSensitiveUrl(c.url).slice(0, 500),
+  }));
+  const sanitizedEvidence = record.evidence.slice(0, 8).map((e) => ({
+    ...e,
+    url: redactSensitiveUrl(e.url).slice(0, 500),
+    title: e.title.slice(0, 140),
+    excerpt: e.excerpt.slice(0, 1400),
+  }));
+
+  // Safe local merge: never let a stale writer overwrite cancel/consumed approvals.
+  const prev = MEM_TASKS.get(record.taskId);
+  if (prev && prev.userId !== record.userId) {
+    throw new Problem(403, "Access denied to another user's browser task.");
+  }
+  const mergedConsumed = [
+    ...new Set([
+      ...(prev?.consumedApprovalIds ?? []),
+      ...record.consumedApprovalIds,
+    ]),
+  ].slice(-24);
+  const effectiveCancel = Boolean(prev?.cancelRequested || record.cancelRequested);
+  const effectivePause = Boolean(
+    record.pauseRequested ||
+      (prev?.pauseRequested && record.status === "running" && record.step <= prev.step),
+  );
+  const effectiveStatus: BrowserTaskStatus = effectiveCancel
+    ? "cancelled"
+    : effectivePause && record.status === "running"
+      ? "paused"
+      : record.status;
+  const safePending =
+    effectiveCancel ||
+    (record.pendingApproval && mergedConsumed.includes(record.pendingApproval.id))
+      ? undefined
+      : record.pendingApproval;
+
+  const mergedLocal: PersistedBrowserTask = {
+    ...record,
+    currentUrl: sanitizedUrl,
+    checkpoints: sanitizedCheckpoints,
+    evidence: sanitizedEvidence,
+    consumedApprovalIds: mergedConsumed,
+    pendingApproval: safePending,
+    cancelRequested: effectiveCancel,
+    pauseRequested: effectivePause,
+    status: effectiveStatus,
+  };
+  MEM_TASKS.set(record.taskId, mergedLocal);
+
+  if (!canUseSupabase(record.userId)) {
+    return {
+      saved: true,
+      cancelRequested: effectiveCancel,
+      pauseRequested: effectivePause,
+      effectiveStatus,
+    };
+  }
   try {
     const db = await getDb();
-    const { error } = await db.from("browser_tasks").upsert(
-      {
-        task_id: record.taskId,
-        user_id: record.userId,
-        conversation_id: record.conversationId,
-        session_id: record.sessionId ?? null,
-        cf_session_id: record.cfSessionId ?? null,
-        goal: record.goal.slice(0, 2000),
-        plan: record.plan.slice(0, 8),
-        status: record.status,
-        step: record.step,
-        max_steps: record.maxSteps,
-        current_url: record.currentUrl?.slice(0, 500) ?? null,
-        current_title: record.currentTitle?.slice(0, 240) ?? null,
-        checkpoints: record.checkpoints.slice(-20),
-        evidence: record.evidence.slice(0, 8).map((e) => ({
-          ...e,
-          title: e.title.slice(0, 140),
-          excerpt: e.excerpt.slice(0, 1400),
-        })),
-        seen_signatures: record.seenSignatures.slice(-40),
-        pending_approval: record.pendingApproval ?? null,
-        consumed_approval_ids: record.consumedApprovalIds.slice(-24),
-        intervention: record.intervention ?? null,
-        summary: record.summary?.slice(0, 2000) ?? null,
-        pause_requested: record.pauseRequested,
-        cancel_requested: record.cancelRequested,
-        idempotency_key: record.idempotencyKey ?? null,
-        lease_owner: record.leaseOwner ?? null,
-        lease_expires_at: record.leaseExpiresAt ?? null,
-        duration_ms: Math.max(0, Math.round(record.durationMs)),
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "task_id" },
-    );
-    if (error) markSchemaMissingIfNeeded(error);
+    const { data, error } = await db.rpc("browser_save_checkpoint_safe", {
+      p_task_id: mergedLocal.taskId,
+      p_user_id: mergedLocal.userId,
+      p_conversation_id: mergedLocal.conversationId,
+      p_session_id: mergedLocal.sessionId ?? null,
+      p_cf_session_id: mergedLocal.cfSessionId ?? null,
+      p_goal: mergedLocal.goal.slice(0, 2000),
+      p_plan: mergedLocal.plan.slice(0, 8),
+      p_status: mergedLocal.status,
+      p_step: mergedLocal.step,
+      p_max_steps: mergedLocal.maxSteps,
+      p_current_url: mergedLocal.currentUrl ?? null,
+      p_current_title: mergedLocal.currentTitle?.slice(0, 240) ?? null,
+      p_checkpoints: mergedLocal.checkpoints,
+      p_evidence: mergedLocal.evidence,
+      p_seen_signatures: mergedLocal.seenSignatures.slice(-40),
+      p_pending_approval: mergedLocal.pendingApproval ?? null,
+      p_consumed_approval_ids: mergedLocal.consumedApprovalIds,
+      p_intervention: mergedLocal.intervention ?? null,
+      p_summary: mergedLocal.summary?.slice(0, 2000) ?? null,
+      p_pause_requested: mergedLocal.pauseRequested,
+      p_cancel_requested: mergedLocal.cancelRequested,
+      p_idempotency_key: mergedLocal.idempotencyKey ?? null,
+      p_duration_ms: Math.max(0, Math.round(mergedLocal.durationMs)),
+      p_lease_owner: mergedLocal.leaseOwner ?? null,
+    });
+    if (error) {
+      if (/browser_task_forbidden/i.test(error.message ?? "")) {
+        throw new Problem(403, "Access denied to another user's browser task.");
+      }
+      if (!markSchemaMissingIfNeeded(error)) {
+        return {
+          saved: false,
+          cancelRequested: effectiveCancel,
+          pauseRequested: effectivePause,
+          effectiveStatus,
+        };
+      }
+    } else if (Array.isArray(data) && data[0]) {
+      const row = data[0] as {
+        saved?: boolean;
+        effective_status?: BrowserTaskStatus;
+        cancel_requested?: boolean;
+        pause_requested?: boolean;
+      };
+      return {
+        saved: Boolean(row.saved),
+        cancelRequested: Boolean(row.cancel_requested),
+        pauseRequested: Boolean(row.pause_requested),
+        effectiveStatus: row.effective_status ?? effectiveStatus,
+      };
+    }
   } catch (err) {
+    if (err instanceof Problem) throw err;
     markSchemaMissingIfNeeded(err);
+    return {
+      saved: false,
+      cancelRequested: effectiveCancel,
+      pauseRequested: effectivePause,
+      effectiveStatus,
+    };
   }
+  return {
+    saved: true,
+    cancelRequested: effectiveCancel,
+    pauseRequested: effectivePause,
+    effectiveStatus,
+  };
 }
 
 export async function loadBrowserTask(
@@ -399,7 +509,15 @@ export async function claimBrowserTaskLease(
         if (/browser_task_forbidden/i.test(error.message ?? "")) {
           throw new Problem(403, "Access denied to another user's browser task.");
         }
-        markSchemaMissingIfNeeded(error);
+        // Fail closed on transient DB/network errors when Supabase persistence is active
+        // so two isolates cannot double-execute a task step without a verified lease.
+        if (!markSchemaMissingIfNeeded(error)) {
+          return {
+            acquired: false,
+            cancelRequested: false,
+            pauseRequested: false,
+          };
+        }
       } else if (Array.isArray(data) && data[0]) {
         const row = data[0] as {
           acquired?: boolean;
@@ -416,7 +534,13 @@ export async function claimBrowserTaskLease(
       }
     } catch (err) {
       if (err instanceof Problem) throw err;
-      markSchemaMissingIfNeeded(err);
+      if (!markSchemaMissingIfNeeded(err)) {
+        return {
+          acquired: false,
+          cancelRequested: false,
+          pauseRequested: false,
+        };
+      }
     }
   }
 
@@ -481,7 +605,11 @@ export async function consumeBrowserApproval(
         if (/browser_task_forbidden/i.test(error.message ?? "")) {
           throw new Problem(403, "Access denied to another user's browser task.");
         }
-        markSchemaMissingIfNeeded(error);
+        // Fail closed on DB/network errors so sensitive actions can NEVER replay
+        // via isolate-local fallback when Supabase state cannot be verified.
+        if (!markSchemaMissingIfNeeded(error)) {
+          return { consumed: false };
+        }
       } else if (Array.isArray(data) && data[0]) {
         const row = data[0] as { consumed?: boolean; action_json?: BrowserAction | null };
         return {
@@ -491,7 +619,9 @@ export async function consumeBrowserApproval(
       }
     } catch (err) {
       if (err instanceof Problem) throw err;
-      markSchemaMissingIfNeeded(err);
+      if (!markSchemaMissingIfNeeded(err)) {
+        return { consumed: false };
+      }
     }
   }
 

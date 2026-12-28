@@ -61,6 +61,16 @@ export const browserActionSchema = z.discriminatedUnion("type", [
     ref: z.string().trim().regex(/^e\d{1,3}$/).optional(),
     selector: z.string().trim().min(1).max(200).optional(),
     text: z.string().trim().min(1).max(120).optional(),
+    role: z.string().trim().min(1).max(40).optional(),
+    expectedOutcome: z.string().trim().max(160).optional(),
+  }),
+  z.object({
+    type: z.literal("click_at"),
+    x: z.number().finite().min(0).max(4096),
+    y: z.number().finite().min(0).max(4096),
+    normalized: z.boolean().optional(),
+    description: z.string().trim().max(120).optional(),
+    expectedOutcome: z.string().trim().max(160).optional(),
   }),
   z.object({
     type: z.literal("type"),
@@ -69,6 +79,7 @@ export const browserActionSchema = z.discriminatedUnion("type", [
     text: z.string().max(500),
     clear: z.boolean().optional(),
     submit: z.boolean().optional(),
+    expectedOutcome: z.string().trim().max(160).optional(),
   }),
   z.object({
     type: z.literal("scroll"),
@@ -116,7 +127,7 @@ export const browserActionSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("extract"),
-    scope: z.enum(["main", "page", "links", "forms"]).default("main"),
+    scope: z.enum(["main", "page", "links", "forms", "tables", "pagination"]).default("main"),
     maxChars: z.number().int().min(200).max(8_000).optional(),
   }),
   z.object({
@@ -135,6 +146,13 @@ export interface BrowserTabInfo {
   active: boolean;
 }
 
+export interface BrowserElementRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface BrowserElementRef {
   ref: string;
   tag: string;
@@ -146,7 +164,48 @@ export interface BrowserElementRef {
   disabled?: boolean;
   sensitive?: boolean;
   inViewport: boolean;
+  inShadowDom?: boolean;
+  frameIndex?: number;
+  rect?: BrowserElementRect;
   options?: Array<{ value: string; label: string }>;
+}
+
+export interface BrowserTableSummary {
+  caption?: string;
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+}
+
+export type BrowserPageType =
+  | "search"
+  | "article"
+  | "docs"
+  | "listing"
+  | "form"
+  | "dashboard"
+  | "auth"
+  | "consent"
+  | "error"
+  | "loading"
+  | "unknown";
+
+export interface BrowserPageIntelligence {
+  pageType: BrowserPageType;
+  language: string;
+  hasSearch: boolean;
+  hasPagination: boolean;
+  hasFilters: boolean;
+  hasTables: boolean;
+  hasDialogs: boolean;
+  hasConsentBanner: boolean;
+  hasCanvas: boolean;
+  isLoading: boolean;
+  errorBanner?: string;
+  landmarks: string[];
+  tableCount: number;
+  canvasCount: number;
+  frameCount: number;
 }
 
 export interface BrowserFormSummary {
@@ -182,15 +241,31 @@ export interface BrowserObservation {
   tabs: BrowserTabInfo[];
   scrollY: number;
   scrollHeight: number;
+  viewportWidth?: number;
   viewportHeight: number;
   visibleText: string;
   interactiveElements: BrowserElementRef[];
   accessibilityOutline: string[];
   forms: BrowserFormSummary[];
+  tables?: BrowserTableSummary[];
+  pageIntel?: BrowserPageIntelligence;
   status: "ready" | "auth_required" | "captcha_detected" | "mfa_required" | "error";
   screenshotBase64?: string;
   screenshotBytes?: number;
+  screenshotSuppressedReason?: string;
   observedAt: number;
+}
+
+export type BrowserActionStrategy = "ref" | "selector" | "semantic" | "coords" | "native";
+
+export interface BrowserStateDiff {
+  urlChanged: boolean;
+  titleChanged: boolean;
+  scrollChanged: boolean;
+  textDeltaChars: number;
+  elementCountDelta: number;
+  becameLoading: boolean;
+  summary: string;
 }
 
 export type BrowserActionStatus =
@@ -207,10 +282,13 @@ export interface BrowserActionResult {
   action: BrowserAction;
   status: BrowserActionStatus;
   verified: boolean;
+  strategyUsed?: BrowserActionStrategy;
+  elementIdentityVerified?: boolean;
   message: string;
   beforeUrl: string;
   afterUrl: string;
   stateChanged: boolean;
+  stateDiff?: BrowserStateDiff;
   extracted?: string;
   observation?: BrowserObservation;
   pendingApproval?: BrowserPendingApproval;
@@ -512,6 +590,22 @@ export function classifySensitiveAction(
     }
   }
 
+  if (action.type === "click_at") {
+    const desc = (action.description ?? "").trim();
+    if (desc && SENSITIVE_TEXT_RE.test(desc)) {
+      return {
+        sensitive: true,
+        reason: `Visual click "${desc.slice(0, 60)}" may trigger a sensitive or irreversible action.`,
+      };
+    }
+    if (observation && SENSITIVE_URL_RE.test(observation.url)) {
+      return {
+        sensitive: true,
+        reason: "Visual coordinate clicking on an authentication, billing, or account page requires approval.",
+      };
+    }
+  }
+
   if (action.type === "click") {
     const el = findElement();
     const label = `${el?.name ?? ""} ${action.text ?? ""} ${action.selector ?? ""}`.trim();
@@ -611,6 +705,8 @@ export function browserActionSignature(action: BrowserAction, url: string): stri
       return `navigate:${action.url.split("#")[0]}`;
     case "click":
       return `click:${normUrl}:${action.ref ?? action.selector ?? action.text?.toLowerCase() ?? ""}`;
+    case "click_at":
+      return `click_at:${normUrl}:${Math.round(action.x / 8)}:${Math.round(action.y / 8)}:${action.normalized ? 1 : 0}`;
     case "type":
       return `type:${normUrl}:${action.ref ?? action.selector ?? ""}:${action.text.length}:${action.submit ? 1 : 0}`;
     case "scroll":
@@ -646,6 +742,10 @@ export function describeBrowserAction(action: BrowserAction): string {
       return action.text
         ? `Clicking "${action.text.slice(0, 48)}"`
         : `Clicking element ${action.ref ?? action.selector ?? ""}`.trim();
+    case "click_at":
+      return action.description
+        ? `Clicking visual target "${action.description.slice(0, 40)}"`
+        : `Clicking coordinates (${Math.round(action.x)}, ${Math.round(action.y)})`;
     case "type":
       return action.submit
         ? `Entering text into ${action.ref ?? action.selector ?? "field"} and submitting`

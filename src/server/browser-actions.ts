@@ -16,9 +16,15 @@ import {
   detectUserIntervention,
   type BrowserAction,
   type BrowserActionResult,
+  type BrowserActionStrategy,
   type BrowserObservation,
+  type BrowserStateDiff,
 } from "../lib/browser.ts";
-import { stripPromptNoise, validateBrowserUrl } from "./browser-security.ts";
+import {
+  redactSensitiveUrl,
+  stripPromptNoise,
+  validateBrowserUrl,
+} from "./browser-security.ts";
 import { captureBoundedScreenshot, observePage } from "./browser-observer.ts";
 import {
   closeManagedTab,
@@ -39,14 +45,87 @@ export interface ExecuteBrowserActionOptions {
   observeFn?: typeof observePage;
 }
 
+/**
+ * Compares before-and-after observations so the agent can detect silent no-ops,
+ * loading transitions, redirects, or partial state changes honestly.
+ */
+export function compareObservations(
+  before: BrowserObservation | undefined,
+  after: BrowserObservation,
+): BrowserStateDiff {
+  if (!before) {
+    return {
+      urlChanged: after.url !== "about:blank",
+      titleChanged: Boolean(after.title),
+      scrollChanged: after.scrollY > 0,
+      textDeltaChars: after.visibleText.length,
+      elementCountDelta: after.interactiveElements.length,
+      becameLoading: Boolean(after.pageIntel?.isLoading),
+      summary: `Initial state loaded: ${after.title || after.url}`,
+    };
+  }
+  const urlChanged = before.url !== after.url;
+  const titleChanged = before.title !== after.title;
+  const scrollChanged = Math.abs(before.scrollY - after.scrollY) > 10;
+  const textDeltaChars = after.visibleText.length - before.visibleText.length;
+  const elementCountDelta =
+    after.interactiveElements.length - before.interactiveElements.length;
+  const becameLoading = Boolean(
+    after.pageIntel?.isLoading && !before.pageIntel?.isLoading,
+  );
+  const parts: string[] = [];
+  if (urlChanged) parts.push("URL changed");
+  if (titleChanged) parts.push("title changed");
+  if (scrollChanged) parts.push(`scrolled ${before.scrollY}→${after.scrollY}px`);
+  if (Math.abs(textDeltaChars) >= 20) {
+    parts.push(`text ${textDeltaChars > 0 ? "+" : ""}${textDeltaChars} chars`);
+  }
+  if (becameLoading) parts.push("page entered loading state");
+  return {
+    urlChanged,
+    titleChanged,
+    scrollChanged,
+    textDeltaChars,
+    elementCountDelta,
+    becameLoading,
+    summary: parts.length ? parts.join(", ") : "No observable page state change",
+  };
+}
+
+/**
+ * Maps normalized (0..1000) or raw pixel visual coordinates safely inside
+ * the active Chromium viewport bounds.
+ */
+export function mapVisualCoordinates(
+  x: number,
+  y: number,
+  normalized: boolean | undefined,
+  viewportWidth = 1024,
+  viewportHeight = 680,
+): { px: number; py: number } {
+  const w = Math.max(100, viewportWidth);
+  const h = Math.max(100, viewportHeight);
+  const rawX = normalized ? (x / 1000) * w : x;
+  const rawY = normalized ? (y / 1000) * h : y;
+  return {
+    px: Math.max(1, Math.min(w - 1, Math.round(rawX))),
+    py: Math.max(1, Math.min(h - 1, Math.round(rawY))),
+  };
+}
+
 async function resolveElementSelector(
   page: Page,
-  target: { ref?: string; selector?: string; text?: string },
-): Promise<{ selector: string; exists: boolean; staleRecovered?: boolean }> {
+  target: { ref?: string; selector?: string; text?: string; role?: string },
+): Promise<{
+  selector: string;
+  exists: boolean;
+  strategyUsed: BrowserActionStrategy;
+  staleRecovered?: boolean;
+}> {
   if (target.ref) {
     const refSel = `[data-orivelo-ref="${target.ref}"]`;
     const found = await page.$(refSel).catch(() => null);
-    if (found) return { selector: refSel, exists: true };
+    if (found) return { selector: refSel, exists: true, strategyUsed: "ref" };
   }
   if (target.selector) {
     // Reject obvious script injection patterns inside selector strings.
@@ -54,22 +133,40 @@ async function resolveElementSelector(
       throw new Problem(400, "Invalid CSS selector.");
     }
     const found = await page.$(target.selector).catch(() => null);
-    if (found) return { selector: target.selector, exists: true };
+    if (found) {
+      return { selector: target.selector, exists: true, strategyUsed: "selector" };
+    }
   }
-  if (target.text) {
+  if (target.text || target.role) {
     const matched = await page
-      .evaluate((label: string) => {
+      .evaluate((label: string, expectedRole: string) => {
         const lower = label.toLowerCase();
-        const nodes = Array.from(
-          document.querySelectorAll(
-            "a, button, [role='button'], [role='link'], [role='tab'], input[type='submit'], input[type='button']",
-          ),
-        );
+        const roleLower = expectedRole.toLowerCase();
+        const query =
+          "a, button, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='option'], input[type='submit'], input[type='button']";
+        const nodes: Element[] = [];
+        const walk = (root: Document | ShadowRoot, depth: number) => {
+          if (depth > 4) return;
+          root.querySelectorAll(query).forEach((n) => nodes.push(n));
+          root.querySelectorAll("*").forEach((el) => {
+            if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+          });
+        };
+        walk(document, 0);
         const match = nodes.find((n) => {
+          if (roleLower) {
+            const actualRole = (
+              n.getAttribute("role") ||
+              (n.tagName.toLowerCase() === "a" ? "link" : n.tagName.toLowerCase())
+            ).toLowerCase();
+            if (actualRole !== roleLower) return false;
+          }
+          if (!lower) return true;
           const t = (
             (n as HTMLElement).innerText ||
             n.getAttribute("aria-label") ||
             (n as HTMLInputElement).value ||
+            n.getAttribute("title") ||
             ""
           )
             .replace(/\s+/g, " ")
@@ -83,17 +180,18 @@ async function resolveElementSelector(
           .forEach((el) => el.removeAttribute("data-orivelo-target"));
         match.setAttribute("data-orivelo-target", "1");
         return true;
-      }, target.text)
+      }, target.text ?? "", target.role ?? "")
       .catch(() => false);
     if (matched) {
       return {
         selector: '[data-orivelo-target="1"]',
         exists: true,
+        strategyUsed: "semantic",
         staleRecovered: Boolean(target.ref),
       };
     }
   }
-  return { selector: "", exists: false };
+  return { selector: "", exists: false, strategyUsed: "semantic" };
 }
 
 export async function executeBrowserAction(
@@ -288,19 +386,103 @@ export async function executeBrowserAction(
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
         });
-        const changed =
-          obs.url !== beforeUrl || obs.visibleText.slice(0, 300) !== beforeText;
+        const diff = compareObservations(options.lastObservation, obs);
+        const changed = diff.urlChanged || diff.titleChanged || Math.abs(diff.textDeltaChars) >= 10 || obs.visibleText.slice(0, 300) !== beforeText;
         const intervention = detectUserIntervention(obs);
         return finish({
           status: intervention ? "user_intervention_required" : "ok",
           verified: true,
+          strategyUsed: resolved.strategyUsed,
+          elementIdentityVerified: !resolved.staleRecovered,
+          stateDiff: diff,
           message: intervention
             ? intervention.message
             : changed
-              ? `Clicked and verified state change on ${obs.title || obs.url}`
-              : `Clicked element (no URL or text change detected).`,
-          afterUrl: obs.url,
+              ? `Clicked (${resolved.strategyUsed}) and verified: ${diff.summary}`
+              : `Clicked element (${resolved.strategyUsed}; no URL or text change detected).`,
+          afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: changed,
+          observation: obs,
+          intervention: intervention ?? undefined,
+        });
+      }
+
+      case "click_at": {
+        const vw = options.lastObservation?.viewportWidth ?? 1024;
+        const vh = options.lastObservation?.viewportHeight ?? 680;
+        const { px, py } = mapVisualCoordinates(action.x, action.y, action.normalized, vw, vh);
+
+        // Pre-action visual hit-test: inspect element under coordinates to enforce
+        // sensitive-action gating even when clicking visually/on canvas.
+        const hitInfo = await page
+          .evaluate((cx: number, cy: number) => {
+            const el = document.elementFromPoint(cx, cy);
+            if (!el) return null;
+            return {
+              tag: el.tagName.toLowerCase(),
+              text: ((el as HTMLElement).innerText || el.getAttribute("aria-label") || "")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 80),
+              href: el instanceof HTMLAnchorElement ? el.href : undefined,
+              isPassword: el instanceof HTMLInputElement && el.type === "password",
+            };
+          }, px, py)
+          .catch(() => null);
+
+        if (!options.bypassSensitiveGate && hitInfo) {
+          const check = classifySensitiveAction(
+            { type: "click", text: hitInfo.text || action.description },
+            options.lastObservation,
+          );
+          if (hitInfo.isPassword || check.sensitive) {
+            const reason = hitInfo.isPassword
+              ? "Visual coordinate click targets a password field and requires approval."
+              : check.reason;
+            return finish({
+              status: "approval_required",
+              verified: false,
+              strategyUsed: "coords",
+              message: reason,
+              afterUrl: redactSensitiveUrl(beforeUrl),
+              stateChanged: false,
+              pendingApproval: {
+                id: crypto.randomUUID(),
+                action,
+                reason,
+                url: redactSensitiveUrl(beforeUrl),
+                createdAt: Date.now(),
+              },
+            });
+          }
+        }
+
+        const navWait = page
+          .waitForNavigation({ waitUntil: "domcontentloaded", timeout: 4000 })
+          .catch(() => null);
+        await page.mouse.click(px, py);
+        await Promise.race([
+          navWait,
+          new Promise((r) => setTimeout(r, 850)),
+        ]);
+
+        const obs = await observe(page, session, {
+          includeScreenshot: options.captureScreenshot,
+          signal: options.signal,
+        });
+        const diff = compareObservations(options.lastObservation, obs);
+        const intervention = detectUserIntervention(obs);
+        return finish({
+          status: intervention ? "user_intervention_required" : "ok",
+          verified: true,
+          strategyUsed: "coords",
+          elementIdentityVerified: Boolean(hitInfo),
+          stateDiff: diff,
+          message: intervention
+            ? intervention.message
+            : `Clicked (${px}, ${py})${hitInfo ? ` on <${hitInfo.tag}>` : ""}: ${diff.summary}`,
+          afterUrl: redactSensitiveUrl(obs.url),
+          stateChanged: diff.urlChanged || diff.titleChanged || Math.abs(diff.textDeltaChars) >= 10,
           observation: obs,
           intervention: intervention ?? undefined,
         });
@@ -612,6 +794,18 @@ export async function executeBrowserAction(
           extracted = obs.interactiveElements
             .filter((e) => e.tag === "a" && e.href)
             .map((e) => `- ${e.name || e.href}: ${e.href}`)
+            .join("\n")
+            .slice(0, maxChars);
+        } else if (action.scope === "tables") {
+          extracted = JSON.stringify(obs.tables ?? []).slice(0, maxChars);
+        } else if (action.scope === "pagination") {
+          extracted = obs.interactiveElements
+            .filter((e) =>
+              /\b(?:next|prev|previous|page\s+\d+|older|newer|load\s+more)\b/i.test(
+                e.name,
+              ),
+            )
+            .map((e) => `- ${e.ref}: "${e.name}"${e.href ? ` (${e.href})` : ""}`)
             .join("\n")
             .slice(0, maxChars);
         } else if (action.scope === "forms") {

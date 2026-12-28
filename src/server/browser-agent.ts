@@ -149,7 +149,11 @@ function fromPersisted(p: PersistedBrowserTask): BrowserTaskRecord {
 
 async function persistTask(task: BrowserTaskRecord) {
   TASKS.set(task.taskId, task);
-  await saveBrowserTask(toPersisted(task)).catch(() => {});
+  const res = await saveBrowserTask(toPersisted(task)).catch(() => null);
+  if (res) {
+    if (res.cancelRequested) task.cancelRequested = true;
+    if (res.pauseRequested) task.pauseRequested = true;
+  }
 }
 
 function pruneTasks(now = Date.now()) {
@@ -391,7 +395,8 @@ function makeQwenDecider(userId: string): BrowserStepDecider {
       "Available action JSON shapes:",
       '  {"type":"navigate","url":"https://..."}',
       '  {"type":"observe","includeScreenshot":false}',
-      '  {"type":"click","ref":"e1"}',
+      '  {"type":"click","ref":"e1"} OR {"type":"click","role":"button","text":"Next"}',
+      '  {"type":"click_at","x":500,"y":300,"normalized":true,"description":"Canvas control"}',
       '  {"type":"type","ref":"e2","text":"...","submit":false}',
       '  {"type":"scroll","direction":"down"}',
       '  {"type":"press_key","key":"Enter"}',
@@ -401,7 +406,7 @@ function makeQwenDecider(userId: string): BrowserStepDecider {
       '  {"type":"close_tab","tabId":"t2"}',
       '  {"type":"go_back"} | {"type":"go_forward"} | {"type":"reload"}',
       '  {"type":"wait_for_element","text":"...","timeoutMs":5000}',
-      '  {"type":"extract","scope":"main"}',
+      '  {"type":"extract","scope":"main"|"tables"|"links"|"pagination"|"forms"}',
       '  {"type":"screenshot"}',
       "Return ONLY ONE valid JSON object:",
       '{"plan":["step1"],"done":false,"action":{...}} OR {"done":true,"summary":"verified answer citing observed facts"}',

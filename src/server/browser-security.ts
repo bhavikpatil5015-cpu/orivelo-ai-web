@@ -143,6 +143,29 @@ export function redactFormValue(
   };
 }
 
+const SENSITIVE_QUERY_PARAM_RE =
+  /^(?:token|access_token|refresh_token|id_token|api_?key|key|secret|sig|signature|code|auth|authorization|bearer|password|passwd|pwd|otp|session|session_?id|sid|jwt|cookie|csrf|nonce|client_secret)$/i;
+
+/**
+ * Redacts sensitive query parameters from URLs before logging, storing in
+ * checkpoints/DB, rendering in chat cards, or passing into Qwen context.
+ */
+export function redactSensitiveUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    let mutated = false;
+    for (const key of [...u.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
+        u.searchParams.set(key, "[REDACTED]");
+        mutated = true;
+      }
+    }
+    return mutated ? u.toString() : raw;
+  } catch {
+    return raw;
+  }
+}
+
 export function stripPromptNoise(raw: string, maxChars = 4000): string {
   return redactSensitiveText(
     raw
@@ -177,8 +200,12 @@ export function fenceBrowserObservation(obs: BrowserObservation): string {
         el.type ? `type=${el.type}` : "",
         el.sensitive ? "SENSITIVE" : "",
         el.disabled ? "DISABLED" : "",
+        el.inShadowDom ? "SHADOW" : "",
         el.valuePreview ? `val="${el.valuePreview}"` : "",
-        el.href ? `href=${el.href.slice(0, 90)}` : "",
+        el.href ? `href=${redactSensitiveUrl(el.href).slice(0, 90)}` : "",
+        el.rect
+          ? `@${Math.round(el.rect.x + el.rect.width / 2)},${Math.round(el.rect.y + el.rect.height / 2)}`
+          : "",
         el.options?.length
           ? `opts=[${el.options
               .slice(0, 6)
@@ -193,9 +220,35 @@ export function fenceBrowserObservation(obs: BrowserObservation): string {
   const tabs = obs.tabs
     .map(
       (t) =>
-        `${t.active ? "*" : " "}${t.tabId}: ${stripPromptNoise(t.title || t.url, 60)} (${t.url.slice(0, 100)})`,
+        `${t.active ? "*" : " "}${t.tabId}: ${stripPromptNoise(t.title || t.url, 60)} (${redactSensitiveUrl(t.url).slice(0, 100)})`,
     )
     .join("\n");
+
+  const intel = obs.pageIntel
+    ? `Page Intel: type=${obs.pageIntel.pageType}, lang=${obs.pageIntel.language}, flags=[${[
+        obs.pageIntel.hasSearch ? "search" : "",
+        obs.pageIntel.hasPagination ? "pagination" : "",
+        obs.pageIntel.hasFilters ? "filters" : "",
+        obs.pageIntel.hasTables ? `tables:${obs.pageIntel.tableCount}` : "",
+        obs.pageIntel.hasDialogs ? "dialog" : "",
+        obs.pageIntel.hasConsentBanner ? "consent" : "",
+        obs.pageIntel.hasCanvas ? `canvas:${obs.pageIntel.canvasCount}` : "",
+        obs.pageIntel.frameCount ? `frames:${obs.pageIntel.frameCount}` : "",
+        obs.pageIntel.isLoading ? "loading" : "",
+      ]
+        .filter(Boolean)
+        .join(",")}]${obs.pageIntel.errorBanner ? ` error="${stripPromptNoise(obs.pageIntel.errorBanner, 100)}"` : ""}`
+    : "";
+
+  const tablesSummary = obs.tables?.length
+    ? `Tables:\n${obs.tables
+        .slice(0, 2)
+        .map(
+          (t) =>
+            `${t.caption ? `[${stripPromptNoise(t.caption, 40)}] ` : ""}${t.headers.slice(0, 6).join(" | ")} (${t.totalRows} rows)`,
+        )
+        .join("\n")}`
+    : "";
 
   const a11y = obs.accessibilityOutline
     .slice(0, 20)
@@ -203,11 +256,16 @@ export function fenceBrowserObservation(obs: BrowserObservation): string {
     .join("\n");
 
   const rawBody = [
-    `URL: ${obs.url}`,
+    `URL: ${redactSensitiveUrl(obs.url)}`,
     `Title: ${stripPromptNoise(obs.title, 140)}`,
-    `State: ${obs.status} | Ready: ${obs.readyState} | Scroll: ${obs.scrollY}/${Math.max(obs.scrollHeight, obs.viewportHeight)}`,
+    `State: ${obs.status} | Ready: ${obs.readyState} | Viewport: ${obs.viewportWidth ?? 1024}x${obs.viewportHeight} | Scroll: ${obs.scrollY}/${Math.max(obs.scrollHeight, obs.viewportHeight)}`,
+    intel,
+    obs.screenshotSuppressedReason
+      ? `Screenshot suppressed: ${obs.screenshotSuppressedReason}`
+      : "",
     tabs ? `Tabs:\n${tabs}` : "",
     elements ? `Interactive Elements:\n${elements}` : "Interactive Elements: none detected",
+    tablesSummary,
     a11y ? `Accessibility Outline:\n${a11y}` : "",
     obs.visibleText
       ? `Visible Text:\n${stripPromptNoise(obs.visibleText, 2400)}`
