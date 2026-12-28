@@ -22,10 +22,21 @@ const BLOCKED_HOSTNAMES = new Set([
   "instance-data",
 ]);
 
-function isPrivateIpv4(host: string): boolean {
+function parseIpv4Parts(host: string): [number, number, number, number] | null {
   const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (!m) return null;
+  // Reject leading zeros (octal ambiguity in some parsers).
+  if ([m[1], m[2], m[3], m[4]].some((p) => p.length > 1 && p.startsWith("0"))) {
+    return [255, 255, 255, 255];
+  }
+  return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+}
+
+function isPrivateIpv4(host: string): boolean {
+  const clean = host.replace(/\.+$/, "");
+  const parts = parseIpv4Parts(clean);
+  if (!parts) return false;
+  const [a, b, c, d] = parts;
   if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true; // link-local / cloud metadata
@@ -37,16 +48,76 @@ function isPrivateIpv4(host: string): boolean {
   return false;
 }
 
-function isPrivateIpv6(host: string): boolean {
-  const clean = host.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!clean.includes(":")) return false;
-  if (clean === "::" || clean === "::1" || clean === "0:0:0:0:0:0:0:1") return true;
-  if (clean.startsWith("fe80:") || clean.startsWith("fe8") || clean.startsWith("fe9") || clean.startsWith("fea") || clean.startsWith("feb")) return true;
-  if (clean.startsWith("fc") || clean.startsWith("fd")) return true; // ULA
-  if (clean.startsWith("::ffff:")) {
-    const mapped = clean.slice(7);
-    if (isPrivateIpv4(mapped)) return true;
+function expandIpv6ToWords(raw: string): number[] | null {
+  let clean = raw.replace(/^\[|\]$/g, "").toLowerCase().trim();
+  if (!clean.includes(":")) return null;
+  // Strip zone index if present (e.g. %eth0)
+  const zoneIdx = clean.indexOf("%");
+  if (zoneIdx >= 0) clean = clean.slice(0, zoneIdx);
+
+  // Convert trailing dotted IPv4 (e.g. ::ffff:127.0.0.1) to two 16-bit hex words.
+  const lastColon = clean.lastIndexOf(":");
+  const tail = clean.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const v4 = parseIpv4Parts(tail);
+    if (!v4 || v4.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    clean = `${clean.slice(0, lastColon + 1)}${hi}:${lo}`;
   }
+
+  const sides = clean.split("::");
+  if (sides.length > 2) return null;
+  const left = sides[0] ? sides[0].split(":").filter(Boolean) : [];
+  const right = sides.length === 2 && sides[1] ? sides[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if ((sides.length === 1 && missing !== 0) || missing < 0) return null;
+  const full = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (full.length !== 8) return null;
+  const words: number[] = [];
+  for (const h of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(h)) return null;
+    words.push(parseInt(h, 16));
+  }
+  return words;
+}
+
+function isPrivateIpv6(host: string): boolean {
+  const clean = host.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!clean.includes(":")) return false;
+  const words = expandIpv6ToWords(clean);
+  if (!words) return true; // Malformed IPv6 is treated as unsafe.
+  const [w0, w1, w2, w3, w4, w5, w6, w7] = words;
+
+  // Unspecified (::) and loopback (::1)
+  if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0 && w6 === 0 && w7 <= 1) {
+    return true;
+  }
+  // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
+  if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && (w5 === 0xffff || w5 === 0)) {
+    const mappedV4 = `${(w6 >> 8) & 0xff}.${w6 & 0xff}.${(w7 >> 8) & 0xff}.${w7 & 0xff}`;
+    return isPrivateIpv4(mappedV4);
+  }
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (w0 === 0x0064 && w1 === 0xff9b && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0) {
+    const mappedV4 = `${(w6 >> 8) & 0xff}.${w6 & 0xff}.${(w7 >> 8) & 0xff}.${w7 & 0xff}`;
+    return isPrivateIpv4(mappedV4);
+  }
+  // Discard-only (100::/64)
+  if (w0 === 0x0100 && w1 === 0 && w2 === 0 && w3 === 0) return true;
+  // Documentation (2001:db8::/32) and Teredo (2001:0::/32)
+  if (w0 === 0x2001 && (w1 === 0x0db8 || w1 === 0x0000)) return true;
+  // 6to4 (2002::/16)
+  if (w0 === 0x2002) {
+    const mappedV4 = `${(w1 >> 8) & 0xff}.${w1 & 0xff}.${(w2 >> 8) & 0xff}.${w2 & 0xff}`;
+    if (isPrivateIpv4(mappedV4)) return true;
+  }
+  // Unique Local Addresses (fc00::/7)
+  if ((w0 & 0xfe00) === 0xfc00) return true;
+  // Link-local (fe80::/10)
+  if ((w0 & 0xffc0) === 0xfe80) return true;
+  // Multicast (ff00::/8)
+  if ((w0 & 0xff00) === 0xff00) return true;
   return false;
 }
 
@@ -72,14 +143,14 @@ export function validateMonitorUrl(raw: string): { ok: true; url: URL } | { ok: 
   if (parsed.href.length > 500) {
     return { ok: false, reason: "URL exceeds maximum length (500 characters)." };
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
   if (!host || BLOCKED_HOSTNAMES.has(host)) {
     return { ok: false, reason: "Local or metadata hosts are blocked." };
   }
   if (/\.(local|internal|localhost|home|lan|arpa)$/i.test(host)) {
     return { ok: false, reason: "Private network domains are blocked." };
   }
-  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host) || /^0\d+\./.test(host)) {
     return { ok: false, reason: "Encoded numeric IP hosts are blocked." };
   }
   if (isPrivateIpv4(host) || isPrivateIpv6(host)) {
@@ -147,6 +218,19 @@ export async function safeMonitorFetch(
       }
       current = new URL(location, check.url).toString();
       continue;
+    }
+
+    if (!res.body && (options.method ?? "GET") === "GET") {
+      return {
+        status: res.status,
+        ok: res.ok,
+        latencyMs: Date.now() - started,
+        finalUrl: check.url.toString(),
+        bodyText: "",
+        headers: {
+          "content-type": res.headers.get("content-type") ?? "",
+        },
+      };
     }
 
     let bodyText = "";
@@ -325,6 +409,10 @@ export function requiresApprovalGate(
     reasons.push("repository/file write");
   }
   return { required: reasons.length > 0, reasons };
+}
+
+export function isValidGithubRepo(repo: string): boolean {
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) && !repo.includes("..");
 }
 
 export function sanitizeOutputSummary(text: string, maxChars = 6000): string {

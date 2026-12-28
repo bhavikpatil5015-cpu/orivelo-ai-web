@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { identity } from "@/server/auth";
-import { admin, body, Problem, route } from "@/server/security";
+import { admin, body, checkDistributedRateLimit, Problem, route } from "@/server/security";
 import { updateAutomationSettings } from "@/server/automations/orchestrator";
 
 const adminPatchSchema = z.object({
@@ -13,6 +13,13 @@ export const PATCH = route(async (req) => {
   const { id } = await identity(req);
   if (!admin(id)) {
     throw new Problem(403, "Administrator access required.");
+  }
+  const rl = await checkDistributedRateLimit("automations:admin", id, 15, 60);
+  if (!rl.ok) {
+    throw new Problem(429, `Rate limited. Retry in ${rl.retryAfterSeconds}s.`, {
+      code: "rate_limit",
+      retryAfterSeconds: rl.retryAfterSeconds,
+    });
   }
   const patch = await body(req, adminPatchSchema);
   const updated = await updateAutomationSettings(patch);

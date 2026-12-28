@@ -37,9 +37,14 @@ import { isFreeOnlyMode } from "@/server/providers";
 import {
   formatScheduleLabel,
   isAutomationCreationPrompt,
+  isAutomationPrompt,
+  parseAutomationManagementCommand,
   parseAutomationPrompt,
 } from "@/lib/automations";
-import { createAutomation } from "@/server/automations/orchestrator";
+import {
+  createAutomation,
+  handleAutomationChatCommand,
+} from "@/server/automations/orchestrator";
 import {
   checkAccountWideWorkersAiQuota,
   isWorkersAiAvailable,
@@ -115,7 +120,16 @@ export const POST = route(async (req) => {
     classification: routeDecision.classification,
     toolStatus,
   });
-  const wantsAutomation = isAutomationCreationPrompt(input.prompt);
+  const autoCommand =
+    !input.structured && input.files.length === 0
+      ? parseAutomationManagementCommand(input.prompt)
+      : null;
+  const wantsAutomationCreate =
+    !autoCommand && isAutomationCreationPrompt(input.prompt);
+  const wantsAutomation =
+    Boolean(autoCommand) ||
+    wantsAutomationCreate ||
+    isAutomationPrompt(input.prompt);
   if (!wantsAutomation) {
     checkResearchAccess(pipeline.web);
   }
@@ -131,65 +145,85 @@ export const POST = route(async (req) => {
 
   // Fast deterministic chat-to-automation path: zero unnecessary AI invocation.
   if (wantsAutomation && !input.structured && input.files.length === 0) {
-    const parsed = parseAutomationPrompt(
-      input.prompt,
-      input.clientContext?.timezone ?? "UTC",
-    );
-    const scheduleLabel = formatScheduleLabel(
-      parsed.draft.triggerType,
-      parsed.draft.scheduleConfig,
-      parsed.draft.timezone,
-    );
     let cardPayload: Record<string, unknown>;
     let introLine = "";
-    if (!parsed.needsConfirmation && parsed.confidence === "high") {
+    if (autoCommand) {
       try {
-        const created = await createAutomation(id, {
-          ...parsed.draft,
-          conversationId: input.conversation,
-          status: "active",
-        });
-        cardPayload = {
-          state: "created",
-          id: created.automation.id,
-          name: created.automation.name,
-          templateId: created.automation.template_id,
-          status: created.automation.status,
-          triggerType: created.automation.trigger_type,
-          scheduleLabel,
-          timezone: created.automation.timezone,
-          nextRunAt: created.automation.next_run_at,
-          targetUrl: created.automation.event_conditions?.url ?? created.automation.target_ref?.url ?? null,
-          requiresAi: Boolean(created.automation.permissions?.allowAiInference),
-          draft: null,
-        };
-        introLine = `Created and activated **${created.automation.name}** (${scheduleLabel}).`;
+        const res = await handleAutomationChatCommand(
+          id,
+          autoCommand,
+          AbortSignal.any([req.signal, AbortSignal.timeout(45_000)]),
+        );
+        introLine = res.introLine;
+        cardPayload = res.cardPayload;
       } catch (err) {
-        const msg = err instanceof Problem ? err.message : "Could not save automation right now.";
+        const msg = err instanceof Problem ? err.message : "Could not update automation right now.";
         cardPayload = {
           state: "error",
-          name: parsed.draft.name,
-          scheduleLabel,
+          name: autoCommand.type === "list" ? "Automations" : autoCommand.query,
           error: msg,
-          draft: parsed.draft,
         };
-        introLine = `Could not activate automation: ${msg}`;
+        introLine = `Could not complete automation request: ${msg}`;
       }
     } else {
-      cardPayload = {
-        state: "awaiting_confirmation",
-        name: parsed.draft.name,
-        templateId: parsed.draft.templateId ?? null,
-        status: "paused",
-        triggerType: parsed.draft.triggerType,
-        scheduleLabel,
-        timezone: parsed.draft.timezone,
-        ambiguousFields: parsed.ambiguousFields,
-        sensitivePermissions: parsed.sensitivePermissions,
-        requiresAi: Boolean(parsed.draft.permissions?.allowAiInference),
-        draft: parsed.draft,
-      };
-      introLine = `Review and confirm this automation before activation: **${parsed.draft.name}**.`;
+      const parsed = parseAutomationPrompt(
+        input.prompt,
+        input.clientContext?.timezone ?? "UTC",
+      );
+      const scheduleLabel = formatScheduleLabel(
+        parsed.draft.triggerType,
+        parsed.draft.scheduleConfig,
+        parsed.draft.timezone,
+      );
+      if (!parsed.needsConfirmation && parsed.confidence === "high") {
+        try {
+          const created = await createAutomation(id, {
+            ...parsed.draft,
+            conversationId: input.conversation,
+            status: "active",
+          });
+          cardPayload = {
+            state: "created",
+            id: created.automation.id,
+            name: created.automation.name,
+            templateId: created.automation.template_id,
+            status: created.automation.status,
+            triggerType: created.automation.trigger_type,
+            scheduleLabel,
+            timezone: created.automation.timezone,
+            nextRunAt: created.automation.next_run_at,
+            targetUrl: created.automation.event_conditions?.url ?? created.automation.target_ref?.url ?? null,
+            requiresAi: Boolean(created.automation.permissions?.allowAiInference),
+            draft: null,
+          };
+          introLine = `Created and activated **${created.automation.name}** (${scheduleLabel}).`;
+        } catch (err) {
+          const msg = err instanceof Problem ? err.message : "Could not save automation right now.";
+          cardPayload = {
+            state: "error",
+            name: parsed.draft.name,
+            scheduleLabel,
+            error: msg,
+            draft: parsed.draft,
+          };
+          introLine = `Could not activate automation: ${msg}`;
+        }
+      } else {
+        cardPayload = {
+          state: "awaiting_confirmation",
+          name: parsed.draft.name,
+          templateId: parsed.draft.templateId ?? null,
+          status: "paused",
+          triggerType: parsed.draft.triggerType,
+          scheduleLabel,
+          timezone: parsed.draft.timezone,
+          ambiguousFields: parsed.ambiguousFields,
+          sensitivePermissions: parsed.sensitivePermissions,
+          requiresAi: Boolean(parsed.draft.permissions?.allowAiInference),
+          draft: parsed.draft,
+        };
+        introLine = `Review and confirm this automation before activation: **${parsed.draft.name}**.`;
+      }
     }
 
     const markdown = `${introLine}\n\n\`\`\`orivelo-automation\n${JSON.stringify(cardPayload)}\n\`\`\``;

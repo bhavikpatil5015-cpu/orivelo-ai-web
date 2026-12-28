@@ -926,7 +926,7 @@ export function formatScheduleLabel(
       .join(", ");
     return `Weekly (${days}) at ${hh}:${mm} (${tz})`;
   }
-  if (config.frequency === "cron") return `Cron \`${config.cron ?? ""}\` (${tz})`;
+  if (config.frequency === "cron") return `Cron ${config.cron ?? ""} (${tz})`;
   return "Scheduled";
 }
 
@@ -1233,4 +1233,191 @@ export function parseAutomationPrompt(
     needsConfirmation,
     summary: `${draft.name} · ${formatScheduleLabel(draft.triggerType, draft.scheduleConfig, draft.timezone)}`,
   };
+}
+
+// ============================================================================
+// Natural-Language Automation Management Parser (Chat CRUD)
+// ============================================================================
+
+export type AutomationChatCommand =
+  | { type: "list"; statusFilter?: "active" | "paused" | "disabled" }
+  | { type: "pause"; query: string }
+  | { type: "resume"; query: string }
+  | { type: "run_now"; query: string }
+  | { type: "cancel"; query: string }
+  | { type: "delete"; query: string }
+  | {
+      type: "edit";
+      query: string;
+      schedulePatch?: Partial<ScheduleConfig>;
+      triggerType?: AutomationTriggerType;
+      url?: string;
+    };
+
+function cleanTargetQuery(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/^(?:the|my|this|that)\s+/i, "")
+    .replace(/\s+(?:automation|workflow|monitor|reminder|job|task|run|check)$/i, "")
+    .replace(/[.!?]+$/, "")
+    .trim();
+}
+
+const META_QUESTION_RE =
+  /^(?:how|what|why|when|where|can\s+you\s+explain|explain|help\s+me\s+understand|tell\s+me\s+about)\b/i;
+
+/**
+ * Parses natural-language commands to list, pause, resume, run, cancel, edit, or
+ * delete existing automations directly in chat without invoking an AI model.
+ * Returns `null` for ordinary chat prompts so Assistant/Agent modes stay untouched.
+ */
+export function parseAutomationManagementCommand(
+  prompt: string,
+): AutomationChatCommand | null {
+  const text = prompt.trim();
+  if (text.length < 6 || text.length > 400 || META_QUESTION_RE.test(text)) {
+    return null;
+  }
+
+  // List / show automations
+  if (
+    /^(?:list|show|view|display|get)\s+(?:all\s+)?(?:my\s+)?(active|paused|disabled)?\s*automations?(?:\s+please)?[.!?]?$/i.test(
+      text,
+    ) ||
+    /^what\s+automations?\s+(?:do\s+i\s+have|are\s+(?:active|running|paused))[.!?]?$/i.test(
+      text,
+    )
+  ) {
+    const statusMatch = text.match(/\b(active|paused|disabled)\b/i);
+    return {
+      type: "list",
+      ...(statusMatch
+        ? { statusFilter: statusMatch[1].toLowerCase() as "active" | "paused" | "disabled" }
+        : {}),
+    };
+  }
+
+  // Pause
+  const pauseMatch = text.match(
+    /^(?:pause|disable|stop|halt)\s+(?:the\s+|my\s+)?(?:automation\s+|monitor\s+|reminder\s+|workflow\s+)?(.+?)(?:\s+automation|\s+monitor|\s+reminder|\s+workflow)?[.!?]?$/i,
+  );
+  if (pauseMatch && /\b(?:automation|monitor|reminder|workflow|check|report|digest|briefing|alert)\b/i.test(text)) {
+    const query = cleanTargetQuery(pauseMatch[1]);
+    if (query.length >= 2) return { type: "pause", query };
+  }
+
+  // Resume / enable
+  const resumeMatch = text.match(
+    /^(?:resume|unpause|enable|re-?enable|reactivate|start)\s+(?:the\s+|my\s+)?(?:automation\s+|monitor\s+|reminder\s+|workflow\s+)?(.+?)(?:\s+automation|\s+monitor|\s+reminder|\s+workflow)?[.!?]?$/i,
+  );
+  if (resumeMatch && /\b(?:automation|monitor|reminder|workflow|check|report|digest|briefing|alert)\b/i.test(text)) {
+    const query = cleanTargetQuery(resumeMatch[1]);
+    if (query.length >= 2) return { type: "resume", query };
+  }
+
+  // Run now / trigger
+  const runMatch = text.match(
+    /^(?:run|trigger|execute)\s+(?:the\s+|my\s+)?(?:automation\s+|monitor\s+|reminder\s+|workflow\s+)?(.+?)(?:\s+automation|\s+monitor|\s+reminder|\s+workflow)?(?:\s+(?:now|right\s+now|immediately))?[.!?]?$/i,
+  );
+  if (runMatch && /\b(?:automation|monitor|reminder|workflow|check|report|digest|briefing)\b/i.test(text)) {
+    const query = cleanTargetQuery(runMatch[1]);
+    if (query.length >= 2) return { type: "run_now", query };
+  }
+
+  // Cancel active run
+  const cancelMatch = text.match(
+    /^(?:cancel|abort)\s+(?:the\s+|my\s+)?(?:running\s+|queued\s+|active\s+)?(?:automation\s+|run\s+|job\s+)?(.+?)(?:\s+run|\s+automation|\s+job)?[.!?]?$/i,
+  );
+  if (cancelMatch && /\b(?:automation|run|job|monitor|reminder|workflow)\b/i.test(text)) {
+    const query = cleanTargetQuery(cancelMatch[1]);
+    if (query.length >= 2) return { type: "cancel", query };
+  }
+
+  // Delete (will ALWAYS require confirmation in UI)
+  const deleteMatch = text.match(
+    /^(?:delete|remove)\s+(?:the\s+|my\s+)?(?:automation\s+|monitor\s+|reminder\s+|workflow\s+)?(.+?)(?:\s+automation|\s+monitor|\s+reminder|\s+workflow)?[.!?]?$/i,
+  );
+  if (deleteMatch && /\b(?:automation|monitor|reminder|workflow)\b/i.test(text)) {
+    const query = cleanTargetQuery(deleteMatch[1]);
+    if (query.length >= 2) return { type: "delete", query };
+  }
+
+  // Edit / reschedule
+  const editMatch = text.match(
+    /^(?:edit|update|change|reschedule|move)\s+(?:the\s+|my\s+)?(?:automation\s+|monitor\s+|reminder\s+|workflow\s+)?(.+?)\s+(?:to|every|at)\s+(.+)[.!?]?$/i,
+  );
+  if (editMatch && /\b(?:automation|monitor|reminder|workflow|schedule|daily|hourly|weekly|minutes?|hours?|am|pm|https?:\/\/)\b/i.test(text)) {
+    const rawTarget = editMatch[1];
+    const targetPhrase = editMatch[2].trim();
+    const query = cleanTargetQuery(rawTarget);
+    if (query.length >= 2) {
+      const fullChange = `${text.match(/\b(?:to|every|at)\s+/i)?.[0] ?? "to "}${targetPhrase}`;
+      const schedulePatch: Partial<ScheduleConfig> = {};
+      let triggerType: AutomationTriggerType | undefined;
+      let url: string | undefined;
+
+      const urlMatch = targetPhrase.match(/https?:\/\/[^\s<>"')]+/i);
+      if (urlMatch) url = urlMatch[0].replace(/[.,;!?]+$/, "");
+
+      const everyMin = fullChange.match(/\bevery\s+(\d+)\s*(?:m|min|mins|minute|minutes)\b/i);
+      const everyHour = fullChange.match(/\bevery\s+(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
+      const hourly = /\bhourly|every\s+hour\b/i.test(fullChange);
+      const weeklyMatch = fullChange.match(/\bevery\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/i);
+      const cronMatch = fullChange.match(/\bcron[:\s]+([*0-9,\-/]+\s+[*0-9,\-/]+\s+[*0-9,\-/]+\s+[*0-9,\-/]+\s+[*0-9,\-/]+)/i);
+      const timeOfDay = parseTimeOfDay(fullChange);
+
+      if (cronMatch && validateCronExpression(cronMatch[1]).valid) {
+        triggerType = "recurring";
+        schedulePatch.frequency = "cron";
+        schedulePatch.cron = cronMatch[1].trim();
+      } else if (everyMin) {
+        const mins = Math.max(5, Math.min(10080, Number(everyMin[1])));
+        triggerType = "recurring";
+        schedulePatch.frequency = "interval";
+        schedulePatch.intervalMinutes = mins;
+      } else if (everyHour) {
+        const mins = Math.max(5, Math.min(10080, Number(everyHour[1]) * 60));
+        triggerType = "recurring";
+        schedulePatch.frequency = "interval";
+        schedulePatch.intervalMinutes = mins;
+      } else if (hourly) {
+        triggerType = "recurring";
+        schedulePatch.frequency = "interval";
+        schedulePatch.intervalMinutes = 60;
+      } else if (weeklyMatch) {
+        triggerType = "recurring";
+        schedulePatch.frequency = "weekly";
+        schedulePatch.daysOfWeek = [DAY_NAME_MAP[weeklyMatch[1].toLowerCase()] ?? 1];
+        if (timeOfDay) {
+          schedulePatch.hour = timeOfDay.hour;
+          schedulePatch.minute = timeOfDay.minute;
+        }
+      } else if (timeOfDay) {
+        triggerType = "recurring";
+        schedulePatch.frequency = "daily";
+        schedulePatch.hour = timeOfDay.hour;
+        schedulePatch.minute = timeOfDay.minute;
+      }
+
+      if (Object.keys(schedulePatch).length > 0 || url) {
+        return {
+          type: "edit",
+          query,
+          ...(Object.keys(schedulePatch).length > 0 ? { schedulePatch } : {}),
+          ...(triggerType ? { triggerType } : {}),
+          ...(url ? { url } : {}),
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+export function isAutomationPrompt(prompt: string): boolean {
+  return (
+    isAutomationCreationPrompt(prompt) ||
+    parseAutomationManagementCommand(prompt) !== null
+  );
 }

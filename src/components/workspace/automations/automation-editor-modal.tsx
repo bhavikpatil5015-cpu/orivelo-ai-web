@@ -1,15 +1,18 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ShieldAlert, X } from "lucide-react";
 import {
   AUTOMATION_TEMPLATES,
   AUTOMATION_TOOLS,
+  validateCronExpression,
   type AutomationCreateInput,
   type AutomationTemplateId,
   type AutomationTool,
   type AutomationTriggerType,
 } from "@/lib/automations";
+
+const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 const COMMON_TIMEZONES = [
   "UTC",
@@ -77,6 +80,9 @@ export function AutomationEditorModal({
   const [url, setUrl] = useState(
     initial?.eventConditions?.url ?? initial?.targetRef?.url ?? "",
   );
+  const [httpMethod, setHttpMethod] = useState<"GET" | "HEAD">(
+    initial?.eventConditions?.method ?? "GET",
+  );
   const [expectedStatus, setExpectedStatus] = useState(
     initial?.eventConditions?.expectedStatus ?? 200,
   );
@@ -88,6 +94,27 @@ export function AutomationEditorModal({
   );
   const [bodyContains, setBodyContains] = useState(
     initial?.eventConditions?.bodyContains ?? "",
+  );
+  const [jsonPath, setJsonPath] = useState(
+    initial?.eventConditions?.jsonPathEquals?.path ?? "",
+  );
+  const [jsonValue, setJsonValue] = useState(
+    initial?.eventConditions?.jsonPathEquals?.value ?? "",
+  );
+  const [daysOfWeek, setDaysOfWeek] = useState<number[]>(
+    initial?.scheduleConfig?.daysOfWeek?.length ? initial.scheduleConfig.daysOfWeek : [1],
+  );
+  const [eventType, setEventType] = useState(
+    initial?.eventConditions?.eventType ?? "",
+  );
+  const [thresholdMetric, setThresholdMetric] = useState<
+    "consecutive_failures" | "failure_count" | "latency_ms" | "daily_runs"
+  >(initial?.eventConditions?.metricThreshold?.metric ?? "consecutive_failures");
+  const [thresholdOp, setThresholdOp] = useState<"gt" | "gte" | "lt" | "lte" | "eq">(
+    initial?.eventConditions?.metricThreshold?.op ?? "gte",
+  );
+  const [thresholdValue, setThresholdValue] = useState(
+    initial?.eventConditions?.metricThreshold?.value ?? 3,
   );
   const [projectId, setProjectId] = useState(initial?.targetRef?.projectId ?? "");
   const [githubRepo, setGithubRepo] = useState(initial?.targetRef?.githubRepo ?? "");
@@ -127,6 +154,23 @@ export function AutomationEditorModal({
   const [maxRetries, setMaxRetries] = useState(initial?.budget?.maxRetries ?? 1);
   const [formError, setFormError] = useState("");
 
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  function toggleDay(day: number) {
+    setDaysOfWeek((prev) => {
+      if (prev.includes(day)) {
+        return prev.length > 1 ? prev.filter((d) => d !== day) : prev;
+      }
+      return [...prev, day].sort((a, b) => a - b);
+    });
+  }
+
   function toggleTool(tool: AutomationTool) {
     setTools((prev) =>
       prev.includes(tool) ? prev.filter((t) => t !== tool) : [...prev, tool],
@@ -165,6 +209,10 @@ export function AutomationEditorModal({
       setFormError("Monitoring requires a public https:// URL.");
       return;
     }
+    if (frequency === "cron" && !validateCronExpression(cron).valid) {
+      setFormError("Invalid 5-field cron expression (e.g. 0 9 * * 1-5).");
+      return;
+    }
     const payload: AutomationCreateInput = {
       name: name.trim(),
       description: description.trim(),
@@ -176,7 +224,7 @@ export function AutomationEditorModal({
         frequency: triggerType === "manual" || triggerType === "webhook" ? "manual" : frequency,
         ...(frequency === "interval" ? { intervalMinutes: Number(intervalMinutes) || 30 } : {}),
         ...(frequency === "daily" || frequency === "weekly" ? { hour: Number(hour), minute: Number(minute) } : {}),
-        ...(frequency === "weekly" ? { daysOfWeek: initial?.scheduleConfig?.daysOfWeek?.length ? initial.scheduleConfig.daysOfWeek : [1] } : {}),
+        ...(frequency === "weekly" ? { daysOfWeek: daysOfWeek.length ? daysOfWeek : [1] } : {}),
         ...(frequency === "cron" ? { cron: cron.trim() } : {}),
         ...(frequency === "once" && runAt ? { runAt: new Date(runAt).toISOString() } : {}),
         missedPolicy,
@@ -184,14 +232,26 @@ export function AutomationEditorModal({
       timezone,
       eventConditions: {
         ...(cleanUrl ? { url: cleanUrl } : {}),
-        method: "GET",
+        method: httpMethod,
         expectedStatus: Number(expectedStatus) || 200,
         maxLatencyMs: Number(maxLatencyMs) || 4000,
         ...(bodyContains.trim() ? { bodyContains: bodyContains.trim() } : {}),
-        notifyOn,
-        ...(initial?.eventConditions?.metricThreshold
-          ? { metricThreshold: initial.eventConditions.metricThreshold }
+        ...(jsonPath.trim() && jsonValue.trim()
+          ? { jsonPathEquals: { path: jsonPath.trim(), value: jsonValue.trim() } }
           : {}),
+        ...(eventType.trim() ? { eventType: eventType.trim() } : {}),
+        notifyOn,
+        ...(templateId === "conditional_notification"
+          ? {
+              metricThreshold: {
+                metric: thresholdMetric,
+                op: thresholdOp,
+                value: Number(thresholdValue) || 0,
+              },
+            }
+          : initial?.eventConditions?.metricThreshold
+            ? { metricThreshold: initial.eventConditions.metricThreshold }
+            : {}),
       },
       capabilities: initial?.capabilities?.length
         ? initial.capabilities
@@ -243,7 +303,15 @@ export function AutomationEditorModal({
   const hasSensitive = allowRepoWrite || allowDestructive || allowMerge || allowDeploy;
 
   return (
-    <div className="auto-modal-backdrop" role="dialog" aria-modal="true" aria-label={title}>
+    <div
+      className="auto-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <form className="auto-modal card" onSubmit={(e) => void handleSubmit(e)}>
         <div className="auto-modal-head">
           <h2>{title}</h2>
@@ -410,6 +478,77 @@ export function AutomationEditorModal({
             </div>
           )}
 
+          {(triggerType === "recurring" || triggerType === "condition") && frequency === "weekly" && (
+            <div className="auto-section-block">
+              <span className="auto-block-label">Days of week ({timezone})</span>
+              <div className="auto-chip-row">
+                {DAY_LABELS.map((label, idx) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className={`auto-chip ${daysOfWeek.includes(idx) ? "is-selected" : ""}`}
+                    onClick={() => toggleDay(idx)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {triggerType === "webhook" && (
+            <label className="auto-field">
+              <span>Event type filter (optional)</span>
+              <input
+                className="field"
+                value={eventType}
+                onChange={(e) => setEventType(e.target.value)}
+                placeholder="e.g. pull_request or error_report"
+              />
+            </label>
+          )}
+
+          {templateId === "conditional_notification" && (
+            <div className="auto-form-grid-3">
+              <label className="auto-field">
+                <span>Metric</span>
+                <select
+                  className="field"
+                  value={thresholdMetric}
+                  onChange={(e) => setThresholdMetric(e.target.value as typeof thresholdMetric)}
+                >
+                  <option value="consecutive_failures">Consecutive failures</option>
+                  <option value="failure_count">Total failures</option>
+                  <option value="daily_runs">Active + completed runs</option>
+                  <option value="latency_ms">Latency (ms)</option>
+                </select>
+              </label>
+              <label className="auto-field">
+                <span>Condition</span>
+                <select
+                  className="field"
+                  value={thresholdOp}
+                  onChange={(e) => setThresholdOp(e.target.value as typeof thresholdOp)}
+                >
+                  <option value="gte">&gt;=</option>
+                  <option value="gt">&gt;</option>
+                  <option value="lte">&lt;=</option>
+                  <option value="lt">&lt;</option>
+                  <option value="eq">==</option>
+                </select>
+              </label>
+              <label className="auto-field">
+                <span>Threshold value</span>
+                <input
+                  className="field"
+                  type="number"
+                  value={thresholdValue}
+                  onChange={(e) => setThresholdValue(Number(e.target.value))}
+                />
+              </label>
+            </div>
+          )}
+
           {(templateId === "website_monitor" || templateId === "api_health_monitor") && (
             <div className="auto-form-grid">
               <label className="auto-field">
@@ -425,6 +564,13 @@ export function AutomationEditorModal({
               </label>
               <div className="auto-form-grid-3">
                 <label className="auto-field">
+                  <span>Method</span>
+                  <select className="field" value={httpMethod} onChange={(e) => setHttpMethod(e.target.value as "GET" | "HEAD")}>
+                    <option value="GET">GET</option>
+                    <option value="HEAD">HEAD</option>
+                  </select>
+                </label>
+                <label className="auto-field">
                   <span>Expected HTTP</span>
                   <input className="field" type="number" min={100} max={599} value={expectedStatus} onChange={(e) => setExpectedStatus(Number(e.target.value))} />
                 </label>
@@ -432,19 +578,31 @@ export function AutomationEditorModal({
                   <span>Max ms</span>
                   <input className="field" type="number" min={100} max={15000} value={maxLatencyMs} onChange={(e) => setMaxLatencyMs(Number(e.target.value))} />
                 </label>
-                <label className="auto-field">
-                  <span>Alert on</span>
-                  <select className="field" value={notifyOn} onChange={(e) => setNotifyOn(e.target.value as typeof notifyOn)}>
-                    <option value="on_failure">Failure</option>
-                    <option value="on_change">State change</option>
-                    <option value="always">Always</option>
-                  </select>
-                </label>
               </div>
+              <label className="auto-field">
+                <span>Alert on</span>
+                <select className="field" value={notifyOn} onChange={(e) => setNotifyOn(e.target.value as typeof notifyOn)}>
+                  <option value="on_failure">Failure</option>
+                  <option value="on_change">State change</option>
+                  <option value="always">Always</option>
+                </select>
+              </label>
               <label className="auto-field">
                 <span>Body contains (optional)</span>
                 <input className="field" value={bodyContains} onChange={(e) => setBodyContains(e.target.value)} placeholder="ok" />
               </label>
+              {templateId === "api_health_monitor" && (
+                <>
+                  <label className="auto-field">
+                    <span>JSON path (optional)</span>
+                    <input className="field" value={jsonPath} onChange={(e) => setJsonPath(e.target.value)} placeholder="status" />
+                  </label>
+                  <label className="auto-field">
+                    <span>Expected JSON value</span>
+                    <input className="field" value={jsonValue} onChange={(e) => setJsonValue(e.target.value)} placeholder="ok" />
+                  </label>
+                </>
+              )}
             </div>
           )}
 

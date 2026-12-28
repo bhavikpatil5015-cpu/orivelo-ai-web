@@ -2,6 +2,7 @@ import { z } from "zod";
 import { AUTOMATION_TEMPLATES, automationCreateSchema } from "@/lib/automations";
 import { identity } from "@/server/auth";
 import { admin, body, checkDistributedRateLimit, Problem, route } from "@/server/security";
+import { isWorkersAiAvailable } from "@/server/workers-ai";
 import {
   createAutomation,
   interpretAutomationPrompt,
@@ -14,12 +15,16 @@ export const GET = route(async (req) => {
   const params = new URL(req.url).searchParams;
   const search = params.get("search") ?? "";
   const status = params.get("status") ?? "";
-  const data = await listAutomationsDashboard(id, { search, status });
+  const [data, workersAiAvailable] = await Promise.all([
+    listAutomationsDashboard(id, { search, status }),
+    isWorkersAiAvailable(),
+  ]);
   return {
     ...data,
     templates: AUTOMATION_TEMPLATES,
     isAdmin: admin(id),
     capabilities: {
+      workersAiAvailable,
       webSearchConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
       githubConfigured: Boolean(process.env.GITHUB_TOKEN?.trim()),
       webhookHmacConfigured: Boolean(

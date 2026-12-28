@@ -6,7 +6,10 @@ import {
   AUTOMATION_TEMPLATES,
   automationCreateSchema,
   computeNextRunAt,
+  formatScheduleLabel,
   isAutomationCreationPrompt,
+  isAutomationPrompt,
+  parseAutomationManagementCommand,
   parseAutomationPrompt,
   validateCronExpression,
 } from "../src/lib/automations.ts";
@@ -17,6 +20,7 @@ import {
   evaluateJsonPathEquals,
   fenceUntrustedText,
   hmacSha256Hex,
+  isValidGithubRepo,
   requiresApprovalGate,
   safeMonitorFetch,
   sha256Hex,
@@ -136,12 +140,22 @@ test("SSRF protection blocks private hosts, non-HTTPS, credentials, ports, and u
   const blocked = [
     "http://example.com",
     "https://localhost/health",
+    "https://localhost./health",
     "https://127.0.0.1/admin",
+    "https://127.0.0.1./admin",
+    "https://127.0.0.01/admin",
     "https://10.0.0.1/internal",
     "https://169.254.169.254/latest/meta-data/",
     "https://192.168.1.10/",
     "https://172.16.0.5/",
     "https://[::1]/",
+    "https://[::ffff:127.0.0.1]/",
+    "https://[::ffff:7f00:1]/",
+    "https://[::ffff:a9fe:a9fe]/",
+    "https://[64:ff9b::7f00:1]/",
+    "https://[0:0:0:0:0:ffff:127.0.0.1]/",
+    "https://[100::1]/",
+    "https://[2001:db8::1]/",
     "https://user:pass@example.com/",
     "https://example.com:8443/",
     "https://service.internal/health",
@@ -151,6 +165,9 @@ test("SSRF protection blocks private hosts, non-HTTPS, credentials, ports, and u
     assert.equal(validateMonitorUrl(url).ok, false, `should block ${url}`);
   }
   assert.equal(validateMonitorUrl("https://example.com/health").ok, true);
+  assert.equal(isValidGithubRepo("org/repo"), true);
+  assert.equal(isValidGithubRepo("../etc/passwd"), false);
+  assert.equal(isValidGithubRepo("org/repo/extra"), false);
 
   // Redirect to cloud metadata must be blocked on second hop.
   await assert.rejects(
@@ -274,16 +291,35 @@ test("executeAutomation runs website monitor, approval gates, and recursion guar
     updated_at: new Date().toISOString(),
   };
 
+  const checkpoints = [];
   const okRes = await executeAutomation({
     automation: baseAutomation,
     runId: crypto.randomUUID(),
     inputPayload: {},
+    attempt: 1,
+    onCheckpoint: async (cp) => { checkpoints.push(cp.phase); },
     signal: AbortSignal.timeout(5000),
     fetchImpl: async () => new Response('{"status":"ok"}', { status: 200 }),
   });
   assert.equal(okRes.outcome, "completed");
   assert.equal(okRes.neuronsEstimated, 0);
   assert.equal(okRes.shouldNotify, false);
+  assert.deepEqual(checkpoints, ["preflight_completed", "executing", "executed"]);
+
+  // PR review validates GitHub repo format against traversal/injection
+  const badPr = await executeAutomation({
+    automation: {
+      ...baseAutomation,
+      template_id: "pr_review",
+      target_ref: { githubRepo: "../../secrets", prNumber: 5 },
+      permissions: { ...baseAutomation.permissions, allowAiInference: true },
+    },
+    runId: crypto.randomUUID(),
+    inputPayload: {},
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(badPr.outcome, "failed");
+  assert.match(badPr.error ?? "", /invalid github repository/i);
 
   const downRes = await executeAutomation({
     automation: baseAutomation,
@@ -320,6 +356,51 @@ test("executeAutomation runs website monitor, approval gates, and recursion guar
     signal: AbortSignal.timeout(5000),
   });
   assert.equal(gated.outcome, "awaiting_approval");
+});
+
+test("NL chat management commands handle list, pause, resume, run, cancel, edit, delete safely", () => {
+  assert.deepEqual(parseAutomationManagementCommand("list my active automations"), {
+    type: "list",
+    statusFilter: "active",
+  });
+  assert.deepEqual(parseAutomationManagementCommand("pause my website monitor"), {
+    type: "pause",
+    query: "website",
+  });
+  assert.deepEqual(parseAutomationManagementCommand("resume the daily briefing"), {
+    type: "resume",
+    query: "daily briefing",
+  });
+  assert.deepEqual(parseAutomationManagementCommand("run my example.com monitor now"), {
+    type: "run_now",
+    query: "example.com",
+  });
+  assert.deepEqual(parseAutomationManagementCommand("cancel my running website monitor"), {
+    type: "cancel",
+    query: "website",
+  });
+  assert.deepEqual(parseAutomationManagementCommand("delete my example.com monitor"), {
+    type: "delete",
+    query: "example.com",
+  });
+  const edited = parseAutomationManagementCommand(
+    "reschedule my website monitor to every 15 minutes",
+  );
+  assert.equal(edited?.type, "edit");
+  assert.equal(edited?.schedulePatch?.intervalMinutes, 15);
+  assert.equal(edited?.triggerType, "recurring");
+
+  // Meta questions and unrelated prompts must NOT be hijacked.
+  assert.equal(parseAutomationManagementCommand("How do I pause an automation?"), null);
+  assert.equal(parseAutomationManagementCommand("Pause the timer in React using useEffect"), null);
+  assert.equal(isAutomationPrompt("list my automations"), true);
+  assert.equal(isAutomationPrompt("What is TypeScript?"), false);
+
+  // Schedule label must not contain raw markdown backticks.
+  assert.equal(
+    formatScheduleLabel("recurring", { frequency: "cron", cron: "0 9 * * 1-5", missedPolicy: "skip" }, "UTC").includes("`"),
+    false,
+  );
 });
 
 test("PostgreSQL automations migration enforces RLS, isolation, idempotency, leases, recovery, dead-letter, and kill switch", async () => {

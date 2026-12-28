@@ -21,6 +21,7 @@ import type {
 import {
   evaluateJsonPathEquals,
   fenceUntrustedText,
+  isValidGithubRepo,
   requiresApprovalGate,
   safeMonitorFetch,
   sanitizeOutputSummary,
@@ -185,6 +186,12 @@ async function loadStudioProjectFiles(userId: string, projectId: string): Promis
 }
 
 async function fetchGithubPullRequest(repo: string, prNumber: number, signal: AbortSignal) {
+  if (!isValidGithubRepo(repo) || !Number.isSafeInteger(prNumber) || prNumber < 1 || prNumber > 10_000_000) {
+    return {
+      ok: false as const,
+      reason: "Invalid GitHub repository (expected owner/repo) or pull request number.",
+    };
+  }
   const token = process.env.GITHUB_TOKEN?.trim();
   if (!token) {
     return {
@@ -247,14 +254,21 @@ export async function executeAutomation(params: {
   inputPayload: Record<string, unknown>;
   approved?: boolean;
   hookDepth?: number;
+  attempt?: number;
+  checkpoint?: Record<string, unknown>;
+  onCheckpoint?: (cp: Record<string, unknown>) => Promise<void>;
   signal: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<ExecutionResult> {
-  const { automation, inputPayload, signal } = params;
+  const { automation, inputPayload, signal, onCheckpoint } = params;
   const steps: ExecutionStepRecord[] = [];
   const hookDepth = params.hookDepth ?? 0;
   const maxHookDepth = Math.min(3, automation.budget?.maxHookDepth ?? 2);
   let neuronsEstimated = 0;
+  const saveCp = async (cp: Record<string, unknown>) => {
+    if (!onCheckpoint) return;
+    await onCheckpoint({ ...cp, updatedAt: new Date().toISOString() }).catch(() => {});
+  };
 
   // 1. Before-execution hook (recursion-guarded)
   const beforeStarted = Date.now();
@@ -288,6 +302,12 @@ export async function executeAutomation(params: {
     status: "completed",
     detail: `Validated budget, permissions, and hook depth (${hookDepth}/${maxHookDepth}).`,
     durationMs: Date.now() - beforeStarted,
+  });
+  await saveCp({
+    phase: "preflight_completed",
+    templateId: automation.template_id ?? "custom",
+    attempt: params.attempt ?? 1,
+    hookDepth,
   });
 
   // 2. Approval Gate Check
@@ -327,6 +347,8 @@ export async function executeAutomation(params: {
   let shouldNotify = Boolean(automation.notifications?.onSuccess);
   let notificationKind: ExecutionResult["notificationKind"] = "completed";
   let notificationSeverity: ExecutionResult["notificationSeverity"] = "success";
+
+  await saveCp({ phase: "executing", templateId: tpl, attempt: params.attempt ?? 1 });
 
   try {
     if (tpl === "website_monitor" || tpl === "api_health_monitor") {
@@ -539,8 +561,10 @@ export async function executeAutomation(params: {
         durationMs: Date.now() - execStarted,
       });
     } else if (tpl === "pr_review") {
-      const repo = automation.target_ref?.githubRepo ?? (typeof inputPayload.repo === "string" ? inputPayload.repo : undefined);
-      const prNumber = automation.target_ref?.prNumber ?? (typeof inputPayload.prNumber === "number" ? inputPayload.prNumber : undefined);
+      const rawRepo = automation.target_ref?.githubRepo ?? (typeof inputPayload.repo === "string" ? inputPayload.repo : undefined);
+      const repo = rawRepo?.trim();
+      const rawPr = automation.target_ref?.prNumber ?? (typeof inputPayload.prNumber === "number" ? inputPayload.prNumber : Number(inputPayload.prNumber));
+      const prNumber = Number.isSafeInteger(rawPr) && rawPr > 0 ? rawPr : undefined;
       if (!repo || !prNumber) {
         runtimeLimitation = "Link a GitHub repository (owner/repo) and PR number, or send them via an authenticated webhook payload.";
         summary = runtimeLimitation;
@@ -549,6 +573,22 @@ export async function executeAutomation(params: {
           phase: "execute",
           name: "Pull Request Review",
           status: "skipped",
+          detail: runtimeLimitation,
+          durationMs: Date.now() - execStarted,
+        });
+      } else if (!isValidGithubRepo(repo)) {
+        runtimeLimitation = "Invalid GitHub repository format. Expected owner/repo.";
+        summary = runtimeLimitation;
+        outcome = "failed";
+        error = runtimeLimitation;
+        shouldNotify = Boolean(automation.notifications?.onFailure);
+        notificationKind = "failed";
+        notificationSeverity = "warning";
+        data = { status: "invalid_target" };
+        steps.push({
+          phase: "execute",
+          name: "Validate GitHub Target",
+          status: "failed",
           detail: runtimeLimitation,
           durationMs: Date.now() - execStarted,
         });
@@ -656,6 +696,13 @@ export async function executeAutomation(params: {
 
   // 4. After-execution verification & hook
   const afterStarted = Date.now();
+  await saveCp({
+    phase: "executed",
+    templateId: tpl,
+    outcome,
+    neuronsEstimated,
+    attempt: params.attempt ?? 1,
+  });
   const afterHook: Record<string, unknown> = {
     ok: outcome === "completed",
     verified: true,

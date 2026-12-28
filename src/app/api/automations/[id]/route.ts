@@ -44,6 +44,13 @@ export const PATCH = route(async (req) => {
 
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  const rl = await checkDistributedRateLimit("automations:write", id, 30, 60);
+  if (!rl.ok) {
+    throw new Problem(429, `Rate limited. Retry in ${rl.retryAfterSeconds}s.`, {
+      code: "rate_limit",
+      retryAfterSeconds: rl.retryAfterSeconds,
+    });
+  }
   const automationId = extractId(req);
   const input = await body(req, z.object({ action: z.literal("duplicate") }));
   if (input.action === "duplicate") {
@@ -54,6 +61,13 @@ export const POST = route(async (req) => {
 
 export const DELETE = route(async (req) => {
   const { id } = await identity(req);
+  const rl = await checkDistributedRateLimit("automations:write", id, 30, 60);
+  if (!rl.ok) {
+    throw new Problem(429, `Rate limited. Retry in ${rl.retryAfterSeconds}s.`, {
+      code: "rate_limit",
+      retryAfterSeconds: rl.retryAfterSeconds,
+    });
+  }
   const automationId = extractId(req);
   return deleteAutomation(id, automationId);
 });

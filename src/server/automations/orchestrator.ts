@@ -11,8 +11,10 @@ import {
   automationCreateSchema,
   automationUpdateSchema,
   computeNextRunAt,
+  formatScheduleLabel,
   getAutomationTemplate,
   parseAutomationPrompt,
+  type AutomationChatCommand,
   type AutomationCreateInput,
   type AutomationUpdateInput,
   type ParsedAutomationDraft,
@@ -201,7 +203,7 @@ export async function listAutomationsDashboard(
     runsQuery,
     db
       .from("automation_notifications")
-      .select("*")
+      .select("id,automation_id,run_id,conversation_id,kind,severity,title,body,read_at,created_at")
       .eq("user_id", userId)
       .order("created_at", { ascending: false })
       .limit(30),
@@ -210,8 +212,14 @@ export async function listAutomationsDashboard(
   dbError(autoRes.error, "Unable to list automations.");
   dbError(runsRes.error, "Unable to list automation runs.");
 
+  const allLoaded = autoRes.data ?? [];
+  const automationNames: Record<string, string> = {};
+  for (const a of allLoaded) {
+    automationNames[String(a.id)] = String(a.name ?? "Automation");
+  }
+
   const search = options.search?.trim().toLowerCase() ?? "";
-  const automations = (autoRes.data ?? []).filter((a) => {
+  const automations = allLoaded.filter((a) => {
     if (!search) return true;
     return (
       String(a.name ?? "").toLowerCase().includes(search) ||
@@ -223,6 +231,7 @@ export async function listAutomationsDashboard(
   return {
     summary,
     automations,
+    automationNames,
     runs: runsRes.data ?? [],
     notifications: notifRes.data ?? [],
   };
@@ -461,14 +470,22 @@ export async function updateAutomation(
   const scheduleConfig = (patch.scheduleConfig ?? existing.schedule_config) as ScheduleConfig;
   const timezone = resolveTimezone(patch.timezone ?? existing.timezone);
 
+  const scheduleChanged =
+    patch.status !== undefined ||
+    patch.triggerType !== undefined ||
+    patch.scheduleConfig !== undefined ||
+    patch.timezone !== undefined;
+
   const nextRun =
-    status === "active"
-      ? computeNextRunAt(triggerType, scheduleConfig, timezone, new Date())
-      : null;
+    status !== "active"
+      ? null
+      : scheduleChanged || !existing.next_run_at
+        ? computeNextRunAt(triggerType, scheduleConfig, timezone, new Date())
+        : new Date(existing.next_run_at);
 
   const updatePayload: Record<string, unknown> = {
     updated_at: new Date().toISOString(),
-    next_run_at: nextRun ? nextRun.toISOString() : null,
+    next_run_at: nextRun && Number.isFinite(nextRun.getTime()) ? nextRun.toISOString() : null,
   };
   if (patch.name !== undefined) updatePayload.name = patch.name;
   if (patch.description !== undefined) updatePayload.description = patch.description;
@@ -577,8 +594,9 @@ export async function enqueueRun(params: {
   idempotencyKey: string;
   inputPayload?: Record<string, unknown>;
   scheduledFor?: string | null;
+  settings?: Awaited<ReturnType<typeof getAutomationSettings>>;
 }) {
-  const settings = await getAutomationSettings();
+  const settings = params.settings ?? (await getAutomationSettings());
   if (settings.killSwitch) {
     throw new Problem(
       503,
@@ -647,20 +665,34 @@ async function processClaimedRun(params: {
   runId: string;
   automation: AutomationRow;
   inputPayload: Record<string, unknown>;
+  attempt?: number;
+  checkpoint?: Record<string, unknown>;
   approved?: boolean;
   signal: AbortSignal;
 }) {
   const db = database();
+  const attempt = Math.max(1, params.attempt ?? 1);
+  const saveCheckpoint = async (cp: Record<string, unknown>) => {
+    await db.rpc("automation_heartbeat_run", {
+      p_worker_id: params.workerId,
+      p_run_id: params.runId,
+      p_lease_seconds: 90,
+      p_checkpoint: cp,
+    });
+  };
   const result = await executeAutomation({
     automation: params.automation,
     runId: params.runId,
     inputPayload: params.inputPayload,
     approved: params.approved,
+    attempt,
+    checkpoint: params.checkpoint,
+    onCheckpoint: saveCheckpoint,
     signal: params.signal,
   });
 
   if (result.steps.length > 0) {
-    await db
+    const stepRes = await db
       .from("automation_run_steps")
       .upsert(
         result.steps.map((s, idx) => ({
@@ -677,8 +709,17 @@ async function processClaimedRun(params: {
         })),
         { onConflict: "run_id,step_index" },
       );
+    if (stepRes.error) {
+      logDiagnosticEvent("warn", {
+        scope: "run",
+        event: "automation_steps_persist_failed",
+        requestId: params.runId,
+        errorCategory: stepRes.error.code ?? "db_error",
+      });
+    }
   }
 
+  const retryDelaySeconds = Math.min(3600, 60 * Math.pow(2, Math.max(0, attempt - 1)));
   const finalStatusRes = await db.rpc("automation_complete_run", {
     p_worker_id: params.workerId,
     p_run_id: params.runId,
@@ -687,11 +728,20 @@ async function processClaimedRun(params: {
     p_data: result.data,
     p_error: result.error ?? null,
     p_neurons: result.neuronsEstimated,
-    p_retry_delay_seconds: 60,
+    p_retry_delay_seconds: retryDelaySeconds,
     p_runtime_limitation: result.runtimeLimitation ?? null,
     p_before_hook: result.beforeHook,
     p_after_hook: result.afterHook,
   });
+  if (finalStatusRes.error) {
+    logDiagnosticEvent("warn", {
+      scope: "run",
+      event: "automation_complete_failed",
+      requestId: params.runId,
+      errorCategory: finalStatusRes.error.code ?? "lease_lost",
+    });
+    return { status: "lease_lost", result };
+  }
   const finalStatus = String(finalStatusRes.data ?? result.outcome);
 
   if (result.shouldNotify || finalStatus === "dead_letter") {
@@ -745,15 +795,39 @@ export async function runAutomationNow(
   dbError(autoRes.error, "Unable to load automation.");
   if (!autoRes.data) throw new Problem(404, "Automation not found.");
   const automation = autoRes.data as AutomationRow;
+  const settings = await getAutomationSettings();
   const key = options.idempotencyKey?.trim() || `manual:${crypto.randomUUID()}`;
   const enqueued = await enqueueRun({
     automation,
     triggerSource: "manual",
     idempotencyKey: key,
     inputPayload: options.inputPayload,
+    settings,
   });
   if (enqueued.deduplicated) {
     return { run: enqueued.run, deduplicated: true };
+  }
+
+  // Enforce global & per-user concurrency before executing inline.
+  const nowIso = new Date().toISOString();
+  const [globalActive, userActive] = await Promise.all([
+    db
+      .from("automation_runs")
+      .select("id", { count: "exact", head: true })
+      .eq("status", "running")
+      .or(`lease_expires_at.is.null,lease_expires_at.gt.${nowIso}`),
+    db
+      .from("automation_runs")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", userId)
+      .eq("status", "running")
+      .or(`lease_expires_at.is.null,lease_expires_at.gt.${nowIso}`),
+  ]);
+  if (
+    (globalActive.count ?? 0) >= settings.globalMaxConcurrent ||
+    (userActive.count ?? 0) >= settings.perUserMaxConcurrent
+  ) {
+    return { run: enqueued.run, deduplicated: false, status: "queued" };
   }
 
   const workerId = `inline:${crypto.randomUUID().slice(0, 12)}`;
@@ -764,9 +838,9 @@ export async function runAutomationNow(
       attempt: 1,
       lease_owner: workerId,
       lease_expires_at: new Date(Date.now() + 90_000).toISOString(),
-      heartbeat_at: new Date().toISOString(),
-      started_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      heartbeat_at: nowIso,
+      started_at: nowIso,
+      updated_at: nowIso,
     })
     .eq("id", enqueued.run.id)
     .eq("status", "queued")
@@ -782,6 +856,7 @@ export async function runAutomationNow(
     runId: enqueued.run.id,
     automation,
     inputPayload: options.inputPayload ?? {},
+    attempt: 1,
     approved: options.approved,
     signal: options.signal,
   });
@@ -824,7 +899,7 @@ export async function controlAutomationRun(
     if (!["queued", "running", "awaiting_approval", "paused"].includes(run.status)) {
       throw new Problem(409, `Cannot cancel a run in state "${run.status}".`);
     }
-    await db
+    const cancelled = await db
       .from("automation_runs")
       .update({
         status: "cancelled",
@@ -834,6 +909,17 @@ export async function controlAutomationRun(
         updated_at: new Date().toISOString(),
       })
       .eq("id", runId)
+      .eq("user_id", userId)
+      .in("status", ["queued", "running", "awaiting_approval", "paused"])
+      .select("id")
+      .maybeSingle();
+    if (!cancelled.data) {
+      throw new Problem(409, "Run state changed before cancellation could complete.");
+    }
+    await db
+      .from("automations")
+      .update({ last_status: "cancelled", updated_at: new Date().toISOString() })
+      .eq("id", run.automation_id)
       .eq("user_id", userId);
     await writeAuditLog({ userId, automationId: run.automation_id, runId, actor: "user", action: "cancel_run" });
     return { ok: true, status: "cancelled" };
@@ -843,7 +929,7 @@ export async function controlAutomationRun(
     if (run.status !== "awaiting_approval") {
       throw new Problem(409, "Run is not awaiting approval.");
     }
-    await db
+    const rejected = await db
       .from("automation_runs")
       .update({
         status: "cancelled",
@@ -852,6 +938,17 @@ export async function controlAutomationRun(
         updated_at: new Date().toISOString(),
       })
       .eq("id", runId)
+      .eq("user_id", userId)
+      .eq("status", "awaiting_approval")
+      .select("id")
+      .maybeSingle();
+    if (!rejected.data) {
+      throw new Problem(409, "Run is no longer awaiting approval.");
+    }
+    await db
+      .from("automations")
+      .update({ last_status: "cancelled", updated_at: new Date().toISOString() })
+      .eq("id", run.automation_id)
       .eq("user_id", userId);
     await writeAuditLog({ userId, automationId: run.automation_id, runId, actor: "user", action: "reject_run" });
     return { ok: true, status: "cancelled" };
@@ -871,21 +968,30 @@ export async function controlAutomationRun(
       throw new Problem(409, "Run is not awaiting approval.");
     }
     const workerId = `approve:${crypto.randomUUID().slice(0, 12)}`;
-    await db
+    const claimed = await db
       .from("automation_runs")
       .update({
         status: "running",
         lease_owner: workerId,
         lease_expires_at: new Date(Date.now() + 90_000).toISOString(),
+        heartbeat_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       })
       .eq("id", runId)
-      .eq("user_id", userId);
+      .eq("user_id", userId)
+      .eq("status", "awaiting_approval")
+      .select("id")
+      .maybeSingle();
+    if (!claimed.data) {
+      throw new Problem(409, "Run was already approved or changed state.");
+    }
     const out = await processClaimedRun({
       workerId,
       runId,
       automation,
       inputPayload: (run.input_payload ?? {}) as Record<string, unknown>,
+      attempt: Math.max(1, Number(run.attempt ?? 1)),
+      checkpoint: (run.checkpoint ?? {}) as Record<string, unknown>,
       approved: true,
       signal,
     });
@@ -956,6 +1062,16 @@ export async function ingestWebhookEvent(params: {
     throw new Problem(401, verify.reason, { code: "webhook_unauthorized" });
   }
 
+  const incomingEventType =
+    params.headers.get("x-github-event")?.trim().slice(0, 60) ||
+    params.headers.get("x-orivelo-event-type")?.trim().slice(0, 60) ||
+    (typeof params.payload.event === "string" ? params.payload.event.trim().slice(0, 60) : "") ||
+    verify.method;
+  const expectedEventType = automation.event_conditions?.eventType?.trim();
+  const isFiltered =
+    Boolean(expectedEventType) &&
+    incomingEventType.toLowerCase() !== expectedEventType!.toLowerCase();
+
   const rawEventId =
     params.headers.get("x-orivelo-event-id")?.trim() ||
     params.headers.get("x-github-delivery")?.trim() ||
@@ -967,10 +1083,10 @@ export async function ingestWebhookEvent(params: {
       automation_id: automation.id,
       user_id: automation.user_id,
       event_id: rawEventId.slice(0, 160),
-      source: params.headers.get("x-github-event")?.slice(0, 60) || verify.method,
+      source: incomingEventType,
       signature_valid: true,
       payload: params.payload,
-      status: "accepted",
+      status: isFiltered ? "filtered" : "accepted",
     })
     .select("id")
     .single();
@@ -979,6 +1095,16 @@ export async function ingestWebhookEvent(params: {
     return { ok: true, deduplicated: true, eventId: rawEventId };
   }
   dbError(eventInsert.error, "Unable to persist webhook event.");
+
+  if (isFiltered) {
+    return {
+      ok: true,
+      filtered: true,
+      deduplicated: false,
+      eventId: rawEventId,
+      reason: `Event "${incomingEventType}" did not match filter "${expectedEventType}".`,
+    };
+  }
 
   const enqueued = await enqueueRun({
     automation,
@@ -1068,10 +1194,16 @@ export async function dispatchDueAutomations(options: {
           triggerSource: row.trigger_type === "condition" ? "condition" : "schedule",
           idempotencyKey: `sched:${dueAt}`,
           scheduledFor: dueAt,
+          settings,
         });
         materialized += 1;
-      } catch {
-        // Quota or kill-switch blocked enqueue; next_run_at already advanced to avoid hot-looping.
+      } catch (err) {
+        logDiagnosticEvent("warn", {
+          scope: "run",
+          event: "automation_schedule_skipped",
+          requestId: row.id,
+          errorCategory: err instanceof Problem ? (err.code ?? `http_${err.status}`) : "enqueue_failed",
+        });
       }
     }
   }
@@ -1090,6 +1222,8 @@ export async function dispatchDueAutomations(options: {
       run_id: string;
       automation_id: string;
       user_id: string;
+      attempt: number;
+      checkpoint: Record<string, unknown>;
       input_payload: Record<string, unknown>;
       reclaimed: boolean;
     };
@@ -1112,6 +1246,8 @@ export async function dispatchDueAutomations(options: {
       runId: claimed.run_id,
       automation: autoRes.data as AutomationRow,
       inputPayload: claimed.input_payload ?? {},
+      attempt: Math.max(1, Number(claimed.attempt ?? 1)),
+      checkpoint: claimed.checkpoint ?? {},
       signal: options.signal ?? AbortSignal.timeout(45_000),
     });
     processed += 1;
@@ -1134,6 +1270,242 @@ export async function markNotificationsRead(userId: string, notificationIds?: st
   const res = await query;
   dbError(res.error, "Unable to update notifications.");
   return { ok: true };
+}
+
+/**
+ * Resolves and executes natural-language automation management commands directly from chat.
+ */
+export async function handleAutomationChatCommand(
+  userId: string,
+  command: AutomationChatCommand,
+  signal: AbortSignal,
+): Promise<{ introLine: string; cardPayload: Record<string, unknown> }> {
+  const db = database();
+  const listRes = await db
+    .from("automations")
+    .select(
+      "id,user_id,name,description,instructions,template_id,status,trigger_type,schedule_config,timezone,event_conditions,target_ref,permissions,notifications,hooks,budget,next_run_at,last_run_at,last_status,total_runs,success_count,failure_count,consecutive_failures,created_at,updated_at",
+    )
+    .eq("user_id", userId)
+    .order("updated_at", { ascending: false })
+    .limit(50);
+  dbError(listRes.error, "Unable to load your automations.");
+  const rows = (listRes.data ?? []) as AutomationRow[];
+
+  if (command.type === "list") {
+    const filtered = command.statusFilter
+      ? rows.filter((r) => r.status === command.statusFilter)
+      : rows;
+    return {
+      introLine:
+        filtered.length === 0
+          ? command.statusFilter
+            ? `You have no ${command.statusFilter} automations right now.`
+            : "You don't have any automations yet."
+          : `Found **${filtered.length}** automation${filtered.length === 1 ? "" : "s"}${command.statusFilter ? ` (${command.statusFilter})` : ""}.`,
+      cardPayload: {
+        state: "list",
+        name: command.statusFilter ? `${command.statusFilter} automations` : "Your Automations",
+        items: filtered.slice(0, 12).map((r) => ({
+          id: r.id,
+          name: r.name,
+          status: r.status,
+          scheduleLabel: formatScheduleLabel(r.trigger_type, r.schedule_config as ScheduleConfig, r.timezone),
+          lastStatus: r.last_status,
+        })),
+      },
+    };
+  }
+
+  const q = command.query.toLowerCase();
+  const exactMatches = rows.filter((r) => r.name.toLowerCase() === q);
+  const partialMatches =
+    exactMatches.length > 0
+      ? exactMatches
+      : rows.filter(
+          (r) =>
+            r.name.toLowerCase().includes(q) ||
+            (r.template_id ?? "").toLowerCase().replace(/_/g, " ").includes(q) ||
+            (r.event_conditions?.url ?? "").toLowerCase().includes(q) ||
+            r.instructions.toLowerCase().includes(q),
+        );
+
+  if (partialMatches.length === 0) {
+    return {
+      introLine: `I couldn't find an automation matching **"${command.query}"**.`,
+      cardPayload: {
+        state: "error",
+        name: command.query,
+        error: "No matching automation found. Try \"list my automations\" to see available names.",
+      },
+    };
+  }
+
+  if (partialMatches.length > 1) {
+    return {
+      introLine: `Multiple automations matched **"${command.query}"**. Which one did you mean?`,
+      cardPayload: {
+        state: "list",
+        name: `Matches for "${command.query}"`,
+        items: partialMatches.slice(0, 8).map((r) => ({
+          id: r.id,
+          name: r.name,
+          status: r.status,
+          scheduleLabel: formatScheduleLabel(r.trigger_type, r.schedule_config as ScheduleConfig, r.timezone),
+          lastStatus: r.last_status,
+        })),
+      },
+    };
+  }
+
+  const target = partialMatches[0];
+  const scheduleLabel = formatScheduleLabel(
+    target.trigger_type,
+    target.schedule_config as ScheduleConfig,
+    target.timezone,
+  );
+
+  if (command.type === "pause") {
+    const updated = await updateAutomation(userId, target.id, { status: "paused" });
+    return {
+      introLine: `Paused **${updated.automation.name}**.`,
+      cardPayload: {
+        state: "paused",
+        id: updated.automation.id,
+        name: updated.automation.name,
+        status: "paused",
+        scheduleLabel,
+        timezone: updated.automation.timezone,
+        requiresAi: Boolean(updated.automation.permissions?.allowAiInference),
+      },
+    };
+  }
+
+  if (command.type === "resume") {
+    const updated = await updateAutomation(userId, target.id, { status: "active" });
+    return {
+      introLine: `Resumed **${updated.automation.name}**.`,
+      cardPayload: {
+        state: "resumed",
+        id: updated.automation.id,
+        name: updated.automation.name,
+        status: "active",
+        scheduleLabel,
+        timezone: updated.automation.timezone,
+        nextRunAt: updated.automation.next_run_at,
+        requiresAi: Boolean(updated.automation.permissions?.allowAiInference),
+      },
+    };
+  }
+
+  if (command.type === "run_now") {
+    const ran = await runAutomationNow(userId, target.id, {
+      idempotencyKey: `chat:${target.id}:${crypto.randomUUID()}`,
+      signal,
+    });
+    const runStatus = String(ran.status ?? ran.run?.status ?? "queued");
+    return {
+      introLine: `Executed **${target.name}** → **${runStatus}**.`,
+      cardPayload: {
+        state: "run_completed",
+        id: target.id,
+        runId: ran.run?.id ?? null,
+        name: target.name,
+        status: runStatus,
+        scheduleLabel,
+        outputSummary: ran.run?.output_summary ?? null,
+        requiresAi: Boolean(target.permissions?.allowAiInference),
+      },
+    };
+  }
+
+  if (command.type === "cancel") {
+    const activeRun = await db
+      .from("automation_runs")
+      .select("id,status")
+      .eq("user_id", userId)
+      .eq("automation_id", target.id)
+      .in("status", ["queued", "running", "awaiting_approval", "paused"])
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (!activeRun.data) {
+      return {
+        introLine: `**${target.name}** has no active or queued run to cancel.`,
+        cardPayload: {
+          state: "error",
+          id: target.id,
+          name: target.name,
+          scheduleLabel,
+          error: "No active, queued, or awaiting-approval run found.",
+        },
+      };
+    }
+    await controlAutomationRun(userId, activeRun.data.id, "cancel", signal);
+    return {
+      introLine: `Cancelled the active run for **${target.name}**.`,
+      cardPayload: {
+        state: "cancelled",
+        id: target.id,
+        runId: activeRun.data.id,
+        name: target.name,
+        status: "cancelled",
+        scheduleLabel,
+      },
+    };
+  }
+
+  if (command.type === "delete") {
+    // Always require explicit confirmation click before deleting.
+    return {
+      introLine: `Confirm deletion of **${target.name}** (this removes its history and notifications).`,
+      cardPayload: {
+        state: "confirm_delete",
+        id: target.id,
+        name: target.name,
+        status: target.status,
+        scheduleLabel,
+        requiresAi: Boolean(target.permissions?.allowAiInference),
+      },
+    };
+  }
+
+  // edit / reschedule
+  const mergedSchedule: ScheduleConfig = {
+    ...(target.schedule_config as ScheduleConfig),
+    ...(command.schedulePatch ?? {}),
+  };
+  const nextTrigger = command.triggerType ?? target.trigger_type;
+  const patch: AutomationUpdateInput = {
+    ...(command.triggerType ? { triggerType: nextTrigger } : {}),
+    ...(command.schedulePatch ? { scheduleConfig: mergedSchedule } : {}),
+    ...(command.url
+      ? {
+          eventConditions: { ...target.event_conditions, url: command.url },
+          targetRef: { ...target.target_ref, url: command.url },
+        }
+      : {}),
+  };
+  const updated = await updateAutomation(userId, target.id, patch);
+  const newLabel = formatScheduleLabel(
+    updated.automation.trigger_type,
+    updated.automation.schedule_config as ScheduleConfig,
+    updated.automation.timezone,
+  );
+  return {
+    introLine: `Updated **${updated.automation.name}** (${newLabel}).`,
+    cardPayload: {
+      state: "updated",
+      id: updated.automation.id,
+      name: updated.automation.name,
+      status: updated.automation.status,
+      scheduleLabel: newLabel,
+      timezone: updated.automation.timezone,
+      nextRunAt: updated.automation.next_run_at,
+      targetUrl: updated.automation.event_conditions?.url ?? updated.automation.target_ref?.url ?? null,
+      requiresAi: Boolean(updated.automation.permissions?.allowAiInference),
+    },
+  };
 }
 
 export { deriveWebhookSigningSecret };

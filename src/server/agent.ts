@@ -2,7 +2,7 @@ import { researchPlan, research } from "./research.ts";
 import type { Activity } from "./browser.ts";
 import { understand, preparePlan } from "../lib/planning.ts";
 import { routeInternalCapabilities } from "../lib/internal-router.ts";
-import { isAutomationCreationPrompt } from "../lib/automations.ts";
+import { isAutomationPrompt } from "../lib/automations.ts";
 import { classifyPrompt, type PromptClassification } from "../lib/route-engine.ts";
 import {
   buildOriveloSystemPrompt,
@@ -51,7 +51,7 @@ export function orchestrate(
       conversationTurns: history.length,
       structuredOutput: input.structured,
     });
-  const isAutoPrompt = isAutomationCreationPrompt(input.prompt);
+  const isAutoPrompt = isAutomationPrompt(input.prompt);
   const web = isAutoPrompt ? undefined : researchPlan(input);
   if (input.automatic) {
     input.kind = classification.pipeline;

@@ -6,7 +6,7 @@
  */
 
 import { researchIntent } from "./router.ts";
-import { isAutomationCreationPrompt } from "./automations.ts";
+import { isAutomationPrompt } from "./automations.ts";
 
 export type InternalCapabilityId =
   | "research_engine"
@@ -93,7 +93,7 @@ export function routeInternalCapabilities(
     return { kind: "simple", capabilities: [], skills: [], statuses: [] };
   }
 
-  if (isAutomationCreationPrompt(q)) {
+  if (isAutomationPrompt(q)) {
     const caps: InternalCapabilityId[] = ["automation_engine", "scheduling"];
     if (/\b(?:website|site|api|uptime|endpoint|monitor|health)\b/i.test(q)) {
       caps.push("monitoring");

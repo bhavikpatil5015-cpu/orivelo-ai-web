@@ -115,9 +115,11 @@ const CodeBlock = memo(function CodeBlock({
 
   const limit = streaming ? STREAM_HIGHLIGHT_LIMIT : STATIC_HIGHLIGHT_LIMIT;
   const highlighted = useMemo(() => {
-    if (!rawCode || rawCode.length > limit) return null;
+    if (language === "orivelo-automation" || !rawCode || rawCode.length > limit) {
+      return null;
+    }
     return tokenizeCode(rawCode);
-  }, [rawCode, limit]);
+  }, [language, rawCode, limit]);
 
   async function handleCopy() {
     const text = preRef.current?.textContent ?? "";

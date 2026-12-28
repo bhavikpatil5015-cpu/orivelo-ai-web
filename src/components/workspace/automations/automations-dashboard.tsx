@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bell,
   Check,
   Clock,
   Copy,
+  KeyRound,
   Pause,
   Pencil,
   Play,
@@ -83,6 +84,7 @@ interface RunRecord {
   max_attempts: number;
   started_at: string | null;
   finished_at: string | null;
+  checkpoint?: Record<string, unknown> | null;
   output_summary: string | null;
   error_message: string | null;
   runtime_limitation: string | null;
@@ -114,6 +116,7 @@ interface NotificationRecord {
 }
 
 interface Capabilities {
+  workersAiAvailable?: boolean;
   webSearchConfigured: boolean;
   githubConfigured: boolean;
   webhookHmacConfigured: boolean;
@@ -164,6 +167,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
     globalMaxConcurrent: 6,
   });
   const [automations, setAutomations] = useState<AutomationRecord[]>([]);
+  const [automationNames, setAutomationNames] = useState<Record<string, string>>({});
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [templates, setTemplates] = useState<AutomationTemplate[]>([]);
@@ -171,6 +175,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
   const [isAdmin, setIsAdmin] = useState(false);
 
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [nlPrompt, setNlPrompt] = useState("");
   const [interpreting, setInterpreting] = useState(false);
@@ -180,18 +185,39 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
   const [editorInitial, setEditorInitial] = useState<Partial<AutomationCreateInput> | undefined>();
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [newWebhookToken, setNewWebhookToken] = useState<{ name: string; token: string; url: string } | null>(null);
   const [selectedRun, setSelectedRun] = useState<{ run: RunRecord; steps: RunStepRecord[] } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const notify = (msg: string) => {
+    clearTimeout(toastTimerRef.current);
     setToast(msg);
-    setTimeout(() => setToast(""), 3500);
+    toastTimerRef.current = setTimeout(() => setToast(""), 3500);
   };
+
+  useEffect(() => {
+    return () => clearTimeout(toastTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  useEffect(() => {
+    if (!selectedRun) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setSelectedRun(null);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedRun]);
 
   const load = useCallback(async () => {
     try {
       const qs = new URLSearchParams();
-      if (search.trim()) qs.set("search", search.trim());
+      if (debouncedSearch) qs.set("search", debouncedSearch);
       if (statusFilter !== "all") qs.set("status", statusFilter);
       const data = (await api(
         userId,
@@ -200,6 +226,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
       )) as {
         summary: Summary;
         automations: AutomationRecord[];
+        automationNames?: Record<string, string>;
         runs: RunRecord[];
         notifications: NotificationRecord[];
         templates: AutomationTemplate[];
@@ -209,6 +236,9 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
       setError("");
       setSummary(data.summary);
       setAutomations(data.automations);
+      if (data.automationNames) {
+        setAutomationNames((prev) => ({ ...prev, ...data.automationNames }));
+      }
       setRuns(data.runs);
       setNotifications(data.notifications);
       setTemplates(data.templates);
@@ -219,7 +249,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
     } finally {
       setLoading(false);
     }
-  }, [userId, search, statusFilter]);
+  }, [userId, debouncedSearch, statusFilter]);
 
   useEffect(() => {
     let active = true;
@@ -325,10 +355,32 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
     }
   }
 
+  async function handleRotateWebhook(a: AutomationRecord) {
+    setBusyId(a.id);
+    try {
+      const res = (await api(userId, `automations/${a.id}`, "PATCH", {
+        rotateWebhookToken: true,
+      })) as { webhookToken?: string };
+      if (res.webhookToken) {
+        setNewWebhookToken({
+          name: a.name,
+          token: res.webhookToken,
+          url: `${window.location.origin}/api/automations/webhooks/${a.id}`,
+        });
+        notify(`Rotated webhook token for "${a.name}"`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not rotate webhook token.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleDelete(a: AutomationRecord) {
     setBusyId(a.id);
     try {
       await api(userId, `automations/${a.id}`, "DELETE");
+      setConfirmDeleteId(null);
       notify(`Deleted "${a.name}"`);
       await load();
     } catch (err) {
@@ -366,10 +418,11 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
     }
   }
 
-  async function handleMarkAllRead() {
+  async function handleMarkNotificationRead(notificationIds?: string[]) {
     try {
       await api(userId, "automations", "POST", {
         action: "mark_notifications_read",
+        ...(notificationIds ? { notificationIds } : {}),
       });
       await load();
     } catch (err) {
@@ -422,7 +475,8 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
     setEditorOpen(true);
   }
 
-  const nameById = new Map(automations.map((a) => [a.id, a.name]));
+  const resolveName = (id: string) =>
+    automationNames[id] ?? automations.find((a) => a.id === id)?.name ?? "Automation run";
 
   return (
     <div className="module-page auto-page">
@@ -586,9 +640,28 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
         <div className="card auto-webhook-banner">
           <div className="auto-draft-head">
             <strong>Webhook credentials for {newWebhookToken.name} (shown once)</strong>
-            <button type="button" className="iconbtn" onClick={() => setNewWebhookToken(null)} aria-label="Close">
-              <X size={14} />
-            </button>
+            <div className="auto-row-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(
+                      `curl -X POST "${newWebhookToken.url}" -H "Authorization: Bearer ${newWebhookToken.token}" -H "Content-Type: application/json" -d '{"event":"ping"}'`,
+                    )
+                    .then(
+                      () => notify("Copied curl command."),
+                      () => notify("Copy failed — select manually."),
+                    );
+                }}
+              >
+                <Copy size={12} aria-hidden="true" />
+                Copy curl
+              </button>
+              <button type="button" className="iconbtn" onClick={() => setNewWebhookToken(null)} aria-label="Close">
+                <X size={14} />
+              </button>
+            </div>
           </div>
           <code className="auto-code-line">POST {newWebhookToken.url}</code>
           <code className="auto-code-line">Authorization: Bearer {newWebhookToken.token}</code>
@@ -731,15 +804,54 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
                       <Check size={14} />
                     </button>
                   )}
+                  {a.trigger_type === "webhook" && (
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      disabled={busyId === a.id}
+                      onClick={() => void handleRotateWebhook(a)}
+                      title="Rotate webhook token"
+                      aria-label={`Rotate webhook token for ${a.name}`}
+                    >
+                      <KeyRound size={14} />
+                    </button>
+                  )}
                   <button type="button" className="iconbtn" onClick={() => openEdit(a)} title="Edit" aria-label={`Edit ${a.name}`}>
                     <Pencil size={14} />
                   </button>
                   <button type="button" className="iconbtn" disabled={busyId === a.id} onClick={() => void handleDuplicate(a)} title="Duplicate" aria-label={`Duplicate ${a.name}`}>
                     <Copy size={14} />
                   </button>
-                  <button type="button" className="iconbtn" disabled={busyId === a.id} onClick={() => void handleDelete(a)} title="Delete" aria-label={`Delete ${a.name}`}>
-                    <Trash2 size={14} />
-                  </button>
+                  {confirmDeleteId === a.id ? (
+                    <span className="auto-confirm-inline">
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={busyId === a.id}
+                        onClick={() => void handleDelete(a)}
+                      >
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      disabled={busyId === a.id}
+                      onClick={() => setConfirmDeleteId(a.id)}
+                      title="Delete"
+                      aria-label={`Delete ${a.name}`}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -783,8 +895,13 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
               <div key={r.id} className="card auto-item">
                 <div className="auto-item-main">
                   <div className="auto-item-head">
-                    <strong>{nameById.get(r.automation_id) ?? "Automation run"}</strong>
-                    <span className={statusPillClass(r.status)}>{r.status}</span>
+                    <strong>{resolveName(r.automation_id)}</strong>
+                    <span className={statusPillClass(r.status)}>
+                      {(r.status === "running" || r.status === "queued") && (
+                        <span className="auto-live-dot" aria-hidden="true" />
+                      )}
+                      {r.status}
+                    </span>
                     <span className="pill">{r.trigger_source}</span>
                   </div>
                   {r.output_summary && <p className="auto-item-desc">{r.output_summary.slice(0, 260)}</p>}
@@ -827,9 +944,9 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
         )
       ) : (
         <div className="auto-list">
-          {notifications.length > 0 && (
+          {notifications.some((n) => !n.read_at) && (
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleMarkAllRead()}>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleMarkNotificationRead()}>
                 Mark all read
               </button>
             </div>
@@ -845,6 +962,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
               <div key={n.id} className={`card auto-item ${n.read_at ? "is-read" : ""}`}>
                 <div className="auto-item-main">
                   <div className="auto-item-head">
+                    {!n.read_at && <span className="auto-unread-dot" aria-label="Unread" />}
                     <strong>{n.title}</strong>
                     <span className={statusPillClass(n.severity === "error" ? "failed" : n.severity === "warning" ? "paused" : "completed")}>
                       {n.kind}
@@ -855,6 +973,18 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
                     <span>{new Date(n.created_at).toLocaleString()}</span>
                   </div>
                 </div>
+                <div className="auto-item-actions">
+                  {n.run_id && (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void inspectRun(n.run_id!)}>
+                      Inspect run
+                    </button>
+                  )}
+                  {!n.read_at && (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleMarkNotificationRead([n.id])}>
+                      Mark read
+                    </button>
+                  )}
+                </div>
               </div>
             ))
           )}
@@ -864,10 +994,11 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
       {/* Runtime & credentials status strip */}
       {capabilities && (
         <div className="auto-cap-strip">
-          <span>Qwen Workers AI: active</span>
+          <span>Qwen Workers AI: {capabilities.workersAiAvailable === false ? "unavailable" : "active"}</span>
           <span>Web Search: {capabilities.webSearchConfigured ? "configured" : "needs TAVILY_API_KEY"}</span>
           <span>GitHub PRs: {capabilities.githubConfigured ? "configured" : "needs GITHUB_TOKEN"}</span>
           <span>Cron dispatch: {capabilities.dispatchSecretConfigured ? "configured" : "needs AUTOMATION_DISPATCH_SECRET"}</span>
+          <span>Webhook HMAC: {capabilities.webhookHmacConfigured ? "configured" : "bearer token only"}</span>
           <span>Shell / Cloud Agents: disabled</span>
         </div>
       )}
@@ -887,43 +1018,89 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
       )}
 
       {selectedRun && (
-        <div className="auto-modal-backdrop" role="dialog" aria-modal="true" aria-label="Execution logs">
+        <div
+          className="auto-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Execution logs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedRun(null);
+          }}
+        >
           <div className="auto-modal card">
             <div className="auto-modal-head">
-              <h2>Execution Logs</h2>
+              <h2>{resolveName(selectedRun.run.automation_id)} · Logs</h2>
               <button type="button" className="iconbtn" onClick={() => setSelectedRun(null)} aria-label="Close">
                 <X size={16} />
               </button>
             </div>
             <div className="auto-modal-body">
               <div className="auto-item-head">
-                <span className={statusPillClass(selectedRun.run.status)}>{selectedRun.run.status}</span>
+                <span className={statusPillClass(selectedRun.run.status)}>
+                  {(selectedRun.run.status === "running" || selectedRun.run.status === "queued") && (
+                    <span className="auto-live-dot" aria-hidden="true" />
+                  )}
+                  {selectedRun.run.status}
+                </span>
                 <span className="pill">{selectedRun.run.trigger_source}</span>
                 <span className="muted" style={{ fontSize: 12 }}>
-                  {selectedRun.run.neurons_estimated} est. neurons · {selectedRun.run.duration_ms ?? 0}ms
+                  Attempt {selectedRun.run.attempt}/{selectedRun.run.max_attempts} · {selectedRun.run.neurons_estimated} est. neurons · {selectedRun.run.duration_ms ?? 0}ms
                 </span>
               </div>
+              {selectedRun.run.error_message && (
+                <div className="auto-error-banner" role="alert">{selectedRun.run.error_message}</div>
+              )}
               {selectedRun.run.output_summary && (
                 <pre className="auto-log-pre">{selectedRun.run.output_summary}</pre>
               )}
               {selectedRun.run.runtime_limitation && (
                 <div className="auto-warning-banner">{selectedRun.run.runtime_limitation}</div>
               )}
+              {selectedRun.run.checkpoint && Object.keys(selectedRun.run.checkpoint).length > 0 && (
+                <div className="auto-section-block">
+                  <span className="auto-block-label">Persistent checkpoint</span>
+                  <pre className="auto-log-pre">{JSON.stringify(selectedRun.run.checkpoint, null, 2)}</pre>
+                </div>
+              )}
               <div className="auto-step-list">
-                {selectedRun.steps.map((s) => (
-                  <div key={s.id} className="auto-step-row">
-                    <div className="auto-item-head">
-                      <strong>{s.name}</strong>
-                      <span className="pill">{s.phase}</span>
-                      <span className={statusPillClass(s.status)}>{s.status}</span>
-                      {s.duration_ms !== null && <span className="muted" style={{ fontSize: 11 }}>{s.duration_ms}ms</span>}
+                {selectedRun.steps.length === 0 ? (
+                  <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>No step logs recorded yet.</p>
+                ) : (
+                  selectedRun.steps.map((s) => (
+                    <div key={s.id} className="auto-step-row">
+                      <div className="auto-item-head">
+                        <strong>{s.name}</strong>
+                        <span className="pill">{s.phase}</span>
+                        <span className={statusPillClass(s.status)}>{s.status}</span>
+                        {s.duration_ms !== null && <span className="muted" style={{ fontSize: 11 }}>{s.duration_ms}ms</span>}
+                      </div>
+                      <p className="auto-item-desc">{s.detail}</p>
                     </div>
-                    <p className="auto-item-desc">{s.detail}</p>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </div>
             <div className="auto-modal-foot">
+              {selectedRun.run.status === "awaiting_approval" && (
+                <>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={busyId === selectedRun.run.id} onClick={() => void handleRunAction(selectedRun.run.id, "approve")}>
+                    Approve
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={busyId === selectedRun.run.id} onClick={() => void handleRunAction(selectedRun.run.id, "reject")}>
+                    Reject
+                  </button>
+                </>
+              )}
+              {(selectedRun.run.status === "running" || selectedRun.run.status === "queued") && (
+                <button type="button" className="btn btn-ghost btn-sm" disabled={busyId === selectedRun.run.id} onClick={() => void handleRunAction(selectedRun.run.id, "cancel")}>
+                  Cancel run
+                </button>
+              )}
+              {(selectedRun.run.status === "failed" || selectedRun.run.status === "dead_letter" || selectedRun.run.status === "cancelled") && (
+                <button type="button" className="btn btn-ghost btn-sm" disabled={busyId === selectedRun.run.id} onClick={() => void handleRunAction(selectedRun.run.id, "retry")}>
+                  Retry
+                </button>
+              )}
               <button type="button" className="btn btn-primary btn-sm" onClick={() => setSelectedRun(null)}>
                 Close
               </button>
