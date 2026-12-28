@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { Account, Settings } from "./account";
+import { ProfileSection } from "./settings/profile-section";
 import { AutomationsDashboard } from "./automations/automations-dashboard";
 import type { OriveloState, Update, View } from "@/lib/workspace";
 
@@ -34,8 +34,6 @@ export function Modules({
   syncError?: string;
   onRetrySync?: () => void;
 }) {
-  const [avatarFailed, setAvatarFailed] = useState(false);
-
   if (view === "automations") {
     return <AutomationsDashboard userId={user} />;
   }
@@ -60,6 +58,7 @@ export function Modules({
             onDeleteConversation,
             isAdmin,
             email,
+            avatarUrl,
             syncState,
             syncError,
             onRetrySync,
@@ -73,44 +72,20 @@ export function Modules({
     <div className="module-page">
       <div className="module-header">
         <h1>Profile</h1>
+        <p className="module-intro">
+          Manage your display identity, session, and account settings.
+        </p>
       </div>
       <div className="card task-panel" style={{ maxWidth: 560 }}>
-        <div className="profile-identity">
-          {avatarUrl && !avatarFailed ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={avatarUrl}
-              alt={state.name || "Profile avatar"}
-              className="profile-avatar"
-              referrerPolicy="no-referrer"
-              onError={() => setAvatarFailed(true)}
-            />
-          ) : (
-            <span className="mark mark-accent profile-avatar-fallback">O</span>
-          )}
-          <div>
-            <strong style={{ fontSize: 15 }}>{state.name}</strong>
-            {email && (
-              <p className="muted" style={{ margin: "2px 0 0", fontSize: 13 }}>
-                {email}
-              </p>
-            )}
-          </div>
+        <ProfileSection
+          displayName={state.name}
+          email={email}
+          avatarUrl={avatarUrl}
+          onSaveName={(name) => update((s) => ({ ...s, name }))}
+        />
+        <div style={{ borderTop: "1px solid var(--color-rule)", paddingTop: 4 }}>
+          <Account user={user} admin={isAdmin} />
         </div>
-        <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-          <strong>Display name</strong>
-          <input
-            className="field"
-            aria-label="Display name"
-            maxLength={100}
-            value={state.name}
-            onChange={(e) => {
-              const name = e.target.value;
-              update((s) => (s.name === state.name ? { ...s, name } : s));
-            }}
-          />
-        </label>
-        <Account user={user} admin={isAdmin} />
       </div>
     </div>
   );

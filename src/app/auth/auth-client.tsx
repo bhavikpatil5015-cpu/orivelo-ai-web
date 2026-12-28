@@ -40,13 +40,30 @@ function errorMessage(code: string | null) {
 
 function AuthContent() {
   const params = useSearchParams();
-  const [mode, setMode] = useState<"login" | "register" | "forgot" | "reset">(
-    params.get("mode") === "reset"
+  const paramMode = params.get("mode");
+  const initialMode: "login" | "register" | "forgot" | "reset" =
+    paramMode === "reset"
       ? "reset"
-      : params.get("mode") === "register"
+      : paramMode === "register"
         ? "register"
-        : "login",
+        : paramMode === "forgot"
+          ? "forgot"
+          : "login";
+  const [prevParamMode, setPrevParamMode] = useState(paramMode);
+  const [mode, setMode] = useState<"login" | "register" | "forgot" | "reset">(
+    initialMode,
   );
+  if (paramMode !== prevParamMode) {
+    setPrevParamMode(paramMode);
+    if (
+      paramMode === "reset" ||
+      paramMode === "register" ||
+      paramMode === "forgot" ||
+      paramMode === "login"
+    ) {
+      setMode(paramMode);
+    }
+  }
   const [message, setMessage] = useState(
     params.has("error") ? errorMessage(params.get("error")) : "",
   );
@@ -224,6 +241,7 @@ function AuthContent() {
                       aria-label={
                         showPassword ? "Hide password" : "Show password"
                       }
+                      aria-pressed={showPassword}
                       onClick={() => setShowPassword((v) => !v)}
                     >
                       {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
+import { BUILD_META } from "@/lib/build-meta.generated";
 
 interface DeployInfo {
   version: string;
@@ -15,21 +16,31 @@ interface DeployInfo {
 
 export function AboutSection() {
   const [info, setInfo] = useState<DeployInfo | null>(null);
+  const [offlineFallback, setOfflineFallback] = useState(false);
 
   useEffect(() => {
     let active = true;
     fetch("/api/version", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (!r.ok) throw new Error("unavailable");
+        return r.json();
+      })
       .then((data) => {
         if (active && data?.version) setInfo(data);
       })
       .catch(() => {
-        /* Leave unavailable state honest */
+        if (active) setOfflineFallback(true);
       });
     return () => {
       active = false;
     };
   }, []);
+
+  const versionText = info
+    ? `v${info.version} · ${info.shortCommit}${info.dirty ? " (local edits)" : ""} · ${info.environment} · ${info.branch}`
+    : offlineFallback
+      ? `v${BUILD_META.version} · ${BUILD_META.shortCommit} · ${BUILD_META.environment} (cached)`
+      : "Checking live build metadata…";
 
   return (
     <div className="card task-panel">
@@ -37,34 +48,39 @@ export function AboutSection() {
       <div className="settings-row">
         <div className="settings-row-info">
           <strong>Version</strong>
-          <span>
-            {info
-              ? `v${info.version} · ${info.shortCommit}${info.dirty ? " (local edits)" : ""} · ${info.environment} · ${info.branch}`
-              : "Checking live build metadata…"}
-          </span>
-          {info?.builtAt && (
-            <span style={{ fontSize: 11, color: "var(--muted)" }}>
-              Built {info.builtAt}
+          <span>{versionText}</span>
+          {(info?.builtAt || (offlineFallback && BUILD_META.builtAt)) && (
+            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+              Built {info?.builtAt ?? BUILD_META.builtAt}
             </span>
           )}
         </div>
       </div>
       <div className="settings-row">
         <div className="settings-row-info">
-          <strong>Privacy &amp; Terms</strong>
-          <span>Review data handling and usage summary on the home page.</span>
+          <strong>Privacy Policy</strong>
+          <span>How prompts, attachments, and account data are processed.</span>
         </div>
         <Button asChild variant="outline" size="sm">
-          <Link href="/#legal">View summary</Link>
+          <Link href="/privacy">View policy</Link>
         </Button>
       </div>
       <div className="settings-row">
         <div className="settings-row-info">
-          <strong>Help &amp; feedback</strong>
-          <span>Check FAQ for runtime limits and account recovery details.</span>
+          <strong>Terms of Service</strong>
+          <span>Usage boundaries, account ownership, and service policy.</span>
         </div>
         <Button asChild variant="outline" size="sm">
-          <Link href="/#faq">Open FAQ</Link>
+          <Link href="/terms">View terms</Link>
+        </Button>
+      </div>
+      <div className="settings-row">
+        <div className="settings-row-info">
+          <strong>Help &amp; FAQ</strong>
+          <span>Runtime limits, account recovery, and troubleshooting.</span>
+        </div>
+        <Button asChild variant="outline" size="sm">
+          <Link href="/faq">Open FAQ</Link>
         </Button>
       </div>
     </div>

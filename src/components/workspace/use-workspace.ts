@@ -176,9 +176,42 @@ export function useWorkspace(userId: string) {
     }
   }, [prefix, selectionKey, ready, current?.id, view]);
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", state.theme === "dark");
-    return () => document.documentElement.classList.remove("dark");
+    const isDark = state.theme === "dark";
+    document.documentElement.classList.toggle("dark", isDark);
+    const metaTheme = document.querySelector<HTMLMetaElement>(
+      'meta[name="theme-color"]:not([media])',
+    );
+    const color = isDark ? "#0b0b0c" : "#fafafa";
+    if (metaTheme) {
+      metaTheme.content = color;
+    } else {
+      const created = document.createElement("meta");
+      created.name = "theme-color";
+      created.content = color;
+      document.head.appendChild(created);
+    }
+    return () => {
+      document.documentElement.classList.remove("dark");
+    };
   }, [state.theme]);
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncViewport = () => {
+      document.documentElement.style.setProperty("--vvh", `${Math.round(vv.height)}px`);
+      const keyboardOpen = window.innerHeight - vv.height > 120;
+      document.documentElement.classList.toggle("kb-open", keyboardOpen);
+    };
+    syncViewport();
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
+    return () => {
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
+      document.documentElement.style.removeProperty("--vvh");
+      document.documentElement.classList.remove("kb-open");
+    };
+  }, []);
   return {
     ready,
     saving,

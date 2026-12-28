@@ -1,7 +1,7 @@
 "use client";
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useState } from "react";
-import { Menu, RefreshCw } from "lucide-react";
+import { Menu, RefreshCw, WifiOff } from "lucide-react";
 import {
   initialState,
   type Conversation,
@@ -201,9 +201,13 @@ export function Workspace({
           </div>
         </header>
 
-        {warning && syncState === "error" && (
-          <div className="sync-banner" role="status">
-            <span>
+        {warning && (syncState === "error" || syncState === "offline") && (
+          <div
+            className={`sync-banner ${syncState === "offline" ? "is-offline" : ""}`}
+            role="status"
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {syncState === "offline" && <WifiOff size={13} aria-hidden="true" />}
               {syncError || "Cloud sync unavailable."} Working locally until
               reconnected.
             </span>

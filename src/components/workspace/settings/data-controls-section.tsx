@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Trash2, RotateCcw, HardDrive, MessageSquare, Eraser, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/cloud";
@@ -45,6 +45,18 @@ export function DataControlsSection({
     setTypedConfirm("");
     setStatus(null);
   };
+
+  useEffect(() => {
+    if (!confirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        e.preventDefault();
+        setConfirm(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirm, busy]);
 
   async function runConfirmed() {
     if (!confirm || busy) return;

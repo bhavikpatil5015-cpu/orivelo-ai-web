@@ -1,0 +1,96 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { formatConversationTitle, initialState } from "../src/lib/workspace.ts";
+import { DEFAULT_PREFERENCES } from "../src/lib/data-controls.ts";
+
+test("formatConversationTitle strips markdown, collapses whitespace, and preserves word boundaries", () => {
+  assert.equal(formatConversationTitle("   \n\n  "), "New conversation");
+  assert.equal(formatConversationTitle("## Hello **world**"), "Hello world");
+  assert.equal(
+    formatConversationTitle("Explain quantum computing simply\nwith examples"),
+    "Explain quantum computing simply with examples",
+  );
+  const long = "Build a complete multi-language onboarding guide for new developers joining the team";
+  const titled = formatConversationTitle(long, 56);
+  assert.ok(titled.endsWith("…"));
+  assert.ok(titled.length <= 57);
+  // Multilingual titles remain intact
+  assert.equal(formatConversationTitle("नमस्ते दुनिया कैसे हैं"), "नमस्ते दुनिया कैसे हैं");
+});
+
+test("DEFAULT_PREFERENCES.theme matches initialState.theme (dark)", () => {
+  assert.equal(DEFAULT_PREFERENCES.theme, initialState.theme);
+  assert.equal(DEFAULT_PREFERENCES.theme, "dark");
+});
+
+test("no native window.prompt, window.confirm, or window.alert dialogs remain in src/", () => {
+  const files = [
+    "src/components/workspace/account.tsx",
+    "src/components/workspace/projects.tsx",
+    "src/components/workspace/use-conversations.ts",
+    "src/components/workspace/messages.tsx",
+    "src/components/workspace/sidebar.tsx",
+  ];
+  for (const file of files) {
+    const src = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(src, /window\.(prompt|confirm|alert)\s*\(/, file);
+  }
+});
+
+test("composer wires Assistant/Agent mode switcher, IME fallback, RTL, and attachment validation", () => {
+  const src = fs.readFileSync("src/components/workspace/composer.tsx", "utf8");
+  assert.match(src, /onModeChange\("assistant"\)/);
+  assert.match(src, /onModeChange\("agent"\)/);
+  assert.match(src, /keyCode !== 229/);
+  assert.match(src, /dir="auto"/);
+  assert.match(src, /handleFileSelection/);
+  assert.match(src, /formatFileSize/);
+  assert.match(src, /cmp-char-count/);
+});
+
+test("messages support inline editing, Copy check feedback, RTL/LTR isolation, keyboard tables, and deferred rendering", () => {
+  const src = fs.readFileSync("src/components/workspace/messages.tsx", "utf8");
+  assert.match(src, /msg-edit-box/);
+  assert.match(src, /copied \? <Check/);
+  assert.match(src, /dir="auto"/);
+  assert.match(src, /className="code-shell" dir="ltr"/);
+  assert.match(src, /tabIndex=\{0\}/);
+  assert.match(src, /role="region"/);
+  assert.match(src, /msg-deferred/);
+  assert.match(src, /touchmove/);
+  assert.match(src, /ConfirmDialog/);
+});
+
+test("settings and layout handle offline state honestly, avoid hangs, and polish appearance/privacy", () => {
+  const account = fs.readFileSync("src/components/workspace/account.tsx", "utf8");
+  const layout = fs.readFileSync("src/components/workspace/layout.tsx", "utf8");
+  const intel = fs.readFileSync("src/components/workspace/settings/intelligence-section.tsx", "utf8");
+  const about = fs.readFileSync("src/components/workspace/settings/about-section.tsx", "utf8");
+  const usage = fs.readFileSync("src/components/workspace/settings/usage-section.tsx", "utf8");
+
+  assert.match(account, /syncState === "offline"/);
+  assert.match(account, /orivelo-language-options/);
+  assert.match(account, /theme-card/);
+  assert.match(account, /setTimeout\(\(\) => URL\.revokeObjectURL\(url\), 1000\)/);
+  assert.match(layout, /syncState === "offline"/);
+  assert.match(intel, /role="switch"/);
+  assert.match(intel, /loadFailed/);
+  assert.match(about, /offlineFallback/);
+  assert.match(usage, /quota-meter/);
+  assert.match(usage, /loadError/);
+});
+
+test("globals.css removes undefined --panel, defines Phase 03/admin styles, and respects Unicode & mobile viewport", () => {
+  const css = fs.readFileSync("src/app/globals.css", "utf8");
+  assert.equal(css.includes("var(--panel)"), false);
+  assert.equal(css.includes("--color-surface"), false);
+  assert.match(css, /\.chart-bars\s*\{/);
+  assert.match(css, /\.toggle-switch\s*\{/);
+  assert.match(css, /\.confirm-dialog\s*\{/);
+  assert.match(css, /\.msg-deferred\s*\{/);
+  assert.match(css, /var\(--vvh,\s*100dvh\)/);
+  assert.match(css, /Noto Sans Devanagari/);
+  assert.match(css, /Noto Sans Arabic/);
+  assert.match(css, /border-inline-start:/);
+});

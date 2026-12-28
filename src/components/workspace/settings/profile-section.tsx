@@ -1,29 +1,38 @@
 "use client";
 
 import { useState } from "react";
+import { Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 export function ProfileSection({
   displayName,
   email,
+  avatarUrl = null,
   onSaveName,
 }: {
   displayName: string;
   email: string;
+  avatarUrl?: string | null;
   onSaveName: (name: string) => void;
 }) {
+  const [prevDisplayName, setPrevDisplayName] = useState(displayName);
   const [draftName, setDraftName] = useState(displayName);
+  if (displayName !== prevDisplayName) {
+    setPrevDisplayName(displayName);
+    setDraftName(displayName);
+  }
   const [saved, setSaved] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
 
   const initial = (displayName || email || "O").trim()[0]?.toUpperCase() ?? "O";
-  const dirty = draftName.trim() !== displayName.trim() && draftName.trim().length > 0;
+  const trimmed = draftName.trim();
+  const dirty = trimmed !== displayName.trim() && trimmed.length > 0;
 
   function handleSave() {
-    const clean = draftName.trim();
-    if (!clean) return;
-    onSaveName(clean);
+    if (!trimmed || !dirty) return;
+    onSaveName(trimmed);
     setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
+    setTimeout(() => setSaved(false), 2200);
   }
 
   return (
@@ -32,39 +41,41 @@ export function ProfileSection({
       <p className="muted">Account identity and display preferences.</p>
 
       <div className="settings-row">
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <span
-            aria-hidden="true"
-            style={{
-              width: 36,
-              height: 36,
-              borderRadius: "999px",
-              border: "1px solid var(--color-rule)",
-              background: "var(--color-paper-3)",
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-              fontSize: 14,
-              fontWeight: 600,
-              color: "var(--color-ink)",
-              flex: "none",
-            }}
-          >
-            {initial}
-          </span>
+        <div className="profile-row-identity">
+          {avatarUrl && !avatarFailed ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={avatarUrl}
+              alt={displayName || "Profile avatar"}
+              className="profile-avatar-sm"
+              referrerPolicy="no-referrer"
+              onError={() => setAvatarFailed(true)}
+            />
+          ) : (
+            <span aria-hidden="true" className="profile-avatar-sm-fallback">
+              {initial}
+            </span>
+          )}
           <div className="settings-row-info">
-            <strong>{displayName || "Member"}</strong>
+            <strong dir="auto">{displayName || "Member"}</strong>
             <span>{email || "Authenticated via Supabase"}</span>
           </div>
         </div>
-        <span className="pill">Verified</span>
+        <span className="pill pill-success">Verified</span>
       </div>
 
-      <div className="settings-row" style={{ alignItems: "flex-end", gap: 10 }}>
-        <label style={{ display: "grid", gap: 6, flex: 1, fontSize: 12.5 }}>
-          <span style={{ color: "var(--color-muted)" }}>Display name</span>
+      <form
+        className="settings-row settings-form-row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          handleSave();
+        }}
+      >
+        <label className="settings-field-label">
+          <span>Display name</span>
           <input
             className="field"
+            dir="auto"
             aria-label="Display name"
             maxLength={100}
             value={draftName}
@@ -72,17 +83,26 @@ export function ProfileSection({
               setSaved(false);
               setDraftName(e.target.value);
             }}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+              ) {
+                e.preventDefault();
+              }
+            }}
           />
         </label>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!dirty}
-          onClick={handleSave}
-        >
-          {saved ? "Saved" : "Save changes"}
+        <Button type="submit" variant="outline" size="sm" disabled={!dirty}>
+          {saved ? (
+            <>
+              <Check size={13} /> Saved
+            </>
+          ) : (
+            "Save changes"
+          )}
         </Button>
-      </div>
+      </form>
     </div>
   );
 }

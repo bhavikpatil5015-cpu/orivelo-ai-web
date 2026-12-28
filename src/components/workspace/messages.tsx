@@ -19,6 +19,7 @@ import {
   splitMarkdownBlocks,
 } from "@/lib/stream-markdown";
 import { OriveloLogo } from "@/components/orivelo-logo";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import type { Progress } from "@/lib/orivelo-service";
 import type { Chat } from "./use-conversations";
 
@@ -145,7 +146,7 @@ const CodeBlock = memo(function CodeBlock({
   }
 
   return (
-    <div className="code-shell">
+    <div className="code-shell" dir="ltr">
       <div className="code-header">
         <span>{language}</span>
         <button
@@ -193,7 +194,13 @@ const staticMarkdownComponents = {
     <CodeBlock>{children}</CodeBlock>
   ),
   table: ({ children }: { children?: React.ReactNode }) => (
-    <div className="table-shell">
+    <div
+      className="table-shell"
+      dir="ltr"
+      tabIndex={0}
+      role="region"
+      aria-label="Scrollable data table"
+    >
       <table>{children}</table>
     </div>
   ),
@@ -213,7 +220,13 @@ const streamingMarkdownComponents = {
     <CodeBlock streaming>{children}</CodeBlock>
   ),
   table: ({ children }: { children?: React.ReactNode }) => (
-    <div className="table-shell">
+    <div
+      className="table-shell"
+      dir="ltr"
+      tabIndex={0}
+      role="region"
+      aria-label="Scrollable data table"
+    >
       <table>{children}</table>
     </div>
   ),
@@ -281,83 +294,222 @@ type Actions = Pick<Chat, "busy" | "regenerate" | "flash" | "retry">;
 const MessageRenderer = memo(function MessageRenderer({
   m,
   busy,
+  hasFollowingMessages,
+  deferred = false,
   regenerate,
   retry,
   flash,
+  onRequestConfirm,
 }: Actions & {
   m: Message;
+  hasFollowingMessages: boolean;
+  deferred?: boolean;
+  onRequestConfirm: (opts: {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    action: () => void;
+  }) => void;
 }) {
   const isUser = m.role === "user";
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(m.content);
+  const [copied, setCopied] = useState(false);
+  const editAreaRef = useRef<HTMLTextAreaElement>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!editing) return;
+    const el = editAreaRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 260) + "px";
+  }, [editing]);
+
+  function startEdit() {
+    setEditDraft(m.content);
+    setEditing(true);
+  }
+
+  function submitEdit() {
+    const clean = editDraft.trim();
+    if (!clean || clean.length > 12000) return;
+    if (clean === m.content.trim()) {
+      setEditing(false);
+      return;
+    }
+    const run = () => {
+      setEditing(false);
+      retry(m, clean);
+    };
+    if (hasFollowingMessages) {
+      onRequestConfirm({
+        title: "Replace message and later replies?",
+        description:
+          "Editing this message removes the replies that followed it and generates a new response.",
+        confirmLabel: "Replace & resend",
+        action: run,
+      });
+    } else {
+      run();
+    }
+  }
+
+  function handleRetry() {
+    if (hasFollowingMessages) {
+      onRequestConfirm({
+        title: "Retry from this message?",
+        description:
+          "Retrying this earlier message removes the replies that followed it and generates a fresh response.",
+        confirmLabel: "Retry",
+        action: () => retry(m),
+      });
+    } else {
+      retry(m);
+    }
+  }
+
+  async function handleCopy() {
+    const result = await copyResponse(m.content);
+    flash(result);
+    if (result === "Copied response") {
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1600);
+    }
+  }
 
   return (
-    <div className={`message ${isUser ? "user" : "assistant"}`}>
+    <div
+      className={`message ${isUser ? "user" : "assistant"}${deferred && !editing ? " msg-deferred" : ""}`}
+    >
       {!isUser && (
         <span className="assistant-avatar" aria-hidden="true">
           <OriveloLogo size={18} />
         </span>
       )}
-      <div className={isUser ? "user-bubble" : "assistant-body"}>
+      <div
+        className={isUser ? `user-bubble${editing ? " is-editing" : ""}` : "assistant-body"}
+        dir="auto"
+      >
         {m.attachments && m.attachments.length > 0 && (
           <div className="message-attachments">
             {m.attachments.map((a, i) => (
               <div className="attachment" key={i}>
                 <Paperclip size={11} aria-hidden="true" />
-                {a}
+                <span className="attachment-name">{a}</span>
               </div>
             ))}
           </div>
         )}
-        <div className="markdown">
-          <Markdown content={m.content} />
-        </div>
-        <div className="message-actions">
-          {isUser ? (
-            <>
+        {editing ? (
+          <div className="msg-edit-box">
+            <textarea
+              ref={editAreaRef}
+              className="msg-edit-textarea"
+              dir="auto"
+              aria-label="Edit message"
+              maxLength={12000}
+              value={editDraft}
+              onChange={(e) => {
+                setEditDraft(e.target.value);
+                e.target.style.height = "auto";
+                e.target.style.height = Math.min(e.target.scrollHeight, 260) + "px";
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                } else if (
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey || (!e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229))
+                ) {
+                  e.preventDefault();
+                  submitEdit();
+                }
+              }}
+            />
+            <div className="msg-edit-actions">
               <button
                 type="button"
-                className="iconbtn msg-action-btn"
-                disabled={busy}
-                onClick={() => retry(m, true)}
-                aria-label="Edit message"
-                title="Edit"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setEditing(false)}
               >
-                <Pencil size={13} />
+                Cancel
               </button>
               <button
                 type="button"
-                className="iconbtn msg-action-btn"
-                disabled={busy}
-                onClick={() => retry(m)}
-                aria-label="Retry message"
-                title="Retry"
+                className="btn btn-sm btn-primary"
+                disabled={!editDraft.trim() || busy}
+                onClick={submitEdit}
               >
-                <RotateCcw size={13} />
+                Save &amp; resend
               </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="iconbtn msg-action-btn"
-                aria-label="Copy response"
-                title="Copy"
-                onClick={async () => flash(await copyResponse(m.content))}
-              >
-                <Copy size={13} />
-              </button>
-              <button
-                type="button"
-                className="iconbtn msg-action-btn"
-                aria-label="Regenerate response"
-                title="Regenerate"
-                disabled={busy}
-                onClick={() => regenerate(m)}
-              >
-                <RefreshCw size={13} />
-              </button>
-            </>
-          )}
-        </div>
+            </div>
+          </div>
+        ) : (
+          <div className="markdown" dir="auto">
+            <Markdown content={m.content} />
+          </div>
+        )}
+        {!editing && (
+          <div className="message-actions">
+            {isUser ? (
+              <>
+                <button
+                  type="button"
+                  className="iconbtn msg-action-btn"
+                  disabled={busy}
+                  onClick={startEdit}
+                  aria-label="Edit message"
+                  title="Edit"
+                >
+                  <Pencil size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="iconbtn msg-action-btn"
+                  disabled={busy}
+                  onClick={handleRetry}
+                  aria-label="Retry message"
+                  title="Retry"
+                >
+                  <RotateCcw size={13} />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="iconbtn msg-action-btn"
+                  aria-label={copied ? "Copied" : "Copy response"}
+                  title={copied ? "Copied" : "Copy"}
+                  onClick={() => void handleCopy()}
+                >
+                  {copied ? <Check size={13} /> : <Copy size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className="iconbtn msg-action-btn"
+                  aria-label="Regenerate response"
+                  title="Regenerate"
+                  disabled={busy}
+                  onClick={() => regenerate(m)}
+                >
+                  <RefreshCw size={13} />
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -383,7 +535,7 @@ const StreamingMessage = memo(function StreamingMessage({
       <span className="assistant-avatar" aria-hidden="true">
         <OriveloLogo size={18} />
       </span>
-      <div className="assistant-body">
+      <div className="assistant-body" dir="auto">
         {showThinking && (
           <div className="thinking-row" role="status">
             <span className="thinking-dots" aria-hidden="true">
@@ -427,7 +579,7 @@ const StreamingMessage = memo(function StreamingMessage({
           </div>
         )}
         {hasContent && progress?.content && (
-          <div className="markdown stream-markdown">
+          <div className="markdown stream-markdown" dir="auto">
             <Markdown content={progress.content} streaming={busy} />
           </div>
         )}
@@ -458,8 +610,15 @@ export const MessageList = memo(function MessageList({
   const containerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
+  const lastTouchYRef = useRef<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    action: () => void;
+  } | null>(null);
   const lastMsgId = messages.at(-1)?.id;
   const streamLen = progress?.content?.length ?? 0;
 
@@ -486,12 +645,34 @@ export const MessageList = memo(function MessageList({
       if (e.deltaY < 0) autoScrollRef.current = false;
     };
 
+    const onTouchStart = (e: TouchEvent) => {
+      lastTouchYRef.current = e.touches[0]?.clientY ?? null;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const nextY = e.touches[0]?.clientY;
+      if (lastTouchYRef.current !== null && nextY !== undefined && nextY > lastTouchYRef.current + 6) {
+        autoScrollRef.current = false;
+      }
+      if (nextY !== undefined) lastTouchYRef.current = nextY;
+    };
+
+    const onTouchEnd = () => {
+      lastTouchYRef.current = null;
+    };
+
     scroller.addEventListener("scroll", updateIntent, { passive: true });
     scroller.addEventListener("wheel", onWheel, { passive: true });
+    scroller.addEventListener("touchstart", onTouchStart, { passive: true });
+    scroller.addEventListener("touchmove", onTouchMove, { passive: true });
+    scroller.addEventListener("touchend", onTouchEnd, { passive: true });
 
     return () => {
       scroller.removeEventListener("scroll", updateIntent);
       scroller.removeEventListener("wheel", onWheel);
+      scroller.removeEventListener("touchstart", onTouchStart);
+      scroller.removeEventListener("touchmove", onTouchMove);
+      scroller.removeEventListener("touchend", onTouchEnd);
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
@@ -552,11 +733,20 @@ export const MessageList = memo(function MessageList({
     });
   }
 
+  const deferThreshold = Math.max(0, messages.length - 6);
+
   return (
     <AutomationCardContext.Provider value={autoCtxValue}>
       <div ref={containerRef} className="message-stream">
-        {messages.map((m) => (
-          <MessageRenderer key={m.id} m={m} {...actions} />
+        {messages.map((m, idx) => (
+          <MessageRenderer
+            key={m.id}
+            m={m}
+            hasFollowingMessages={idx < messages.length - 1}
+            deferred={idx < deferThreshold}
+            onRequestConfirm={setConfirmState}
+            {...actions}
+          />
         ))}
         {(streaming || progress) && (
           <StreamingMessage busy={Boolean(streaming)} progress={progress} />
@@ -575,6 +765,19 @@ export const MessageList = memo(function MessageList({
           </div>
         )}
       </div>
+      <ConfirmDialog
+        open={Boolean(confirmState)}
+        title={confirmState?.title ?? ""}
+        description={confirmState?.description ?? ""}
+        confirmLabel={confirmState?.confirmLabel ?? "Confirm"}
+        destructive
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => {
+          const run = confirmState?.action;
+          setConfirmState(null);
+          run?.();
+        }}
+      />
     </AutomationCardContext.Provider>
   );
 });

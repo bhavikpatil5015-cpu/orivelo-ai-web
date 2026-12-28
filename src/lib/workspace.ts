@@ -105,6 +105,20 @@ export function promptFor(messages: Message[], response: Message) {
         m.role === "user" && (!response.replyTo || m.id === response.replyTo),
     );
 }
+export function formatConversationTitle(raw: string, maxLength = 56): string {
+  const cleaned = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#>*_`~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "New conversation";
+  if (cleaned.length <= maxLength) return cleaned;
+  const slice = cleaned.slice(0, maxLength);
+  const lastSpace = slice.lastIndexOf(" ");
+  const boundary = lastSpace >= Math.floor(maxLength * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${boundary.replace(/[,:;.\-]+$/, "").trim()}…`;
+}
+
 export function addPrompt(
   state: OriveloState,
   id: string,
@@ -130,7 +144,7 @@ export function addPrompt(
       conversations: [
         {
           id,
-          title: message.content.slice(0, 42),
+          title: formatConversationTitle(message.content),
           mode,
           messages: [message],
           updatedAt: message.createdAt,

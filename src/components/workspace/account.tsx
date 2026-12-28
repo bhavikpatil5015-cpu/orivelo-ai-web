@@ -4,6 +4,7 @@ import Link from "next/link";
 import {
   Activity,
   BrainCircuit,
+  Check,
   ChevronLeft,
   Download,
   Eye,
@@ -13,18 +14,18 @@ import {
   Info,
   Lock,
   LogOut,
-  Moon,
   Palette,
   RefreshCw,
   Search,
   Shield,
   Sliders,
-  Sun,
   Trash2,
   User,
+  WifiOff,
 } from "lucide-react";
 import { api } from "@/lib/cloud";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { History, Pages } from "./projects";
 import { IntelligenceSection } from "./settings/intelligence-section";
 import { AboutSection } from "./settings/about-section";
@@ -33,6 +34,26 @@ import { DiagnosticsSection } from "./settings/diagnostics-section";
 import { UsageSection } from "./settings/usage-section";
 import { DataControlsSection } from "./settings/data-controls-section";
 import type { OriveloState, Update } from "@/lib/workspace";
+
+const LANGUAGE_SUGGESTIONS = [
+  "English",
+  "Hindi",
+  "Hinglish",
+  "Gujarati",
+  "Marathi",
+  "Bengali",
+  "Tamil",
+  "Telugu",
+  "Spanish",
+  "French",
+  "German",
+  "Portuguese",
+  "Arabic",
+  "Urdu",
+  "Japanese",
+  "Korean",
+  "Chinese (Simplified)",
+];
 
 export function Account({
   user,
@@ -44,21 +65,20 @@ export function Account({
   signOutOnly?: boolean;
 }) {
   const [error, setError] = useState("");
-  async function action(action: string) {
-    if (
-      action === "delete" &&
-      window.prompt(
-        "Permanently delete all cloud data and your account? Type DELETE.",
-      ) !== "DELETE"
-    )
-      return;
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  async function action(kind: "logout" | "delete") {
+    if (busy) return;
+    setBusy(true);
+    setError("");
     try {
       await api(
         user,
         "auth",
         "POST",
-        { action },
-        { "x-confirm-delete": action === "delete" ? "DELETE" : "" },
+        { action: kind },
+        { "x-confirm-delete": kind === "delete" ? "DELETE" : "" },
       );
       try {
         sessionStorage.removeItem("forge:" + user + ":current");
@@ -75,23 +95,35 @@ export function Account({
       window.location.replace("/auth");
     } catch (err) {
       setError((err as Error).message);
+      setBusy(false);
+      setConfirmDelete(false);
     }
   }
 
   return (
-    <div style={{ display: "grid", gap: 10, marginTop: 16 }}>
+    <div style={{ display: "grid", gap: 10, marginTop: 12 }}>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
         {admin && (
           <Button asChild variant="outline" size="sm">
-            <a href="/admin">Orivelo Console (Admin)</a>
+            <Link href="/admin">Orivelo Console (Admin)</Link>
           </Button>
         )}
-        <Button variant="outline" size="sm" onClick={() => void action("logout")}>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => void action("logout")}
+        >
           <LogOut size={14} />
-          Sign out
+          {busy ? "Working…" : "Sign out"}
         </Button>
         {!signOutOnly && (
-          <Button variant="danger" size="sm" onClick={() => void action("delete")}>
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={busy}
+            onClick={() => setConfirmDelete(true)}
+          >
             <Trash2 size={14} />
             Delete account
           </Button>
@@ -102,6 +134,17 @@ export function Account({
           {error}
         </p>
       )}
+      <ConfirmDialog
+        open={confirmDelete}
+        title="Delete your account?"
+        description="This permanently deletes your account, conversations, private files, and cloud records. This action cannot be undone."
+        confirmLabel="Delete account"
+        destructive
+        requiredText="DELETE"
+        busy={busy}
+        onCancel={() => setConfirmDelete(false)}
+        onConfirm={() => action("delete")}
+      />
     </div>
   );
 }
@@ -154,6 +197,7 @@ export function Settings({
   onDeleteConversation,
   isAdmin = false,
   email = "",
+  avatarUrl = null,
   syncState = "synced",
   syncError = "",
   onRetrySync,
@@ -167,6 +211,7 @@ export function Settings({
   onDeleteConversation?: (id: string) => void | Promise<void>;
   isAdmin?: boolean;
   email?: string;
+  avatarUrl?: string | null;
   syncState?: "loading" | "saving" | "synced" | "error" | "offline";
   syncError?: string;
   onRetrySync?: () => void;
@@ -181,7 +226,14 @@ export function Settings({
     null,
   );
   const [loadingFiles, setLoadingFiles] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState("");
+  const [pendingAction, setPendingAction] = useState<
+    | null
+    | { type: "delete_file"; file: FileItem }
+    | { type: "import_legacy" }
+  >(null);
+  const [actionBusy, setActionBusy] = useState(false);
   const filesRevision = useSignal(user, "files");
   const [usage, setUsage] = useState("Loading usage…");
 
@@ -206,7 +258,7 @@ export function Settings({
   }, [user, page, filesRevision]);
 
   useEffect(() => {
-    if (category !== "intelligence") return;
+    if (category !== "intelligence" && category !== "usage") return;
     let live = true;
     api(user, "usage", "GET")
       .then((data: { calls?: number; reportedTokens?: number }) => {
@@ -233,11 +285,17 @@ export function Settings({
   }, [files, fileQuery, fileSort]);
 
   async function exportData() {
+    if (exporting) return;
+    setExporting(true);
     setError("");
     try {
       const data = await api(user, "records?table=export");
-      for (const file of data.attachments)
-        file.text = (await api(user, "files?id=" + file.id)).text;
+      const attachments = Array.isArray(data?.attachments) ? data.attachments : [];
+      for (const file of attachments) {
+        if (file?.id) {
+          file.text = (await api(user, "files?id=" + file.id)).text;
+        }
+      }
       const url = URL.createObjectURL(
         new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
       );
@@ -245,22 +303,50 @@ export function Settings({
       link.href = url;
       link.download = "orivelo-workspace.json";
       link.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
       setError("Export failed. Please retry.");
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function executePendingAction() {
+    if (!pendingAction || actionBusy) return;
+    setActionBusy(true);
+    setError("");
+    try {
+      if (pendingAction.type === "delete_file") {
+        const file = pendingAction.file;
+        await api(user, "files", "DELETE", { id: file.id });
+        setFiles((old) => old.filter((x) => x.id !== file.id));
+        setPreview((p) => (p?.name === file.name ? null : p));
+      } else if (pendingAction.type === "import_legacy") {
+        await importLegacy();
+      }
+      setPendingAction(null);
+    } catch {
+      setError(
+        pendingAction.type === "delete_file"
+          ? "Delete failed. Please try again."
+          : "Import failed. Please try again.",
+      );
+      setPendingAction(null);
+    } finally {
+      setActionBusy(false);
     }
   }
 
   const syncBadge =
-    syncState === "error" ? (
+    syncState === "error" || syncState === "offline" ? (
       <button
         type="button"
         className="sync-pill error"
         onClick={onRetrySync}
         title={syncError || "Retry cloud sync"}
       >
-        <RefreshCw size={11} />
-        <span>Sync paused · Retry</span>
+        {syncState === "offline" ? <WifiOff size={11} /> : <RefreshCw size={11} />}
+        <span>{syncState === "offline" ? "Offline · Retry" : "Sync paused · Retry"}</span>
       </button>
     ) : (
       <span className={`sync-pill ${syncState}`}>
@@ -275,24 +361,29 @@ export function Settings({
       </span>
     );
 
+  const instructionsLength = (state.instructions ?? "").length;
+
   return (
     <div className={`settings-layout ${mobileDetail ? "is-mobile-detail" : ""}`}>
       <nav className="settings-nav" aria-label="Settings categories">
-        {categories.filter(({ id }) => id !== "diagnostics" || isAdmin).map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            className={`settings-nav-btn ${category === id ? "active" : ""}`}
-            onClick={() => {
-              setCategory(id);
-              setMobileDetail(true);
-            }}
-            aria-current={category === id ? "true" : undefined}
-          >
-            <Icon size={15} />
-            <span>{label}</span>
-          </button>
-        ))}
+        {categories
+          .filter(({ id }) => id !== "diagnostics" || isAdmin)
+          .map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className={`settings-nav-btn ${category === id ? "active" : ""}`}
+              onClick={() => {
+                setError("");
+                setCategory(id);
+                setMobileDetail(true);
+              }}
+              aria-current={category === id ? "true" : undefined}
+            >
+              <Icon size={15} />
+              <span>{label}</span>
+            </button>
+          ))}
       </nav>
 
       <div className="settings-content">
@@ -305,62 +396,46 @@ export function Settings({
           <span>Settings</span>
         </button>
         {error && (
-          <p
-            role="alert"
-            className="auth-status is-error"
-            style={{ margin: 0 }}
-          >
+          <p role="alert" className="auth-status is-error" style={{ margin: 0 }}>
             {error}
           </p>
         )}
 
-        {category === "diagnostics" && isAdmin && <DiagnosticsSection user={user} state={state} syncState={syncState} />}
+        {category === "diagnostics" && isAdmin && (
+          <DiagnosticsSection user={user} state={state} syncState={syncState} />
+        )}
+
         {category === "general" && (
           <div className="card task-panel">
             <h3>General</h3>
             <p className="muted">
-              Appearance, response language, and default instructions.
+              Response language, default instructions, and synchronization status.
             </p>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <strong>Appearance</strong>
-                <span>Switch between dark charcoal and light neutral surfaces.</span>
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  update((s) => ({
-                    ...s,
-                    theme: state.theme === "dark" ? "light" : "dark",
-                  }))
-                }
-              >
-                {state.theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-                {state.theme === "dark" ? "Light mode" : "Dark mode"}
-              </Button>
-            </div>
             <div className="settings-row">
               <div className="settings-row-info">
                 <strong>Cloud sync</strong>
                 <span>
-                  {syncState === "error"
-                    ? syncError || "Cloud sync unavailable. Working locally."
-                    : "Background synchronization across your signed-in sessions."}
+                  {syncState === "offline"
+                    ? "You are offline. Changes are saved locally and sync when reconnected."
+                    : syncState === "error"
+                      ? syncError || "Cloud sync unavailable. Working locally."
+                      : "Background synchronization across your signed-in sessions."}
                 </span>
               </div>
               {syncBadge}
             </div>
-            <div className="settings-row" style={{ alignItems: "flex-start" }}>
+            <div className="settings-row settings-form-row">
               <div className="settings-row-info" style={{ flex: 1 }}>
-                <strong>Language</strong>
-                <span>Preferred response language sent with AI requests.</span>
+                <strong id="pref-lang-label">Response language</strong>
+                <span>Preferred language sent with AI requests.</span>
               </div>
               <input
                 className="field"
+                list="orivelo-language-options"
                 style={{ maxWidth: 220 }}
-                aria-label="Response language"
+                aria-labelledby="pref-lang-label"
                 maxLength={48}
+                placeholder="English"
                 value={state.language ?? "English"}
                 onChange={(e) => {
                   const language = e.target.value;
@@ -369,12 +444,23 @@ export function Settings({
                   );
                 }}
               />
+              <datalist id="orivelo-language-options">
+                {LANGUAGE_SUGGESTIONS.map((lang) => (
+                  <option key={lang} value={lang} />
+                ))}
+              </datalist>
             </div>
-            <div style={{ paddingTop: 12 }}>
+            <div style={{ paddingTop: 14 }}>
               <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                <strong>Response instructions</strong>
+                <span style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <strong>Response instructions</strong>
+                  <span className="muted" style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
+                    {instructionsLength}/1,200
+                  </span>
+                </span>
                 <textarea
                   className="field"
+                  dir="auto"
                   rows={3}
                   maxLength={1200}
                   placeholder="Optional guidance for tone, formatting, or level of detail."
@@ -390,53 +476,69 @@ export function Settings({
                 />
               </label>
             </div>
-            <div className="settings-row" style={{ marginTop: 12 }}>
-              <div className="settings-row-info">
-                <strong>Reduced motion</strong>
-                <span>Follows your browser&apos;s prefers-reduced-motion setting automatically.</span>
-              </div>
-              <span className="pill pill-success">Automatic</span>
-            </div>
           </div>
         )}
 
         {category === "profile" && (
-          <ProfileSection
-            displayName={state.name}
-            email={email}
-            onSaveName={(name) => update((s) => ({ ...s, name }))}
-          />
+          <div className="card task-panel">
+            <ProfileSection
+              displayName={state.name}
+              email={email}
+              avatarUrl={avatarUrl}
+              onSaveName={(name) => update((s) => ({ ...s, name }))}
+            />
+            <div style={{ borderTop: "1px solid var(--color-rule)", paddingTop: 4 }}>
+              <Account user={user} admin={isAdmin} />
+            </div>
+          </div>
         )}
 
         {category === "appearance" && (
-          <div className="settings-section">
+          <div className="card task-panel">
             <h3>Appearance</h3>
             <p className="muted">
               Switch between dark obsidian and crisp light monochrome surfaces.
             </p>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <strong>Theme</strong>
-                <span>Currently using {state.theme === "dark" ? "dark" : "light"} mode.</span>
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  update((s) => ({
-                    ...s,
-                    theme: state.theme === "dark" ? "light" : "dark",
-                  }))
-                }
+            <div className="theme-grid" role="radiogroup" aria-label="Color theme">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={state.theme === "dark"}
+                className={`theme-card ${state.theme === "dark" ? "is-active" : ""}`}
+                onClick={() => update((s) => ({ ...s, theme: "dark" }))}
               >
-                {state.theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-                {state.theme === "dark" ? "Light mode" : "Dark mode"}
-              </Button>
+                <span className="theme-preview is-dark" aria-hidden="true">
+                  <i />
+                  <i />
+                </span>
+                <span className="theme-card-meta">
+                  <strong>Dark</strong>
+                  <span>Obsidian charcoal</span>
+                </span>
+                {state.theme === "dark" && <Check size={15} className="theme-check" aria-hidden="true" />}
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={state.theme === "light"}
+                className={`theme-card ${state.theme === "light" ? "is-active" : ""}`}
+                onClick={() => update((s) => ({ ...s, theme: "light" }))}
+              >
+                <span className="theme-preview is-light" aria-hidden="true">
+                  <i />
+                  <i />
+                </span>
+                <span className="theme-card-meta">
+                  <strong>Light</strong>
+                  <span>Neutral paper white</span>
+                </span>
+                {state.theme === "light" && <Check size={15} className="theme-check" aria-hidden="true" />}
+              </button>
             </div>
-            <div className="settings-row">
+            <div className="settings-row" style={{ marginTop: 12 }}>
               <div className="settings-row-info">
                 <strong>Reduced motion</strong>
-                <span>Follows your browser prefers-reduced-motion setting automatically.</span>
+                <span>Follows your device&apos;s prefers-reduced-motion setting automatically.</span>
               </div>
               <span className="pill">Automatic</span>
             </div>
@@ -456,7 +558,7 @@ export function Settings({
         )}
 
         {category === "security" && (
-          <div className="settings-section">
+          <div className="card task-panel">
             <h3>Security</h3>
             <p className="muted">
               Authentication status, password recovery, and session controls.
@@ -466,7 +568,7 @@ export function Settings({
                 <strong>Verified email</strong>
                 <span>{email || "Authenticated via Supabase"}</span>
               </div>
-              <span className="pill">Verified</span>
+              <span className="pill pill-success">Verified</span>
             </div>
             <div className="settings-row">
               <div className="settings-row-info">
@@ -476,6 +578,13 @@ export function Settings({
               <Button asChild variant="outline" size="sm">
                 <Link href="/auth?mode=reset">Update</Link>
               </Button>
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-info">
+                <strong>Session management</strong>
+                <span>Sign out of this browser session.</span>
+              </div>
+              <span className="pill">Current device</span>
             </div>
             <Account user={user} admin={isAdmin} signOutOnly />
           </div>
@@ -503,6 +612,7 @@ export function Settings({
                 <div style={{ position: "relative", flex: 1, minWidth: 180 }}>
                   <Search
                     size={14}
+                    aria-hidden="true"
                     style={{
                       position: "absolute",
                       left: 10,
@@ -523,7 +633,7 @@ export function Settings({
                 </div>
                 <select
                   className="field"
-                  style={{ width: 130, flex: "none" }}
+                  style={{ width: 132, flex: "none" }}
                   aria-label="Sort files"
                   value={fileSort}
                   onChange={(e) =>
@@ -536,7 +646,7 @@ export function Settings({
               </div>
 
               {loadingFiles ? (
-                <p className="muted" style={{ fontSize: 13 }}>
+                <p className="muted" style={{ fontSize: 13 }} role="status">
                   Loading files…
                 </p>
               ) : visibleFiles.length === 0 ? (
@@ -552,10 +662,7 @@ export function Settings({
                     return (
                       <div className="file-row" key={file.id}>
                         <div className="file-row-meta">
-                          <Icon
-                            size={15}
-                            style={{ color: "var(--accent)", flex: "none" }}
-                          />
+                          <Icon size={15} style={{ flex: "none" }} aria-hidden="true" />
                           <div style={{ minWidth: 0 }}>
                             <div className="file-row-name">{file.name}</div>
                             <div className="file-row-size">
@@ -571,10 +678,7 @@ export function Settings({
                             aria-label={`Preview ${file.name}`}
                             onClick={async () => {
                               try {
-                                const res = await api(
-                                  user,
-                                  "files?id=" + file.id,
-                                );
+                                const res = await api(user, "files?id=" + file.id);
                                 setPreview({ name: file.name, text: res.text });
                               } catch {
                                 setError("Preview unavailable.");
@@ -598,9 +702,7 @@ export function Settings({
                                   },
                                 );
                                 if (!response.ok) throw Error();
-                                const href = URL.createObjectURL(
-                                  await response.blob(),
-                                );
+                                const href = URL.createObjectURL(await response.blob());
                                 const link = document.createElement("a");
                                 link.href = href;
                                 link.download = file.name;
@@ -618,26 +720,7 @@ export function Settings({
                             className="iconbtn"
                             title="Delete"
                             aria-label={`Delete ${file.name}`}
-                            onClick={async () => {
-                              if (
-                                window.confirm(
-                                  `Permanently delete "${file.name}"?`,
-                                )
-                              )
-                                try {
-                                  await api(user, "files", "DELETE", {
-                                    id: file.id,
-                                  });
-                                  setFiles((old) =>
-                                    old.filter((x) => x.id !== file.id),
-                                  );
-                                  setPreview((p) =>
-                                    p?.name === file.name ? null : p,
-                                  );
-                                } catch {
-                                  setError("Delete failed.");
-                                }
-                            }}
+                            onClick={() => setPendingAction({ type: "delete_file", file })}
                           >
                             <Trash2 size={14} />
                           </button>
@@ -672,7 +755,9 @@ export function Settings({
                       Close
                     </button>
                   </div>
-                  <pre>{preview.text}</pre>
+                  <pre className="code-block" dir="ltr" style={{ marginTop: 6, border: "1px solid var(--color-rule)", borderRadius: "var(--r-md)" }}>
+                    {preview.text}
+                  </pre>
                 </div>
               )}
             </div>
@@ -683,9 +768,11 @@ export function Settings({
                 <div className="settings-row-info">
                   <strong>Cloud synchronization</strong>
                   <span>
-                    {syncState === "error"
-                      ? syncError || "Cloud sync paused. Retrying when connected."
-                      : "Backed by Supabase with real-time invalidation signals."}
+                    {syncState === "offline"
+                      ? "Offline — changes saved locally until reconnected."
+                      : syncState === "error"
+                        ? syncError || "Cloud sync paused. Retrying when connected."
+                        : "Backed by Supabase with real-time invalidation signals."}
                   </span>
                 </div>
                 {syncBadge}
@@ -694,8 +781,8 @@ export function Settings({
                 <div className="settings-row-info">
                   <strong>AI provider &amp; privacy</strong>
                   <span>
-                    When Workers AI is connected, prompts and selected document
-                    excerpts are processed by Qwen. Review generated responses before use.
+                    Prompts and selected document excerpts are processed by Qwen on
+                    Cloudflare Workers AI. Review generated responses before use.
                   </span>
                 </div>
                 <span className="pill">Notice</span>
@@ -705,8 +792,13 @@ export function Settings({
                   <strong>Export workspace data</strong>
                   <span>Download conversations, projects, and file text as JSON.</span>
                 </div>
-                <Button variant="outline" size="sm" onClick={() => void exportData()}>
-                  <Download size={14} /> Export JSON
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={exporting}
+                  onClick={() => void exportData()}
+                >
+                  <Download size={14} /> {exporting ? "Exporting…" : "Export JSON"}
                 </Button>
               </div>
               {!imported && (
@@ -718,55 +810,24 @@ export function Settings({
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => {
-                      if (
-                        window.confirm(
-                          "Only import browser data that belongs to you. Copy it to this signed-in account? Existing cloud records take priority.",
-                        )
-                      )
-                        void importLegacy();
-                    }}
+                    onClick={() => setPendingAction({ type: "import_legacy" })}
                   >
                     Import
                   </Button>
                 </div>
               )}
-              {clear && (
-                <div className="settings-row">
-                  <div className="settings-row-info">
-                    <strong>Clear conversations &amp; tasks</strong>
-                    <span>Reset cloud conversations and saved tasks.</span>
-                  </div>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={() => {
-                      if (
-                        window.confirm(
-                          "Delete all conversations and reset task assignments?",
-                        )
-                      ) {
-                        clear();
-                      }
-                    }}
-                  >
-                    <Trash2 size={13} /> Clear
-                  </Button>
-                </div>
-              )}
               <div className="settings-row">
                 <div className="settings-row-info">
-                  <strong>Active sessions</strong>
-                  <span>Multi-device session revocation UI is not available on web yet.</span>
+                  <strong>Manage saved chats &amp; caches</strong>
+                  <span>Delete individual threads, clear reports, or reset preferences.</span>
                 </div>
-                <span className="pill">Unavailable</span>
-              </div>
-              <div className="settings-row">
-                <div className="settings-row-info">
-                  <strong>Delete account</strong>
-                  <span>Permanently delete your account and all cloud records.</span>
-                </div>
-                <Account user={user} admin={false} />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setCategory("data-controls")}
+                >
+                  Open Data Controls
+                </Button>
               </div>
             </div>
             <History user={user} />
@@ -775,6 +836,25 @@ export function Settings({
 
         {category === "about" && <AboutSection />}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingAction)}
+        title={
+          pendingAction?.type === "delete_file"
+            ? `Delete "${pendingAction.file.name}"?`
+            : "Import legacy browser workspace?"
+        }
+        description={
+          pendingAction?.type === "delete_file"
+            ? "This file will be permanently deleted from your account."
+            : "Only import browser data that belongs to you. Existing cloud records take priority."
+        }
+        confirmLabel={pendingAction?.type === "delete_file" ? "Delete file" : "Import"}
+        destructive={pendingAction?.type === "delete_file"}
+        busy={actionBusy}
+        onCancel={() => setPendingAction(null)}
+        onConfirm={executePendingAction}
+      />
     </div>
   );
 }

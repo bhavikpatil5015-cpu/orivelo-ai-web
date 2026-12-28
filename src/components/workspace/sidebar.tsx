@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, memo } from "react";
+import { useState, useEffect, useMemo, useRef, memo } from "react";
 import {
   PanelLeftOpen,
   PanelLeftClose,
@@ -49,6 +49,18 @@ type Props = {
 
 type FilterMode = "all" | "assistant" | "agent";
 
+const SIDEBAR_COLLAPSED_KEY = "orivelo:sidebar-collapsed";
+
+function getRecencyBucket(timestamp: number, now: number): string {
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+  const todayMs = startOfToday.getTime();
+  if (timestamp >= todayMs) return "Today";
+  if (timestamp >= todayMs - 86_400_000) return "Yesterday";
+  if (timestamp >= todayMs - 7 * 86_400_000) return "Previous 7 days";
+  return "Older";
+}
+
 export const Sidebar = memo(function Sidebar({
   mobile,
   view,
@@ -63,12 +75,31 @@ export const Sidebar = memo(function Sidebar({
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    if (typeof localStorage === "undefined") return false;
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [openProjects, setOpenProjects] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  function toggleCollapsed() {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {
+        /* Ignore restricted storage */
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -118,27 +149,52 @@ export const Sidebar = memo(function Sidebar({
   }
 
   const normalizedQuery = query.trim().toLowerCase();
-  const filtered = state.conversations
-    .filter((c) => filterMode === "all" || c.mode === filterMode)
-    .filter(
-      (c) =>
-        !normalizedQuery ||
-        c.title.toLowerCase().includes(normalizedQuery) ||
-        c.messages.some((m) =>
-          m.content.toLowerCase().includes(normalizedQuery),
-        ),
-    )
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const { pinned, projects, recents, groupedRecents, matchCount } = useMemo(() => {
+    const list = state.conversations
+      .filter((c) => filterMode === "all" || c.mode === filterMode)
+      .filter(
+        (c) =>
+          !normalizedQuery ||
+          c.title.toLowerCase().includes(normalizedQuery) ||
+          c.messages.some((m) =>
+            m.content.toLowerCase().includes(normalizedQuery),
+          ),
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt);
 
-  const pinned = filtered.filter((c) => c.pinned);
-  const projects = Array.from(
-    new Set(
-      filtered
-        .map((c) => c.project)
-        .filter((p): p is string => !!p && p.trim().length > 0),
-    ),
-  );
-  const recents = filtered.filter((c) => !c.pinned && !c.project);
+    const pinnedList = list.filter((c) => c.pinned);
+    const projectList = Array.from(
+      new Set(
+        list
+          .map((c) => c.project)
+          .filter((p): p is string => !!p && p.trim().length > 0),
+      ),
+    );
+    const recentList = list.filter((c) => !c.pinned && !c.project);
+    const buckets: [string, Conversation[]][] = [];
+    if (recentList.length > 0) {
+      const now = Date.now();
+      const map = new Map<string, Conversation[]>();
+      for (const conv of recentList) {
+        const label = getRecencyBucket(conv.updatedAt, now);
+        const existing = map.get(label);
+        if (existing) existing.push(conv);
+        else map.set(label, [conv]);
+      }
+      for (const order of ["Today", "Yesterday", "Previous 7 days", "Older"]) {
+        const items = map.get(order);
+        if (items?.length) buckets.push([order, items]);
+      }
+    }
+
+    return {
+      pinned: pinnedList,
+      projects: projectList,
+      recents: recentList,
+      groupedRecents: buckets,
+      matchCount: list.length,
+    };
+  }, [state.conversations, filterMode, normalizedQuery]);
 
   function renderRow(c: Conversation) {
     const active = currentId === c.id;
@@ -157,13 +213,22 @@ export const Sidebar = memo(function Sidebar({
         >
           <input
             className="field side-search-input"
+            dir="auto"
             aria-label="Edit conversation title"
             value={editingTitle}
             maxLength={120}
             autoFocus
             onChange={(e) => setEditingTitle(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setEditingId(null);
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setEditingId(null);
+              } else if (
+                e.key === "Enter" &&
+                (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+              ) {
+                e.preventDefault();
+              }
             }}
           />
           <button
@@ -189,7 +254,7 @@ export const Sidebar = memo(function Sidebar({
 
     if (isConfirmingDelete) {
       return (
-        <div className="thread-row thread-confirm-row" key={c.id}>
+        <div className="thread-row thread-confirm-row" key={c.id} role="alert">
           <span className="thread-title" style={{ fontSize: 12, color: "var(--danger)" }}>
             Delete thread?
           </span>
@@ -228,9 +293,12 @@ export const Sidebar = memo(function Sidebar({
           className={`thread-item ${active ? "active" : ""}`}
           onClick={() => choose(c)}
           title={c.title}
+          aria-current={active ? "true" : undefined}
         >
           {active && <span className="thread-dot" aria-hidden="true" />}
-          <span className="thread-title">{c.title}</span>
+          <span className="thread-title" dir="auto">
+            {c.title}
+          </span>
         </button>
         <div className="thread-actions">
           <button
@@ -292,11 +360,14 @@ export const Sidebar = memo(function Sidebar({
                 type="button"
                 className={`iconbtn side-mini-btn ${searchOpen ? "active-icon" : ""}`}
                 aria-label="Search threads"
+                aria-expanded={searchOpen}
                 title="Search (Ctrl+K)"
                 onClick={() => {
                   setSearchOpen((v) => !v);
                   if (!searchOpen) {
                     requestAnimationFrame(() => searchInputRef.current?.focus());
+                  } else {
+                    setQuery("");
                   }
                 }}
               >
@@ -307,9 +378,10 @@ export const Sidebar = memo(function Sidebar({
           <button
             type="button"
             className="iconbtn side-mini-btn"
-            aria-label="Toggle sidebar"
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!collapsed}
             title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            onClick={() => setCollapsed((v) => !v)}
+            onClick={toggleCollapsed}
           >
             {collapsed ? (
               <PanelLeftOpen size={15} />
@@ -347,21 +419,42 @@ export const Sidebar = memo(function Sidebar({
 
           {searchOpen && (
             <div className="side-search-wrap">
-              <input
-                ref={searchInputRef}
-                className="field side-search-input"
-                aria-label="Search conversations"
-                placeholder="Search threads… (Ctrl+K)"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    setQuery("");
-                    setSearchOpen(false);
-                  }
-                }}
-                autoFocus
-              />
+              <div className="side-search-field">
+                <input
+                  ref={searchInputRef}
+                  className="field side-search-input"
+                  dir="auto"
+                  aria-label="Search conversations"
+                  placeholder="Search threads…"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setQuery("");
+                      setSearchOpen(false);
+                    }
+                  }}
+                  autoFocus
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="iconbtn side-search-clear"
+                    aria-label="Clear search"
+                    onClick={() => {
+                      setQuery("");
+                      searchInputRef.current?.focus();
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              {normalizedQuery && (
+                <div className="side-search-meta" aria-live="polite">
+                  {matchCount} result{matchCount === 1 ? "" : "s"}
+                </div>
+              )}
             </div>
           )}
 
@@ -391,7 +484,18 @@ export const Sidebar = memo(function Sidebar({
                 <div className="side-section">Projects</div>
                 {projects.map((project) => {
                   const isOpen = openProjects[project] ?? true;
-                  const items = filtered.filter((c) => c.project === project);
+                  const items = state.conversations
+                    .filter(
+                      (c) =>
+                        c.project === project &&
+                        (filterMode === "all" || c.mode === filterMode) &&
+                        (!normalizedQuery ||
+                          c.title.toLowerCase().includes(normalizedQuery) ||
+                          c.messages.some((m) =>
+                            m.content.toLowerCase().includes(normalizedQuery),
+                          )),
+                    )
+                    .sort((a, b) => b.updatedAt - a.updatedAt);
                   return (
                     <div key={project}>
                       <button
@@ -410,7 +514,7 @@ export const Sidebar = memo(function Sidebar({
                         ) : (
                           <Folder size={13} className="thread-folder-icon" />
                         )}
-                        <span>{project}</span>
+                        <span className="thread-title" dir="auto">{project}</span>
                         <span className="thread-group-count">
                           {items.length}
                         </span>
@@ -426,20 +530,23 @@ export const Sidebar = memo(function Sidebar({
               </div>
             )}
 
-            <div className="thread-group">
-              <div className="side-section">Recents</div>
-              <div className="thread-list">
-                {recents.length > 0 ? (
-                  recents.map(renderRow)
-                ) : (
-                  <p className="thread-empty">
-                    {normalizedQuery || filterMode !== "all"
-                      ? "No matching conversations"
-                      : "Conversations appear here."}
-                  </p>
-                )}
+            {recents.length > 0 ? (
+              groupedRecents.map(([bucketLabel, items]) => (
+                <div className="thread-group" key={bucketLabel}>
+                  <div className="side-section">{bucketLabel}</div>
+                  <div className="thread-list">{items.map(renderRow)}</div>
+                </div>
+              ))
+            ) : pinned.length === 0 && projects.length === 0 ? (
+              <div className="thread-group">
+                <div className="side-section">Recents</div>
+                <p className="thread-empty">
+                  {normalizedQuery || filterMode !== "all"
+                    ? "No matching conversations"
+                    : "Conversations appear here."}
+                </p>
               </div>
-            </div>
+            ) : null}
           </div>
 
           <div className="side-bottom-nav">

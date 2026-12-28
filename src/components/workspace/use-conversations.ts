@@ -430,22 +430,16 @@ export function useConversations(
   );
 
   const retry = useCallback(
-    (prompt: Message, edit = false) => {
+    (prompt: Message, editedContent?: string) => {
       if (!current) return;
       const index = current.messages.findIndex((m) => m.id === prompt.id);
       if (index < 0) return;
-      const content = edit
-        ? window.prompt("Edit message", prompt.content)?.trim()
-        : prompt.content;
+      const isEdit = typeof editedContent === "string";
+      const content = isEdit ? editedContent.trim() : prompt.content;
       if (!content || content.length > 12000) return;
-      if (
-        index < current.messages.length - 1 &&
-        !window.confirm("Replace this message and its later replies?")
-      )
-        return;
       const signal = pending.begin(current.id);
       if (!signal) return;
-      if (!edit && index === current.messages.length - 1) {
+      if (!isEdit && index === current.messages.length - 1) {
         void generate(current.id, prompt, signal);
         return;
       }
@@ -503,6 +497,8 @@ export function useConversations(
     }
   }, [current, pending, update]);
 
+  const clearDrafts = useCallback(() => setDrafts(new Map()), []);
+
   return {
     progress: current ? streams[current.id] : undefined,
     stop,
@@ -511,7 +507,7 @@ export function useConversations(
     draft,
     edit,
     discard,
-    clearDrafts: () => setDrafts(new Map()),
+    clearDrafts,
     handleSend,
     regenerate,
     busy: !!current && busy.has(current.id),

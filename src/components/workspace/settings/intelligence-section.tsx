@@ -20,38 +20,44 @@ export function IntelligenceSection({
   usage: string;
 }) {
   const [status, setStatus] = useState<ModelStatus | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     let active = true;
     fetch("/api/models", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (!r.ok) throw new Error("unavailable");
+        return r.json();
+      })
       .then((data) => {
-        if (!active || !data) return;
+        if (!active) return;
         setStatus({
-          activeProvider: String(data.activeProvider ?? "none"),
-          freeOnly: Boolean(data.freeOnly),
-          source: String(data.source ?? "unconfigured"),
-          defaultModel: data.defaultModel ?? null,
-          freeCount: Array.isArray(data.models)
+          activeProvider: String(data?.activeProvider ?? "none"),
+          freeOnly: Boolean(data?.freeOnly),
+          source: String(data?.source ?? "unconfigured"),
+          defaultModel: data?.defaultModel ?? null,
+          freeCount: Array.isArray(data?.models)
             ? data.models.filter((m: { free?: boolean }) => m.free).length
             : 0,
         });
       })
       .catch(() => {
-        /* Leave unavailable state honest */
+        if (active) setLoadFailed(true);
       });
     return () => {
       active = false;
     };
   }, []);
 
-  const providerDetail = status
-    ? status.activeProvider === "cloudflare-workers-ai"
-      ? `Cloudflare Workers AI (${status.defaultModel ?? "@cf/qwen/qwen3.8-27b"}) active via AI binding (${status.freeCount} free model${status.freeCount === 1 ? "" : "s"})`
-      : status.activeProvider === "none"
-        ? "No inference provider configured in this environment."
-        : `${status.activeProvider} active`
-    : "Checking provider status…";
+  const providerDetail = loadFailed
+    ? "Provider status unavailable right now."
+    : status
+      ? status.activeProvider === "cloudflare-workers-ai"
+        ? `Cloudflare Workers AI (${status.defaultModel ?? "@cf/qwen/qwen3.8-27b"}) active via AI binding (${status.freeCount} free model${status.freeCount === 1 ? "" : "s"})`
+        : status.activeProvider === "none"
+          ? "No inference provider configured in this environment."
+          : `${status.activeProvider} active`
+      : "Checking provider status…";
 
   return (
     <div className="card task-panel">
@@ -66,7 +72,7 @@ export function IntelligenceSection({
           <span>{providerDetail}</span>
         </div>
         <span className="pill">
-          {status?.freeOnly ? "Free-only" : status ? "Standard" : "…"}
+          {loadFailed ? "Unavailable" : status?.freeOnly ? "Free-only" : status ? "Standard" : "Checking…"}
         </span>
       </div>
 
@@ -90,17 +96,21 @@ export function IntelligenceSection({
 
       <div className="settings-row">
         <div className="settings-row-info">
-          <strong>Share conversation context</strong>
+          <strong id="share-context-label">Share conversation context</strong>
           <span>
             Include recent messages and thread context when generating replies.
           </span>
         </div>
-        <input
-          type="checkbox"
-          aria-label="Share conversation context"
-          checked={shareContext}
-          onChange={(e) => onToggleContext(e.target.checked)}
-        />
+        <button
+          type="button"
+          role="switch"
+          aria-checked={shareContext}
+          aria-labelledby="share-context-label"
+          className={`toggle-switch ${shareContext ? "is-on" : ""}`}
+          onClick={() => onToggleContext(!shareContext)}
+        >
+          <span className="toggle-thumb" aria-hidden="true" />
+        </button>
       </div>
     </div>
   );

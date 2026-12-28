@@ -1,6 +1,7 @@
 import { useSignal } from "./realtime";
 import { useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { api } from "@/lib/cloud";
 
 type Run = { id: string; kind: string; created_at: string; status: string };
@@ -25,6 +26,8 @@ export function History({
   const [events, setEvents] = useState<Step[]>([]);
   const [page, setPage] = useState(0);
   const [error, setError] = useState("");
+  const [confirmErase, setConfirmErase] = useState(false);
+  const [erasing, setErasing] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -55,25 +58,36 @@ export function History({
         <Button
           variant="outline"
           size="sm"
-          onClick={async () => {
-            if (
-              window.confirm(
-                "Erase generated agent reports? Usage counts and run statuses will remain.",
-              )
-            )
-              try {
-                await api(user, "records?table=history", "DELETE", {
-                  confirm: "delete execution content",
-                });
-                setEvents([]);
-              } catch {
-                setError("Cannot erase reports.");
-              }
-          }}
+          disabled={!events.length && !items.length}
+          onClick={() => setConfirmErase(true)}
         >
           Erase reports
         </Button>
       </div>
+      <ConfirmDialog
+        open={confirmErase}
+        title="Erase agent run reports?"
+        description="Generated agent reports will be permanently erased. Usage counts and run statuses will remain unchanged."
+        confirmLabel="Erase reports"
+        destructive
+        busy={erasing}
+        onCancel={() => setConfirmErase(false)}
+        onConfirm={async () => {
+          setErasing(true);
+          try {
+            await api(user, "records?table=history", "DELETE", {
+              confirm: "delete execution content",
+            });
+            setEvents([]);
+            setConfirmErase(false);
+          } catch {
+            setError("Cannot erase reports.");
+            setConfirmErase(false);
+          } finally {
+            setErasing(false);
+          }
+        }}
+      />
       <div style={{ display: "grid", gap: 6 }}>
         {items.map((item) => (
           <details

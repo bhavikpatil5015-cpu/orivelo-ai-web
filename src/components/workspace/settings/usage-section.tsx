@@ -58,18 +58,25 @@ function formatReset(iso: string | null | undefined): string {
   return `in ${hrs}h${mins > 0 ? ` ${mins}m` : ""} (${new Date(ts).toISOString().slice(11, 16)} UTC)`;
 }
 
+function pct(used: number, limit: number): number {
+  if (!limit || limit <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((used / limit) * 100)));
+}
+
 export function UsageSection({ usage, userId }: { usage: string; userId?: string }) {
   const [data, setData] = useState<UsagePayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   async function loadQuota() {
     if (!userId) return;
     setLoading(true);
+    setLoadError(false);
     try {
       const payload = (await api(userId, "usage", "GET")) as UsagePayload;
       setData(payload);
     } catch {
-      /* Fallback to summary prop */
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -80,10 +87,13 @@ export function UsageSection({ usage, userId }: { usage: string; userId?: string
     let active = true;
     api(userId, "usage", "GET")
       .then((payload) => {
-        if (active && payload) setData(payload as UsagePayload);
+        if (active && payload) {
+          setLoadError(false);
+          setData(payload as UsagePayload);
+        }
       })
       .catch(() => {
-        /* Fallback to summary prop */
+        if (active) setLoadError(true);
       });
     return () => {
       active = false;
@@ -95,7 +105,7 @@ export function UsageSection({ usage, userId }: { usage: string; userId?: string
 
   return (
     <div className="settings-section">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+      <div className="settings-head-row">
         <div>
           <h3>Usage</h3>
           <p className="muted">
@@ -110,30 +120,41 @@ export function UsageSection({ usage, userId }: { usage: string; userId?: string
         )}
       </div>
 
+      {loadError && !data && (
+        <p role="alert" className="auth-status is-error" style={{ margin: "0 0 8px" }}>
+          Usage details are unavailable right now. Try refreshing when connected.
+        </p>
+      )}
+
       <div className="settings-row">
         <div className="settings-row-info">
           <strong>Provider calls &amp; tokens</strong>
           <span>
             {data
               ? `${data.calls} total call${data.calls === 1 ? "" : "s"}${typeof acct?.providerCalls24h === "number" ? ` (${acct.providerCalls24h} in 24h)` : ""} · ${typeof acct?.reportedTokens24h === "number" ? acct.reportedTokens24h : data.reportedTokens} reported tokens`
-              : usage}
+              : loadError
+                ? "Unavailable"
+                : usage}
           </span>
         </div>
-        <span className="pill">Reported</span>
+        <span className="pill">{data ? "Reported" : loadError ? "Offline" : "…"}</span>
       </div>
 
       {acct && (
         <>
-          <div className="settings-row">
-            <div className="settings-row-info">
+          <div className="settings-row settings-row-meter">
+            <div className="settings-row-info" style={{ flex: 1 }}>
               <strong>User requests (24h)</strong>
               <span>
                 {acct.dailyUsed} / {acct.dailyLimit} used
                 {acct.dailyResetsAt ? ` · resets ${formatReset(acct.dailyResetsAt)}` : " · rolling 24h window"}
                 {acct.limitScope === "per-user" ? " · custom limit" : ""}
               </span>
+              <div className="quota-meter" role="progressbar" aria-valuenow={acct.dailyUsed} aria-valuemin={0} aria-valuemax={acct.dailyLimit} aria-label="Daily user requests">
+                <span style={{ width: `${pct(acct.dailyUsed, acct.dailyLimit)}%` }} />
+              </div>
             </div>
-            <span className="pill">
+            <span className={`pill ${acct.dailyUsed >= acct.dailyLimit ? "pill-warning" : ""}`}>
               {acct.dailyUsed >= acct.dailyLimit ? "Internal limit" : "Active"}
             </span>
           </div>
@@ -179,15 +200,18 @@ export function UsageSection({ usage, userId }: { usage: string; userId?: string
       )}
 
       {w && (
-        <div className="settings-row">
-          <div className="settings-row-info">
+        <div className="settings-row settings-row-meter">
+          <div className="settings-row-info" style={{ flex: 1 }}>
             <strong>Workers AI free-tier quota</strong>
             <span>
               {w.usedNeurons} / {w.maxDailyNeurons} neurons today ({w.remainingNeurons} remaining) ·{" "}
               {w.requestCount} / {w.maxDailyRequests} requests · resets {formatReset(w.resetsAt)}
             </span>
+            <div className="quota-meter" role="progressbar" aria-valuenow={w.usedNeurons} aria-valuemin={0} aria-valuemax={w.maxDailyNeurons} aria-label="Workers AI daily neurons">
+              <span style={{ width: `${pct(w.usedNeurons, w.maxDailyNeurons)}%` }} />
+            </div>
           </div>
-          <span className="pill">
+          <span className={`pill ${w.remainingNeurons <= 0 || w.requestCount >= w.maxDailyRequests ? "pill-warning" : "pill-success"}`}>
             {w.remainingNeurons <= 0 || w.requestCount >= w.maxDailyRequests
               ? "Provider limit"
               : w.verified

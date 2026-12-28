@@ -13,7 +13,7 @@ import {
 } from "./cloud.ts";
 
 export const DEFAULT_PREFERENCES = {
-  theme: "light" as const,
+  theme: "dark" as const,
   language: "English",
   instructions: "",
   shareContext: true,
