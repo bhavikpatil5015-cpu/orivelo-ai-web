@@ -56,6 +56,7 @@ export interface ManagedBrowserSession {
   maxRequestsPerPage: number;
   closed: boolean;
   totalActions: number;
+  sessionLaunchMs?: number;
 }
 
 export interface BrowserUsageSnapshot {
@@ -186,35 +187,50 @@ export async function getBrowserQuotaSnapshot(options?: {
   return snapshot;
 }
 
+const CONFIGURED_PAGES = new WeakSet<Page>();
+const MAX_TOTAL_SESSION_REQUESTS = 280;
+
 /**
  * Installs SSRF-safe request interception on a real Chromium page.
  * Allows JavaScript and dynamic XHR/fetch for legitimate public sites while
  * blocking private/internal endpoints, dangerous schemes, and excessive traffic.
+ * Resets per-navigation request count on main-frame document navigations so
+ * reused sessions keep working smoothly across multiple pages.
  */
 export async function configureSafePage(
   page: Page,
   options: { dynamicJs?: boolean; maxRequests?: number } = {},
 ) {
+  if (CONFIGURED_PAGES.has(page)) return;
+  CONFIGURED_PAGES.add(page);
   const dynamicJs = options.dynamicJs ?? true;
-  const maxRequests = options.maxRequests ?? 80;
+  const maxRequestsPerNav = options.maxRequests ?? 80;
   await page.setViewport({ width: 1024, height: 680 });
   await page.setJavaScriptEnabled(dynamicJs);
   await page.setRequestInterception(true);
 
-  let requestCount = 0;
+  let navRequestCount = 0;
+  let totalRequestCount = 0;
   page.on("request", (req) => {
     try {
-      requestCount += 1;
       const url = req.url();
       const method = req.method().toUpperCase();
       const resourceType = req.resourceType();
+
+      if (resourceType === "document" && req.isNavigationRequest()) {
+        const isMain = typeof req.frame === "function" && req.frame() === page.mainFrame();
+        if (isMain) navRequestCount = 0;
+      }
+
+      navRequestCount += 1;
+      totalRequestCount += 1;
 
       if (url === "about:blank") {
         void req.continue().catch(() => {});
         return;
       }
 
-      if (requestCount > maxRequests) {
+      if (navRequestCount > maxRequestsPerNav || totalRequestCount > MAX_TOTAL_SESSION_REQUESTS) {
         void req.abort("blockedbyclient").catch(() => {});
         return;
       }
@@ -241,8 +257,6 @@ export async function configureSafePage(
         }
       }
 
-      // Disallow POST for top-level document navigations to untrusted destinations
-      // unless initiated as same-origin form submit (still SSRF-checked below).
       const check = validateBrowserUrl(url);
       if (!check.ok) {
         void req.abort("accessdenied").catch(() => {});
@@ -250,7 +264,7 @@ export async function configureSafePage(
       }
 
       // Validate every hop in redirect chain when available.
-      const chain = req.redirectChain();
+      const chain = typeof req.redirectChain === "function" ? req.redirectChain() : [];
       if (chain.length > 5) {
         void req.abort("failed").catch(() => {});
         return;
@@ -265,6 +279,20 @@ export async function configureSafePage(
       void req.continue().catch(() => {});
     } catch {
       void req.abort("failed").catch(() => {});
+    }
+  });
+
+  // Secondary defense: revert main-frame navigations to unsafe destinations
+  // (e.g., meta refresh or history pushes bypassing interception).
+  page.on("framenavigated", (frame) => {
+    try {
+      const fUrl = frame.url();
+      if (!fUrl || fUrl === "about:blank") return;
+      if (frame === page.mainFrame() && !validateBrowserUrl(fUrl).ok) {
+        void page.goto("about:blank").catch(() => {});
+      }
+    } catch {
+      // Frame may already be detached.
     }
   });
 }
@@ -473,11 +501,14 @@ async function closeBrowserSessionInternal(session: ManagedBrowserSession) {
   recordUsageMs(cappedMs);
   await recordPersistedBrowserUsage(utcDayKey(), cappedMs, false).catch(() => {});
   await persistSessionSnapshot(session, "closed");
-  for (const tab of session.tabs.values()) {
-    await tab.page.close().catch(() => {});
-  }
+  await Promise.allSettled([
+    ...[...session.tabs.values()].map((tab) => tab.page.close()),
+  ]);
   session.tabs.clear();
-  await session.browser.close().catch(() => {});
+  await Promise.race([
+    session.browser.close().catch(() => {}),
+    new Promise((r) => setTimeout(r, 4000)),
+  ]);
 }
 
 export async function disconnectBrowserSession(
@@ -489,17 +520,21 @@ export async function disconnectBrowserSession(
   if (session.userId !== userId) {
     throw new Problem(403, "Cannot disconnect another user's browser session.");
   }
+  const disconnectable = session.browser as unknown as {
+    disconnect?: () => Promise<void> | void;
+  };
+  // Only detach if session has a reconnectable Cloudflare sessionId;
+  // otherwise close cleanly to avoid leaking quota-counted browser instances.
+  if (!session.cfSessionId || typeof disconnectable.disconnect !== "function") {
+    await closeBrowserSessionInternal(session);
+    return true;
+  }
   await persistSessionSnapshot(session, "paused");
   SESSIONS.delete(session.sessionId);
   try {
-    const disconnectable = session.browser as unknown as {
-      disconnect?: () => Promise<void> | void;
-    };
-    if (typeof disconnectable.disconnect === "function") {
-      await disconnectable.disconnect();
-    }
+    await disconnectable.disconnect();
   } catch {
-    // Keep persisted cfSessionId for reconnect attempts.
+    await session.browser.close().catch(() => {});
   }
   return true;
 }
@@ -632,6 +667,7 @@ export async function createOrRestoreBrowserSession(
   );
   const puppeteerMod = options.launcher ? null : await import("@cloudflare/puppeteer");
 
+  const launchStartedAt = Date.now();
   let browser: Browser;
   let cfSessionId: string | undefined;
 
@@ -667,6 +703,7 @@ export async function createOrRestoreBrowserSession(
     maxRequestsPerPage: options.maxRequestsPerPage ?? 80,
     closed: false,
     totalActions: 0,
+    sessionLaunchMs: Date.now() - launchStartedAt,
   };
 
   try {

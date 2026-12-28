@@ -42,6 +42,8 @@ function statusMeta(status: BrowserCardPayload["status"] | BrowserStreamState["s
       return { label: "Action needed", tone: "warn" as const };
     case "completed":
       return { label: "Verified", tone: "ok" as const };
+    case "partially_completed":
+      return { label: "Partial", tone: "warn" as const };
     case "cancelled":
       return { label: "Stopped", tone: "muted" as const };
     case "failed":

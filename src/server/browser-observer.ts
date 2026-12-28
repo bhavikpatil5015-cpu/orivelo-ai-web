@@ -29,6 +29,7 @@ import {
   fenceBrowserObservation,
   redactFormValue,
   redactSensitiveUrl,
+  stripPromptNoise,
   validateBrowserUrl,
 } from "./browser-security.ts";
 import {
@@ -58,11 +59,13 @@ interface RawDomSnapshot {
     disabled?: boolean;
     inViewport: boolean;
     inShadowDom?: boolean;
+    frameIndex?: number;
     rect?: BrowserElementRect;
     options?: Array<{ value: string; label: string }>;
   }>;
   forms: BrowserFormSummary[];
   tables: BrowserTableSummary[];
+  hasStandaloneSensitiveInput?: boolean;
   pageSignals: {
     hasSearch: boolean;
     hasPagination: boolean;
@@ -187,7 +190,7 @@ export async function captureBoundedScreenshot(
   page: Page,
   options: { quality?: number; fullPage?: boolean } = {},
 ): Promise<{ base64?: string; bytes?: number }> {
-  const quality = Math.max(25, Math.min(70, options.quality ?? 40));
+  const quality = Math.max(25, Math.min(70, options.quality ?? 36));
   try {
     const image = await page.screenshot({
       type: "jpeg",
@@ -247,7 +250,7 @@ export async function observePage(
       const norm = (s: string | null | undefined, max = 90) =>
         (s ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 
-      // Clear prior refs across main document & open shadow roots.
+      // Clear prior refs across main document, open shadow roots, and same-origin iframes.
       const clearRefs = (root: Document | ShadowRoot) => {
         root
           .querySelectorAll("[data-orivelo-ref]")
@@ -257,10 +260,27 @@ export async function observePage(
         });
       };
       clearRefs(document);
+      const sameOriginIframes: Array<{ doc: Document; index: number; rect: DOMRect }> = [];
+      Array.from(document.querySelectorAll("iframe")).slice(0, 4).forEach((iframe, idx) => {
+        try {
+          const iDoc = iframe.contentDocument;
+          if (iDoc) {
+            clearRefs(iDoc);
+            sameOriginIframes.push({
+              doc: iDoc,
+              index: idx,
+              rect: iframe.getBoundingClientRect(),
+            });
+          }
+        } catch {
+          // Cross-origin iframe; safely skipped.
+        }
+      });
 
-      const isVisible = (el: Element): boolean => {
+      const isVisible = (el: Element, win: Window = window): boolean => {
         const html = el as HTMLElement;
-        const style = window.getComputedStyle(html);
+        if (html.closest?.('[aria-hidden="true"]')) return false;
+        const style = win.getComputedStyle(html);
         if (
           style.display === "none" ||
           style.visibility === "hidden" ||
@@ -272,13 +292,17 @@ export async function observePage(
         return rect.width > 1 && rect.height > 1;
       };
 
-      const isInViewport = (el: Element): boolean => {
+      const isInViewport = (el: Element, offsetX = 0, offsetY = 0): boolean => {
         const rect = el.getBoundingClientRect();
+        const top = rect.top + offsetY;
+        const bottom = rect.bottom + offsetY;
+        const left = rect.left + offsetX;
+        const right = rect.right + offsetX;
         return (
-          rect.bottom >= 0 &&
-          rect.right >= 0 &&
-          rect.top <= window.innerHeight &&
-          rect.left <= window.innerWidth
+          bottom >= 0 &&
+          right >= 0 &&
+          top <= window.innerHeight &&
+          left <= window.innerWidth
         );
       };
 
@@ -333,30 +357,60 @@ export async function observePage(
         "[contenteditable='true']",
       ].join(",");
 
-      // Collect visible interactive elements across light DOM and open Shadow DOM.
-      const collected: Array<{ el: Element; inShadowDom: boolean }> = [];
+      // Collect visible interactive elements across light DOM, open Shadow DOM, and same-origin iframes.
+      const collected: Array<{
+        el: Element;
+        inShadowDom: boolean;
+        frameIndex?: number;
+        offsetX: number;
+        offsetY: number;
+        win: Window;
+      }> = [];
       const seenEls = new Set<Element>();
-      const walkRoot = (root: Document | ShadowRoot, inShadow: boolean, depth: number) => {
+      const walkRoot = (
+        root: Document | ShadowRoot,
+        inShadow: boolean,
+        depth: number,
+        frameIndex?: number,
+        offsetX = 0,
+        offsetY = 0,
+        win: Window = window,
+      ) => {
         if (depth > 4 || collected.length >= elemLimit * 3) return;
         root.querySelectorAll(selector).forEach((el) => {
-          if (!seenEls.has(el) && isVisible(el)) {
+          if (!seenEls.has(el) && isVisible(el, win)) {
             seenEls.add(el);
-            collected.push({ el, inShadowDom: inShadow });
+            collected.push({ el, inShadowDom: inShadow, frameIndex, offsetX, offsetY, win });
           }
         });
         root.querySelectorAll("*").forEach((el) => {
-          if (el.shadowRoot) walkRoot(el.shadowRoot, true, depth + 1);
+          if (el.shadowRoot) {
+            walkRoot(el.shadowRoot, true, depth + 1, frameIndex, offsetX, offsetY, win);
+          }
         });
       };
       walkRoot(document, false, 0);
+      for (const iframeInfo of sameOriginIframes) {
+        walkRoot(
+          iframeInfo.doc,
+          false,
+          0,
+          iframeInfo.index,
+          iframeInfo.rect.x,
+          iframeInfo.rect.y,
+          iframeInfo.doc.defaultView ?? window,
+        );
+      }
 
       collected.sort(
-        (a, b) => Number(isInViewport(b.el)) - Number(isInViewport(a.el)),
+        (a, b) =>
+          Number(isInViewport(b.el, b.offsetX, b.offsetY)) -
+          Number(isInViewport(a.el, a.offsetX, a.offsetY)),
       );
 
       const elements: RawDomSnapshot["elements"] = [];
       let refIdx = 1;
-      for (const { el, inShadowDom } of collected) {
+      for (const { el, inShadowDom, frameIndex, offsetX, offsetY } of collected) {
         if (elements.length >= elemLimit) break;
         const ref = `e${refIdx++}`;
         el.setAttribute("data-orivelo-ref", ref);
@@ -398,11 +452,12 @@ export async function observePage(
             (input as HTMLInputElement | null)?.disabled ||
               el.getAttribute("aria-disabled") === "true",
           ),
-          inViewport: isInViewport(el),
+          inViewport: isInViewport(el, offsetX, offsetY),
           inShadowDom: inShadowDom || undefined,
+          frameIndex,
           rect: {
-            x: Math.round(r.x),
-            y: Math.round(r.y),
+            x: Math.round(r.x + offsetX),
+            y: Math.round(r.y + offsetY),
             width: Math.round(r.width),
             height: Math.round(r.height),
           },
@@ -414,6 +469,21 @@ export async function observePage(
         }
         elements.push(entry);
       }
+
+      // Detect standalone sensitive fields (password/OTP/card/CVV) even outside <form>,
+      // inside open Shadow DOM, or inside same-origin iframes so screenshots are withheld.
+      const sensitiveFieldSelector =
+        'input[type="password"], input[autocomplete*="cc-"], input[autocomplete="one-time-code"], input[name*="password" i], input[name*="passwd" i], input[name*="otp" i], input[name*="cvv" i], input[name*="cvc" i], input[name*="card" i], input[name*="iban" i], input[name*="ssn" i]';
+      const hasSensitiveInRoot = (root: Document | ShadowRoot): boolean => {
+        if (root.querySelector(sensitiveFieldSelector)) return true;
+        for (const el of Array.from(root.querySelectorAll("*"))) {
+          if (el.shadowRoot && hasSensitiveInRoot(el.shadowRoot)) return true;
+        }
+        return false;
+      };
+      const hasStandaloneSensitiveInput =
+        hasSensitiveInRoot(document) ||
+        sameOriginIframes.some((info) => hasSensitiveInRoot(info.doc));
 
       const forms: BrowserFormSummary[] = Array.from(document.querySelectorAll("form"))
         .slice(0, 8)
@@ -537,6 +607,7 @@ export async function observePage(
         elements,
         forms,
         tables,
+        hasStandaloneSensitiveInput,
         pageSignals: {
           hasSearch,
           hasPagination,
@@ -578,6 +649,7 @@ export async function observePage(
       sensitive: redacted.sensitive,
       inViewport: el.inViewport,
       inShadowDom: el.inShadowDom,
+      frameIndex: el.frameIndex,
       rect: el.rect,
       options: el.options,
     };
@@ -613,18 +685,20 @@ export async function observePage(
 
   const forms = raw.forms ?? [];
   const tables = raw.tables ?? [];
+  const safeTitle = stripPromptNoise(raw.title ?? "", 180);
+  const safeVisibleText = stripPromptNoise(raw.visibleText ?? "", maxTextChars);
   const intervention = detectUserIntervention({
     url: safeUrl,
-    title: raw.title,
-    visibleText: raw.visibleText,
+    title: safeTitle,
+    visibleText: safeVisibleText,
     forms,
   });
 
   const pageIntel = raw.pageSignals
     ? classifyPageIntelligence(
         safeUrl,
-        raw.title,
-        raw.visibleText,
+        safeTitle,
+        safeVisibleText,
         forms,
         raw.pageSignals,
         tables.length,
@@ -633,9 +707,12 @@ export async function observePage(
       )
     : undefined;
 
-  // Privacy guard: NEVER capture screenshots on password, payment, auth, or MFA pages.
+  // Privacy guard: NEVER capture screenshots on password, payment, OTP, auth, or MFA pages,
+  // including standalone inputs outside <form>, Shadow DOM, or same-origin iframes.
   const containsSensitiveInputs =
+    Boolean(raw.hasStandaloneSensitiveInput) ||
     forms.some((f) => f.hasPassword || f.hasPaymentField) ||
+    interactiveElements.some((e) => e.sensitive || e.type === "password") ||
     intervention?.kind === "auth_required" ||
     intervention?.kind === "mfa_required";
 
@@ -655,7 +732,7 @@ export async function observePage(
 
   return {
     url: safeUrl,
-    title: raw.title,
+    title: safeTitle,
     readyState: raw.readyState,
     activeTabId: session.activeTabId,
     tabs: listSessionTabs(session).map((t) => ({
@@ -666,7 +743,7 @@ export async function observePage(
     scrollHeight: raw.scrollHeight,
     viewportWidth: raw.viewportWidth ?? 1024,
     viewportHeight: raw.viewportHeight,
-    visibleText: raw.visibleText,
+    visibleText: safeVisibleText,
     interactiveElements,
     accessibilityOutline,
     forms,

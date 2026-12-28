@@ -11,6 +11,7 @@
 
 import type { Page } from "@cloudflare/puppeteer";
 import {
+  BROWSER_APPROVAL_TTL_MS,
   browserActionSchema,
   classifySensitiveAction,
   detectUserIntervention,
@@ -73,9 +74,12 @@ export function compareObservations(
   const becameLoading = Boolean(
     after.pageIntel?.isLoading && !before.pageIntel?.isLoading,
   );
+  const dialogChanged =
+    Boolean(after.pageIntel?.hasDialogs) !== Boolean(before.pageIntel?.hasDialogs);
   const parts: string[] = [];
   if (urlChanged) parts.push("URL changed");
   if (titleChanged) parts.push("title changed");
+  if (dialogChanged) parts.push(after.pageIntel?.hasDialogs ? "dialog opened" : "dialog closed");
   if (scrollChanged) parts.push(`scrolled ${before.scrollY}→${after.scrollY}px`);
   if (Math.abs(textDeltaChars) >= 20) {
     parts.push(`text ${textDeltaChars > 0 ? "+" : ""}${textDeltaChars} chars`);
@@ -88,8 +92,132 @@ export function compareObservations(
     textDeltaChars,
     elementCountDelta,
     becameLoading,
+    dialogChanged,
     summary: parts.length ? parts.join(", ") : "No observable page state change",
   };
+}
+
+function makePendingApproval(
+  action: BrowserAction,
+  reason: string,
+  url: string,
+) {
+  const now = Date.now();
+  return {
+    id: crypto.randomUUID(),
+    action,
+    reason,
+    url: redactSensitiveUrl(url),
+    createdAt: now,
+    expiresAt: now + BROWSER_APPROVAL_TTL_MS,
+  };
+}
+
+async function readLiveElementInfo(
+  page: Page,
+  selector: string,
+): Promise<{
+  tag: string;
+  type?: string;
+  name?: string;
+  text: string;
+  href?: string;
+  disabled?: boolean;
+  isPassword?: boolean;
+  inSensitiveForm?: boolean;
+  isOccluded?: boolean;
+  overlayHint?: string;
+} | null> {
+  return page
+    .evaluate((sel: string) => {
+      const findDeep = (root: Document | ShadowRoot): Element | null => {
+        const direct = root.querySelector(sel);
+        if (direct) return direct;
+        for (const el of Array.from(root.querySelectorAll("*"))) {
+          if (el.shadowRoot) {
+            const hit = findDeep(el.shadowRoot);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      };
+      let el = findDeep(document);
+      if (!el) {
+        for (const iframe of Array.from(document.querySelectorAll("iframe")).slice(0, 4)) {
+          try {
+            if (iframe.contentDocument) {
+              el = findDeep(iframe.contentDocument);
+              if (el) break;
+            }
+          } catch {
+            // Cross-origin iframe
+          }
+        }
+      }
+      if (!el) return null;
+      if (typeof (el as HTMLElement).scrollIntoView === "function") {
+        (el as HTMLElement).scrollIntoView({ block: "center", inline: "nearest" });
+      }
+      const rect = el.getBoundingClientRect();
+      let isOccluded = false;
+      let overlayHint: string | undefined;
+      if (rect.width > 1 && rect.height > 1 && el.ownerDocument === document) {
+        const cx = Math.max(1, Math.min(window.innerWidth - 1, rect.left + rect.width / 2));
+        const cy = Math.max(1, Math.min(window.innerHeight - 1, rect.top + rect.height / 2));
+        const top = document.elementFromPoint(cx, cy);
+        if (top && top !== el && !el.contains(top) && !top.contains(el)) {
+          isOccluded = true;
+          overlayHint = top.tagName.toLowerCase();
+        }
+      }
+      const input = el instanceof HTMLInputElement ? el : null;
+      const form = el.closest?.("form");
+      const inSensitiveForm = Boolean(
+        form?.querySelector(
+          'input[type="password"], input[autocomplete*="cc-"], input[name*="card" i], input[name*="cvv" i], input[name*="cvc" i], input[name*="iban" i]',
+        ),
+      );
+      return {
+        tag: el.tagName.toLowerCase(),
+        type: input?.type,
+        name:
+          el.getAttribute("name") ||
+          el.getAttribute("id") ||
+          el.getAttribute("autocomplete") ||
+          undefined,
+        text: (
+          (el as HTMLElement).innerText ||
+          el.getAttribute("aria-label") ||
+          input?.value ||
+          el.getAttribute("title") ||
+          ""
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 80),
+        href: el instanceof HTMLAnchorElement ? el.href : undefined,
+        disabled: Boolean(
+          (el as HTMLInputElement).disabled || el.getAttribute("aria-disabled") === "true",
+        ),
+        isPassword: Boolean(input && input.type === "password"),
+        inSensitiveForm,
+        isOccluded,
+        overlayHint,
+      };
+    }, selector)
+    .catch(() => null);
+}
+
+async function verifyAfterUrlSafe(page: Page): Promise<boolean> {
+  const current = safePageUrl(page);
+  if (!current || current === "about:blank") return true;
+  if (validateBrowserUrl(current).ok) return true;
+  await page.goBack().catch(() => page.goto("about:blank").catch(() => {}));
+  const reverted = safePageUrl(page);
+  if (reverted !== "about:blank" && !validateBrowserUrl(reverted).ok) {
+    await page.goto("about:blank").catch(() => {});
+  }
+  return false;
 }
 
 /**
@@ -238,15 +366,9 @@ export async function executeBrowserAction(
         status: "approval_required",
         verified: false,
         message: sensitive.reason,
-        afterUrl: beforeUrl,
+        afterUrl: redactSensitiveUrl(beforeUrl),
         stateChanged: false,
-        pendingApproval: {
-          id: crypto.randomUUID(),
-          action,
-          reason: sensitive.reason,
-          url: beforeUrl,
-          createdAt: Date.now(),
-        },
+        pendingApproval: makePendingApproval(action, sensitive.reason, beforeUrl),
       });
     }
   }
@@ -284,7 +406,7 @@ export async function executeBrowserAction(
           });
         }
         // Allow brief hydration for JS-rendered SPAs without excessive waiting.
-        await page.waitForNetworkIdle({ idleTime: 400, timeout: 2500 }).catch(() => {});
+        await page.waitForNetworkIdle({ idleTime: 300, timeout: 1800 }).catch(() => {});
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
@@ -349,6 +471,48 @@ export async function executeBrowserAction(
           });
         }
 
+        // Live pre-action DOM check prevents selector-based approval bypass & handles scroll/overlays.
+        const liveEl = await readLiveElementInfo(page, resolved.selector);
+        if (!options.bypassSensitiveGate && liveEl) {
+          const liveCheck = classifySensitiveAction(
+            {
+              type: "click",
+              text: liveEl.text || action.text,
+              selector: `${liveEl.name ?? ""} ${liveEl.href ?? ""}`.trim() || undefined,
+            },
+            options.lastObservation,
+          );
+          if (liveEl.isPassword || liveCheck.sensitive) {
+            const reason = liveEl.isPassword
+              ? "Clicking a password field requires your approval."
+              : liveCheck.reason;
+            return finish({
+              status: "approval_required",
+              verified: false,
+              strategyUsed: resolved.strategyUsed,
+              message: reason,
+              afterUrl: redactSensitiveUrl(beforeUrl),
+              stateChanged: false,
+              pendingApproval: makePendingApproval(action, reason, beforeUrl),
+            });
+          }
+        }
+        if (liveEl?.isOccluded) {
+          const fresh = await observe(page, session, {
+            includeScreenshot: options.captureScreenshot,
+            signal: options.signal,
+          });
+          return finish({
+            status: "stale_element",
+            verified: false,
+            strategyUsed: resolved.strategyUsed,
+            message: `Target element is covered by an overlay (<${liveEl.overlayHint ?? "overlay"}>). Dismiss it or scroll before retrying.`,
+            afterUrl: redactSensitiveUrl(fresh.url),
+            stateChanged: false,
+            observation: fresh,
+          });
+        }
+
         // Prevent target="_blank" links from escaping tab tracking silently.
         await page
           .evaluate((sel: string) => {
@@ -362,22 +526,20 @@ export async function executeBrowserAction(
 
         const beforeText = options.lastObservation?.visibleText.slice(0, 300) ?? "";
         const navWait = page
-          .waitForNavigation({ waitUntil: "domcontentloaded", timeout: 4500 })
+          .waitForNavigation({ waitUntil: "domcontentloaded", timeout: 4000 })
           .catch(() => null);
         await page.click(resolved.selector);
         await Promise.race([
           navWait,
-          new Promise((r) => setTimeout(r, 900)),
+          new Promise((r) => setTimeout(r, 650)),
         ]);
 
-        const afterUrl = safePageUrl(page);
-        if (afterUrl !== "about:blank" && !validateBrowserUrl(afterUrl).ok) {
-          await page.goBack().catch(() => page.goto("about:blank").catch(() => {}));
+        if (!(await verifyAfterUrlSafe(page))) {
           return finish({
             status: "blocked_ssrf",
             verified: false,
             message: "Click navigated to a blocked destination and was reverted.",
-            afterUrl: safePageUrl(page),
+            afterUrl: redactSensitiveUrl(safePageUrl(page)),
             stateChanged: false,
           });
         }
@@ -387,7 +549,13 @@ export async function executeBrowserAction(
           signal: options.signal,
         });
         const diff = compareObservations(options.lastObservation, obs);
-        const changed = diff.urlChanged || diff.titleChanged || Math.abs(diff.textDeltaChars) >= 10 || obs.visibleText.slice(0, 300) !== beforeText;
+        const changed =
+          diff.urlChanged ||
+          diff.titleChanged ||
+          Boolean(diff.dialogChanged) ||
+          diff.elementCountDelta !== 0 ||
+          Math.abs(diff.textDeltaChars) >= 10 ||
+          obs.visibleText.slice(0, 300) !== beforeText;
         const intervention = detectUserIntervention(obs);
         return finish({
           status: intervention ? "user_intervention_required" : "ok",
@@ -408,18 +576,57 @@ export async function executeBrowserAction(
       }
 
       case "click_at": {
-        const vw = options.lastObservation?.viewportWidth ?? 1024;
-        const vh = options.lastObservation?.viewportHeight ?? 680;
+        let vw = options.lastObservation?.viewportWidth ?? 0;
+        let vh = options.lastObservation?.viewportHeight ?? 0;
+        if (!vw || !vh) {
+          const liveVp = await page
+            .evaluate(() => ({
+              w: Math.round(window.innerWidth || 1024),
+              h: Math.round(window.innerHeight || 680),
+            }))
+            .catch(() => ({ w: 1024, h: 680 }));
+          vw = liveVp.w;
+          vh = liveVp.h;
+        }
         const { px, py } = mapVisualCoordinates(action.x, action.y, action.normalized, vw, vh);
 
-        // Pre-action visual hit-test: inspect element under coordinates to enforce
-        // sensitive-action gating even when clicking visually/on canvas.
+        // Pre-action visual hit-test: descend into open Shadow DOM & same-origin iframes
+        // to enforce sensitive-action gating even when clicking visually/on canvas.
         const hitInfo = await page
           .evaluate((cx: number, cy: number) => {
-            const el = document.elementFromPoint(cx, cy);
+            let el: Element | null = document.elementFromPoint(cx, cy);
+            let depth = 0;
+            while (el && depth < 5) {
+              depth += 1;
+              const sr = el.shadowRoot;
+              if (sr && typeof sr.elementFromPoint === "function") {
+                const nested = sr.elementFromPoint(cx, cy);
+                if (nested && nested !== el) {
+                  el = nested;
+                  continue;
+                }
+              }
+              if (el instanceof HTMLIFrameElement) {
+                try {
+                  const iDoc = el.contentDocument;
+                  if (iDoc) {
+                    const rect = el.getBoundingClientRect();
+                    const inside = iDoc.elementFromPoint(cx - rect.left, cy - rect.top);
+                    if (inside) {
+                      el = inside;
+                      continue;
+                    }
+                  }
+                } catch {
+                  // Cross-origin iframe
+                }
+              }
+              break;
+            }
             if (!el) return null;
             return {
               tag: el.tagName.toLowerCase(),
+              name: el.getAttribute("name") || el.getAttribute("autocomplete") || undefined,
               text: ((el as HTMLElement).innerText || el.getAttribute("aria-label") || "")
                 .replace(/\s+/g, " ")
                 .trim()
@@ -432,7 +639,11 @@ export async function executeBrowserAction(
 
         if (!options.bypassSensitiveGate && hitInfo) {
           const check = classifySensitiveAction(
-            { type: "click", text: hitInfo.text || action.description },
+            {
+              type: "click",
+              text: hitInfo.text || action.description,
+              selector: `${hitInfo.name ?? ""} ${hitInfo.href ?? ""}`.trim() || undefined,
+            },
             options.lastObservation,
           );
           if (hitInfo.isPassword || check.sensitive) {
@@ -446,13 +657,7 @@ export async function executeBrowserAction(
               message: reason,
               afterUrl: redactSensitiveUrl(beforeUrl),
               stateChanged: false,
-              pendingApproval: {
-                id: crypto.randomUUID(),
-                action,
-                reason,
-                url: redactSensitiveUrl(beforeUrl),
-                createdAt: Date.now(),
-              },
+              pendingApproval: makePendingApproval(action, reason, beforeUrl),
             });
           }
         }
@@ -463,8 +668,19 @@ export async function executeBrowserAction(
         await page.mouse.click(px, py);
         await Promise.race([
           navWait,
-          new Promise((r) => setTimeout(r, 850)),
+          new Promise((r) => setTimeout(r, 650)),
         ]);
+
+        if (!(await verifyAfterUrlSafe(page))) {
+          return finish({
+            status: "blocked_ssrf",
+            verified: false,
+            strategyUsed: "coords",
+            message: "Visual click navigated to a blocked destination and was reverted.",
+            afterUrl: redactSensitiveUrl(safePageUrl(page)),
+            stateChanged: false,
+          });
+        }
 
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
@@ -482,7 +698,12 @@ export async function executeBrowserAction(
             ? intervention.message
             : `Clicked (${px}, ${py})${hitInfo ? ` on <${hitInfo.tag}>` : ""}: ${diff.summary}`,
           afterUrl: redactSensitiveUrl(obs.url),
-          stateChanged: diff.urlChanged || diff.titleChanged || Math.abs(diff.textDeltaChars) >= 10,
+          stateChanged:
+            diff.urlChanged ||
+            diff.titleChanged ||
+            Boolean(diff.dialogChanged) ||
+            diff.elementCountDelta !== 0 ||
+            Math.abs(diff.textDeltaChars) >= 10,
           observation: obs,
           intervention: intervention ?? undefined,
         });
@@ -499,30 +720,105 @@ export async function executeBrowserAction(
             status: "stale_element",
             verified: false,
             message: "Input field was not found or became stale. Refreshed page observation.",
-            afterUrl: fresh.url,
+            afterUrl: redactSensitiveUrl(fresh.url),
             stateChanged: false,
             observation: fresh,
           });
+        }
+        // Live pre-action DOM check prevents selector-based approval bypass on password/OTP/card inputs!
+        const liveField = await readLiveElementInfo(page, resolved.selector);
+        if (!options.bypassSensitiveGate && liveField) {
+          const fieldHint = `${liveField.name ?? ""} ${liveField.text} ${liveField.type ?? ""}`;
+          const isSensitiveField =
+            liveField.isPassword ||
+            /\b(?:password|passwd|pwd|passcode|pin|otp|2fa|mfa|totp|secret|token|api[_\s-]?key|card[_\s-]?number|cc-|cvv|cvc|iban|routing|ssn|tax\s*id|billing)\b/i.test(
+              fieldHint,
+            ) ||
+            Boolean(action.submit && liveField.inSensitiveForm);
+          if (isSensitiveField) {
+            const reason = liveField.isPassword
+              ? "Entering data into a password field requires your approval."
+              : action.submit && liveField.inSensitiveForm
+                ? "Submitting a form containing password or payment fields requires your approval."
+                : "Entering data into a sensitive credential or payment field requires your approval.";
+            return finish({
+              status: "approval_required",
+              verified: false,
+              strategyUsed: resolved.strategyUsed,
+              message: reason,
+              afterUrl: redactSensitiveUrl(beforeUrl),
+              stateChanged: false,
+              pendingApproval: makePendingApproval(action, reason, beforeUrl),
+            });
+          }
         }
         await page.focus(resolved.selector);
         if (action.clear !== false) {
           await page
             .evaluate((sel: string) => {
-              const el = document.querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
-              if (el && "value" in el) el.value = "";
+              const el = document.querySelector(sel) as
+                | HTMLInputElement
+                | HTMLTextAreaElement
+                | HTMLElement
+                | null;
+              if (!el) return;
+              if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                const proto =
+                  el instanceof HTMLTextAreaElement
+                    ? HTMLTextAreaElement.prototype
+                    : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                if (setter) setter.call(el, "");
+                else el.value = "";
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+              } else if (el.getAttribute("contenteditable") === "true") {
+                el.textContent = "";
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+              }
             }, resolved.selector)
             .catch(() => {});
         }
-        await page.type(resolved.selector, action.text, { delay: 10 });
+        await page.type(resolved.selector, action.text, { delay: 8 });
+        // Verify value length changed without ever leaking raw typed secrets.
+        const valueVerified = await page
+          .evaluate(
+            (sel: string, expectedLen: number) => {
+              const el = document.querySelector(sel) as
+                | HTMLInputElement
+                | HTMLTextAreaElement
+                | HTMLElement
+                | null;
+              if (!el) return false;
+              const val =
+                el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+                  ? el.value
+                  : el.textContent ?? "";
+              return expectedLen === 0 ? val.length === 0 : val.length >= Math.min(expectedLen, 1);
+            },
+            resolved.selector,
+            action.text.length,
+          )
+          .catch(() => true);
+
         if (action.submit) {
           const navWait = page
-            .waitForNavigation({ waitUntil: "domcontentloaded", timeout: 5000 })
+            .waitForNavigation({ waitUntil: "domcontentloaded", timeout: 4500 })
             .catch(() => null);
           await page.keyboard.press("Enter");
           await Promise.race([
             navWait,
-            new Promise((r) => setTimeout(r, 900)),
+            new Promise((r) => setTimeout(r, 700)),
           ]);
+          if (!(await verifyAfterUrlSafe(page))) {
+            return finish({
+              status: "blocked_ssrf",
+              verified: false,
+              message: "Form submission navigated to a blocked destination and was reverted.",
+              afterUrl: redactSensitiveUrl(safePageUrl(page)),
+              stateChanged: false,
+            });
+          }
         }
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
@@ -531,14 +827,18 @@ export async function executeBrowserAction(
         const intervention = detectUserIntervention(obs);
         return finish({
           status: intervention ? "user_intervention_required" : "ok",
-          verified: true,
+          verified: valueVerified,
+          strategyUsed: resolved.strategyUsed,
+          elementIdentityVerified: !resolved.staleRecovered,
           message: intervention
             ? intervention.message
             : action.submit
               ? "Entered text and submitted form."
-              : "Entered text into field.",
-          afterUrl: obs.url,
-          stateChanged: true,
+              : valueVerified
+                ? `Entered text (${action.text.length} chars) into field.`
+                : "Typed into field, but value verification could not confirm change.",
+          afterUrl: redactSensitiveUrl(obs.url),
+          stateChanged: valueVerified,
           observation: obs,
           intervention: intervention ?? undefined,
         });
@@ -580,8 +880,68 @@ export async function executeBrowserAction(
       }
 
       case "press_key": {
+        // Pre-action focused-element check prevents keyboard approval bypass via Enter/Space.
+        if (!options.bypassSensitiveGate && (action.key === "Enter" || action.key === "Space")) {
+          const activeInfo = await page
+            .evaluate(() => {
+              const el = document.activeElement;
+              if (!el || el === document.body) return null;
+              return {
+                tag: el.tagName.toLowerCase(),
+                text: (
+                  (el as HTMLElement).innerText ||
+                  el.getAttribute("aria-label") ||
+                  (el as HTMLInputElement).value ||
+                  ""
+                )
+                  .replace(/\s+/g, " ")
+                  .trim()
+                  .slice(0, 80),
+                href: el instanceof HTMLAnchorElement ? el.href : undefined,
+                inSensitiveForm: Boolean(
+                  el.closest?.("form")?.querySelector(
+                    'input[type="password"], input[autocomplete*="cc-"], input[name*="card" i], input[name*="cvv" i]',
+                  ),
+                ),
+              };
+            })
+            .catch(() => null);
+          if (activeInfo) {
+            const check = classifySensitiveAction(
+              {
+                type: "click",
+                text: activeInfo.text,
+                selector: activeInfo.href,
+              },
+              options.lastObservation,
+            );
+            if (activeInfo.inSensitiveForm || check.sensitive) {
+              const reason = activeInfo.inSensitiveForm
+                ? `Pressing ${action.key} inside a sensitive password or payment form requires your approval.`
+                : check.reason;
+              return finish({
+                status: "approval_required",
+                verified: false,
+                strategyUsed: "native",
+                message: reason,
+                afterUrl: redactSensitiveUrl(beforeUrl),
+                stateChanged: false,
+                pendingApproval: makePendingApproval(action, reason, beforeUrl),
+              });
+            }
+          }
+        }
         await page.keyboard.press(action.key);
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 300));
+        if (!(await verifyAfterUrlSafe(page))) {
+          return finish({
+            status: "blocked_ssrf",
+            verified: false,
+            message: "Key action navigated to a blocked destination and was reverted.",
+            afterUrl: redactSensitiveUrl(safePageUrl(page)),
+            stateChanged: false,
+          });
+        }
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
@@ -591,7 +951,7 @@ export async function executeBrowserAction(
           status: intervention ? "user_intervention_required" : "ok",
           verified: true,
           message: intervention ? intervention.message : `Pressed ${action.key}.`,
-          afterUrl: obs.url,
+          afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: obs.url !== beforeUrl,
           observation: obs,
           intervention: intervention ?? undefined,
@@ -709,6 +1069,15 @@ export async function executeBrowserAction(
 
       case "go_back": {
         await page.goBack({ waitUntil: "domcontentloaded", timeout: 8000 }).catch(() => null);
+        if (!(await verifyAfterUrlSafe(page))) {
+          return finish({
+            status: "blocked_ssrf",
+            verified: false,
+            message: "History navigation pointed to a blocked destination and was reverted.",
+            afterUrl: redactSensitiveUrl(safePageUrl(page)),
+            stateChanged: false,
+          });
+        }
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
@@ -717,7 +1086,7 @@ export async function executeBrowserAction(
           status: "ok",
           verified: true,
           message: obs.url !== beforeUrl ? `Went back to ${obs.url}.` : "No previous page in history.",
-          afterUrl: obs.url,
+          afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: obs.url !== beforeUrl,
           observation: obs,
         });
@@ -725,6 +1094,15 @@ export async function executeBrowserAction(
 
       case "go_forward": {
         await page.goForward({ waitUntil: "domcontentloaded", timeout: 8000 }).catch(() => null);
+        if (!(await verifyAfterUrlSafe(page))) {
+          return finish({
+            status: "blocked_ssrf",
+            verified: false,
+            message: "History navigation pointed to a blocked destination and was reverted.",
+            afterUrl: redactSensitiveUrl(safePageUrl(page)),
+            stateChanged: false,
+          });
+        }
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
@@ -733,7 +1111,7 @@ export async function executeBrowserAction(
           status: "ok",
           verified: true,
           message: obs.url !== beforeUrl ? `Went forward to ${obs.url}.` : "No forward page in history.",
-          afterUrl: obs.url,
+          afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: obs.url !== beforeUrl,
           observation: obs,
         });
@@ -741,6 +1119,15 @@ export async function executeBrowserAction(
 
       case "reload": {
         await page.reload({ waitUntil: "domcontentloaded", timeout: 12_000 });
+        if (!(await verifyAfterUrlSafe(page))) {
+          return finish({
+            status: "blocked_ssrf",
+            verified: false,
+            message: "Reload redirected to a blocked destination and was reverted.",
+            afterUrl: redactSensitiveUrl(safePageUrl(page)),
+            stateChanged: false,
+          });
+        }
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
@@ -749,7 +1136,7 @@ export async function executeBrowserAction(
           status: "ok",
           verified: true,
           message: `Reloaded ${obs.title || obs.url}.`,
-          afterUrl: obs.url,
+          afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: true,
           observation: obs,
         });
@@ -835,10 +1222,19 @@ export async function executeBrowserAction(
           quality: action.quality,
           fullPage: action.fullPage,
         });
-        const obs = await observe(page, session, {
-          includeScreenshot: false,
-          signal: options.signal,
-        });
+        // Reuse fresh observation on the same URL to avoid redundant DOM extraction.
+        const currentSafe = redactSensitiveUrl(safePageUrl(page));
+        const canReuseObs =
+          options.lastObservation &&
+          options.lastObservation.url === currentSafe &&
+          Date.now() - options.lastObservation.observedAt < 10_000;
+        const obs = canReuseObs
+          ? { ...options.lastObservation! }
+          : await observe(page, session, {
+              includeScreenshot: false,
+              includeAccessibility: false,
+              signal: options.signal,
+            });
         if (cap.base64) {
           obs.screenshotBase64 = cap.base64;
           obs.screenshotBytes = cap.bytes;
@@ -849,7 +1245,7 @@ export async function executeBrowserAction(
           message: cap.base64
             ? `Captured screenshot (${Math.round((cap.bytes ?? 0) / 1024)} KB base64).`
             : "Could not capture screenshot within size limits.",
-          afterUrl: obs.url,
+          afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: false,
           observation: obs,
         });

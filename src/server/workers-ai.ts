@@ -1014,7 +1014,7 @@ async function runSingleWorkersAiHop(params: {
       )
     : params.messages;
   const estimatedNeurons = estimateWorkersAiNeurons(
-    params.estInputTokens + (safeImageUrl ? 768 : 0),
+    params.estInputTokens,
     params.maxTokens,
   );
   const reservation = workersAiQuota.reserve(estimatedNeurons, {
@@ -1538,7 +1538,14 @@ export async function runWorkersAiCompletion(
   for (let hop = 0; hop <= totalHopAllowance; hop++) {
     combinedSignal.throwIfAborted();
     const bytes = new TextEncoder().encode(JSON.stringify(activeMessages)).length;
-    const estInputTokens = Math.max(1, Math.ceil(bytes / 3));
+    const estImageTokens =
+      hop === 0 &&
+      options?.imageDataUrl &&
+      options.imageDataUrl.length <= 190_000 &&
+      /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(options.imageDataUrl)
+        ? 768
+        : 0;
+    const estInputTokens = Math.max(1, Math.ceil(bytes / 3)) + estImageTokens;
     if (freeOnly && estInputTokens > WORKERS_AI_FREE_MAX_INPUT_TOKENS) {
       if (hop > 0) break;
       throw new Problem(

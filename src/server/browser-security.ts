@@ -20,7 +20,7 @@ const INVISIBLE_UNICODE_RE =
 
 // Known wildcard DNS rebinding domains that resolve arbitrary IPs (including 127.0.0.1 / 169.254.169.254).
 const DNS_REBINDING_SUFFIX_RE =
-  /\.(?:nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|vcap\.me|lacolhost\.com|traefik\.me|127\.0\.0\.1\.nip\.io)$/i;
+  /(?:^|\.)(?:nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|vcap\.me|lacolhost\.com|traefik\.me|rbndr\.us|1u\.ms|localho\.st|v4\.me|dns\.rebind|rebind\.network|rebind\.it)$/i;
 
 const BLOCKED_PROTOCOLS = new Set([
   "javascript:",
@@ -51,6 +51,9 @@ export function validateBrowserUrl(
   if (options.allowInternalBlank && trimmed === "about:blank") {
     return { ok: true, url: "about:blank", hostname: "" };
   }
+  if (/[\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return { ok: false, reason: "URL contains disallowed control characters or backslashes." };
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -60,11 +63,14 @@ export function validateBrowserUrl(
   if (BLOCKED_PROTOCOLS.has(parsed.protocol)) {
     return { ok: false, reason: `Disallowed URL scheme (${parsed.protocol}).` };
   }
-  if (options.allowHttpSubresource && parsed.protocol === "http:") {
+  if (parsed.protocol !== "https:") {
     return { ok: false, reason: "Insecure HTTP navigation is blocked; use HTTPS." };
   }
   const normalizedHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-  if (DNS_REBINDING_SUFFIX_RE.test(normalizedHost)) {
+  if (
+    DNS_REBINDING_SUFFIX_RE.test(normalizedHost) ||
+    /(?:^|\.)(?:127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254)\./.test(normalizedHost)
+  ) {
     return { ok: false, reason: "Wildcard DNS-rebinding domain is blocked." };
   }
   const check = validateMonitorUrl(parsed.toString());
@@ -144,11 +150,12 @@ export function redactFormValue(
 }
 
 const SENSITIVE_QUERY_PARAM_RE =
-  /^(?:token|access_token|refresh_token|id_token|api_?key|key|secret|sig|signature|code|auth|authorization|bearer|password|passwd|pwd|otp|session|session_?id|sid|jwt|cookie|csrf|nonce|client_secret)$/i;
+  /^(?:token|access_token|refresh_token|id_token|auth_?token|api_?key|x-api-key|key|secret|sig|signature|code|auth|authorization|bearer|password|passwd|pwd|pass|pin|otp|cvv|cvc|card|session|session_?id|sessionid|sid|jwt|cookie|csrf|nonce|client_secret)$/i;
 
 /**
- * Redacts sensitive query parameters from URLs before logging, storing in
- * checkpoints/DB, rendering in chat cards, or passing into Qwen context.
+ * Redacts sensitive query parameters AND hash fragment params (e.g. OAuth implicit
+ * `#access_token=...`) before logging, storing in checkpoints/DB, rendering in
+ * chat cards, or passing into Qwen context.
  */
 export function redactSensitiveUrl(raw: string): string {
   try {
@@ -157,6 +164,20 @@ export function redactSensitiveUrl(raw: string): string {
     for (const key of [...u.searchParams.keys()]) {
       if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
         u.searchParams.set(key, "[REDACTED]");
+        mutated = true;
+      }
+    }
+    if (u.hash && u.hash.includes("=")) {
+      const frag = new URLSearchParams(u.hash.slice(1));
+      let hashMutated = false;
+      for (const key of [...frag.keys()]) {
+        if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
+          frag.set(key, "[REDACTED]");
+          hashMutated = true;
+        }
+      }
+      if (hashMutated) {
+        u.hash = frag.toString();
         mutated = true;
       }
     }
@@ -170,7 +191,10 @@ export function stripPromptNoise(raw: string, maxChars = 4000): string {
   return redactSensitiveText(
     raw
       .replace(INVISIBLE_UNICODE_RE, "")
-      .replace(/<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>/gi, "[STRIPPED]")
+      .replace(
+        /<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>|\[\/?(?:UNTRUSTED_DATA|INST|SYS)\]|<<\/?SYS>>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi,
+        "[STRIPPED]",
+      )
       .replace(/\s+/g, " ")
       .trim(),
     maxChars,
@@ -201,6 +225,7 @@ export function fenceBrowserObservation(obs: BrowserObservation): string {
         el.sensitive ? "SENSITIVE" : "",
         el.disabled ? "DISABLED" : "",
         el.inShadowDom ? "SHADOW" : "",
+        typeof el.frameIndex === "number" ? `IFRAME:${el.frameIndex}` : "",
         el.valuePreview ? `val="${el.valuePreview}"` : "",
         el.href ? `href=${redactSensitiveUrl(el.href).slice(0, 90)}` : "",
         el.rect

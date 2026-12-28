@@ -11,8 +11,10 @@
 
 import type {
   BrowserAction,
+  BrowserActionEvidence,
   BrowserCheckpoint,
   BrowserIntervention,
+  BrowserOutcomeKind,
   BrowserPendingApproval,
   BrowserSourceEvidence,
   BrowserTabInfo,
@@ -47,12 +49,14 @@ export interface PersistedBrowserTask {
   goal: string;
   plan: string[];
   status: BrowserTaskStatus;
+  outcomeKind?: BrowserOutcomeKind;
   step: number;
   maxSteps: number;
   currentUrl?: string;
   currentTitle?: string;
   checkpoints: BrowserCheckpoint[];
   evidence: BrowserSourceEvidence[];
+  actionEvidence?: BrowserActionEvidence[];
   seenSignatures: string[];
   pendingApproval?: BrowserPendingApproval;
   consumedApprovalIds: string[];
@@ -63,9 +67,32 @@ export interface PersistedBrowserTask {
   idempotencyKey?: string;
   leaseOwner?: string;
   leaseExpiresAt?: string;
+  leaseFencingToken?: number;
+  checkpointRevision?: number;
   durationMs: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export const TERMINAL_BROWSER_STATUSES = new Set<BrowserTaskStatus>([
+  "completed",
+  "partially_completed",
+  "cancelled",
+  "failed",
+]);
+
+export function isTerminalBrowserStatus(status: BrowserTaskStatus): boolean {
+  return TERMINAL_BROWSER_STATUSES.has(status);
+}
+
+const utf8Encoder = new TextEncoder();
+
+function trimArrayToByteBudget<T>(items: T[], maxBytes: number): T[] {
+  const out = [...items];
+  while (out.length > 0 && utf8Encoder.encode(JSON.stringify(out)).length > maxBytes) {
+    out.shift();
+  }
+  return out;
 }
 
 export type PersistenceBackend = "supabase" | "memory-fallback";
@@ -170,6 +197,10 @@ function mapTaskRow(r: Record<string, unknown>): PersistedBrowserTask {
     goal: String(r.goal),
     plan: Array.isArray(r.plan) ? (r.plan as string[]) : [],
     status: (r.status as BrowserTaskStatus) ?? "paused",
+    outcomeKind:
+      typeof r.outcome_kind === "string"
+        ? (r.outcome_kind as BrowserOutcomeKind)
+        : undefined,
     step: typeof r.step === "number" ? r.step : 0,
     maxSteps: typeof r.max_steps === "number" ? r.max_steps : 6,
     currentUrl: typeof r.current_url === "string" ? r.current_url : undefined,
@@ -179,6 +210,9 @@ function mapTaskRow(r: Record<string, unknown>): PersistedBrowserTask {
       : [],
     evidence: Array.isArray(r.evidence)
       ? (r.evidence as BrowserSourceEvidence[])
+      : [],
+    actionEvidence: Array.isArray(r.action_evidence)
+      ? (r.action_evidence as BrowserActionEvidence[])
       : [],
     seenSignatures: Array.isArray(r.seen_signatures)
       ? (r.seen_signatures as string[])
@@ -202,6 +236,10 @@ function mapTaskRow(r: Record<string, unknown>): PersistedBrowserTask {
     leaseOwner: typeof r.lease_owner === "string" ? r.lease_owner : undefined,
     leaseExpiresAt:
       typeof r.lease_expires_at === "string" ? r.lease_expires_at : undefined,
+    leaseFencingToken:
+      typeof r.lease_fencing_token === "number" ? r.lease_fencing_token : 0,
+    checkpointRevision:
+      typeof r.checkpoint_revision === "number" ? r.checkpoint_revision : 0,
     durationMs: typeof r.duration_ms === "number" ? r.duration_ms : 0,
     createdAt: String(r.created_at ?? new Date().toISOString()),
     updatedAt: String(r.updated_at ?? new Date().toISOString()),
@@ -211,10 +249,22 @@ function mapTaskRow(r: Record<string, unknown>): PersistedBrowserTask {
 export async function saveBrowserSession(
   record: PersistedBrowserSession,
 ): Promise<void> {
+  const existingMem = MEM_SESSIONS.get(record.sessionId);
+  if (existingMem && existingMem.userId !== record.userId) {
+    throw new Problem(403, "Access denied to another user's browser session.");
+  }
   MEM_SESSIONS.set(record.sessionId, record);
   if (!canUseSupabase(record.userId)) return;
   try {
     const db = await getDb();
+    const { data: existingRow } = await db
+      .from("browser_sessions")
+      .select("user_id")
+      .eq("session_id", record.sessionId)
+      .maybeSingle();
+    if (existingRow && (existingRow as { user_id?: string }).user_id !== record.userId) {
+      throw new Problem(403, "Access denied to another user's browser session.");
+    }
     const { error } = await db.from("browser_sessions").upsert(
       {
         session_id: record.sessionId,
@@ -224,7 +274,7 @@ export async function saveBrowserSession(
         active_tab_id: record.activeTabId,
         tabs: record.tabs.slice(0, 4).map((t) => ({
           tabId: t.tabId,
-          url: t.url.slice(0, 400),
+          url: redactSensitiveUrl(t.url).slice(0, 400),
           title: t.title.slice(0, 140),
           active: t.active,
         })),
@@ -240,6 +290,7 @@ export async function saveBrowserSession(
     );
     if (error) markSchemaMissingIfNeeded(error);
   } catch (err) {
+    if (err instanceof Problem) throw err;
     markSchemaMissingIfNeeded(err);
   }
 }
@@ -278,145 +329,533 @@ export async function loadBrowserSession(
   return mem;
 }
 
-export async function saveBrowserTask(
-  record: PersistedBrowserTask,
-): Promise<{
+export interface SaveBrowserTaskResult {
   saved: boolean;
   cancelRequested: boolean;
   pauseRequested: boolean;
   effectiveStatus: BrowserTaskStatus;
+  conflictReason?: string;
+  checkpointRevision?: number;
+  leaseFencingToken?: number;
+}
+
+/**
+ * Atomically creates a brand-new browser task with mandatory initial lease,
+ * fencing token = 1, and checkpoint revision = 1.
+ */
+export async function createBrowserTaskWithLease(
+  record: PersistedBrowserTask,
+  leaseOwner: string,
+  leaseSeconds = 90,
+): Promise<{
+  created: boolean;
+  conflictReason?: string;
+  fencingToken: number;
+  checkpointRevision: number;
 }> {
+  const cleanOwner = leaseOwner.trim();
+  if (!cleanOwner || cleanOwner.length > 128) {
+    return { created: false, conflictReason: "lease_missing", fencingToken: 0, checkpointRevision: 0 };
+  }
+
+  if (canUseSupabase(record.userId)) {
+    try {
+      const db = await getDb();
+      const { data, error } = await db.rpc("browser_create_task_with_lease", {
+        p_task_id: record.taskId,
+        p_user_id: record.userId,
+        p_conversation_id: record.conversationId.slice(0, 128),
+        p_goal: record.goal.slice(0, 2000),
+        p_max_steps: Math.max(1, Math.min(20, record.maxSteps)),
+        p_idempotency_key: record.idempotencyKey ?? null,
+        p_lease_owner: cleanOwner,
+        p_lease_seconds: leaseSeconds,
+      });
+      if (error) {
+        if (/browser_task_forbidden/i.test(error.message ?? "")) {
+          throw new Problem(403, "Access denied to another user's browser task.");
+        }
+        if (!isMissingSchemaError(error)) {
+          return { created: false, conflictReason: "persistence_error", fencingToken: 0, checkpointRevision: 0 };
+        }
+        // Phase 6.2.1 RPC not yet applied in DB; fall through to safe local+v1 create path below.
+      } else if (Array.isArray(data) && data[0]) {
+        const row = data[0] as {
+          created?: boolean;
+          conflict_reason?: string | null;
+          fencing_token?: number | string;
+          checkpoint_revision?: number | string;
+        };
+        const created = Boolean(row.created);
+        const fencingToken = Number(row.fencing_token ?? 0);
+        const checkpointRevision = Number(row.checkpoint_revision ?? 0);
+        if (created) {
+          MEM_TASKS.set(record.taskId, {
+            ...record,
+            status: "running",
+            leaseOwner: cleanOwner,
+            leaseExpiresAt: new Date(Date.now() + leaseSeconds * 1000).toISOString(),
+            leaseFencingToken: fencingToken,
+            checkpointRevision,
+          });
+        }
+        return {
+          created,
+          conflictReason: row.conflict_reason ?? undefined,
+          fencingToken,
+          checkpointRevision,
+        };
+      }
+    } catch (err) {
+      if (err instanceof Problem) throw err;
+      if (!isMissingSchemaError(err)) {
+        return { created: false, conflictReason: "persistence_error", fencingToken: 0, checkpointRevision: 0 };
+      }
+    }
+  }
+
+  const prev = MEM_TASKS.get(record.taskId);
+  if (prev) {
+    if (prev.userId !== record.userId) {
+      throw new Problem(403, "Access denied to another user's browser task.");
+    }
+    return {
+      created: false,
+      conflictReason: "task_exists",
+      fencingToken: prev.leaseFencingToken ?? 0,
+      checkpointRevision: prev.checkpointRevision ?? 0,
+    };
+  }
+  const now = Date.now();
+  MEM_TASKS.set(record.taskId, {
+    ...record,
+    status: "running",
+    leaseOwner: cleanOwner,
+    leaseExpiresAt: new Date(now + leaseSeconds * 1000).toISOString(),
+    leaseFencingToken: 1,
+    checkpointRevision: 1,
+    actionEvidence: record.actionEvidence ?? [],
+    updatedAt: new Date(now).toISOString(),
+  });
+  return { created: true, fencingToken: 1, checkpointRevision: 1 };
+}
+
+export async function saveBrowserTask(
+  record: PersistedBrowserTask,
+  options: { requireLease?: boolean; leaseSeconds?: number } = {},
+): Promise<SaveBrowserTaskResult> {
   const sanitizedUrl = record.currentUrl
     ? redactSensitiveUrl(record.currentUrl).slice(0, 500)
     : undefined;
-  const sanitizedCheckpoints = record.checkpoints.slice(-20).map((c) => ({
-    ...c,
-    url: redactSensitiveUrl(c.url).slice(0, 500),
-  }));
-  const sanitizedEvidence = record.evidence.slice(0, 8).map((e) => ({
-    ...e,
-    url: redactSensitiveUrl(e.url).slice(0, 500),
-    title: e.title.slice(0, 140),
-    excerpt: e.excerpt.slice(0, 1400),
-  }));
-
-  // Safe local merge: never let a stale writer overwrite cancel/consumed approvals.
-  const prev = MEM_TASKS.get(record.taskId);
-  if (prev && prev.userId !== record.userId) {
-    throw new Problem(403, "Access denied to another user's browser task.");
-  }
-  const mergedConsumed = [
-    ...new Set([
-      ...(prev?.consumedApprovalIds ?? []),
-      ...record.consumedApprovalIds,
-    ]),
-  ].slice(-24);
-  const effectiveCancel = Boolean(prev?.cancelRequested || record.cancelRequested);
-  const effectivePause = Boolean(
-    record.pauseRequested ||
-      (prev?.pauseRequested && record.status === "running" && record.step <= prev.step),
+  const sanitizedCheckpoints = trimArrayToByteBudget(
+    record.checkpoints.slice(-20).map((c) => ({
+      ...c,
+      url: redactSensitiveUrl(c.url).slice(0, 400),
+      title: c.title.slice(0, 120),
+      actionLabel: c.actionLabel.slice(0, 120),
+    })),
+    28_000,
   );
-  const effectiveStatus: BrowserTaskStatus = effectiveCancel
-    ? "cancelled"
-    : effectivePause && record.status === "running"
-      ? "paused"
-      : record.status;
-  const safePending =
-    effectiveCancel ||
-    (record.pendingApproval && mergedConsumed.includes(record.pendingApproval.id))
-      ? undefined
-      : record.pendingApproval;
+  const sanitizedEvidence = trimArrayToByteBudget(
+    record.evidence.slice(0, 8).map((e) => ({
+      ...e,
+      url: redactSensitiveUrl(e.url).slice(0, 400),
+      title: e.title.slice(0, 140),
+      excerpt: e.excerpt.slice(0, 1200),
+    })),
+    56_000,
+  );
+  const sanitizedActionEvidence = trimArrayToByteBudget(
+    (record.actionEvidence ?? []).slice(-20).map((a) => ({
+      ...a,
+      url: redactSensitiveUrl(a.url).slice(0, 320),
+      detail: a.detail.slice(0, 180),
+    })),
+    14_000,
+  );
+  const requireLease = options.requireLease ?? false;
+  const cleanOwner = (record.leaseOwner ?? "").trim();
 
-  const mergedLocal: PersistedBrowserTask = {
-    ...record,
-    currentUrl: sanitizedUrl,
-    checkpoints: sanitizedCheckpoints,
-    evidence: sanitizedEvidence,
-    consumedApprovalIds: mergedConsumed,
-    pendingApproval: safePending,
-    cancelRequested: effectiveCancel,
-    pauseRequested: effectivePause,
-    status: effectiveStatus,
-  };
-  MEM_TASKS.set(record.taskId, mergedLocal);
-
-  if (!canUseSupabase(record.userId)) {
-    return {
-      saved: true,
-      cancelRequested: effectiveCancel,
-      pauseRequested: effectivePause,
-      effectiveStatus,
-    };
-  }
-  try {
-    const db = await getDb();
-    const { data, error } = await db.rpc("browser_save_checkpoint_safe", {
-      p_task_id: mergedLocal.taskId,
-      p_user_id: mergedLocal.userId,
-      p_conversation_id: mergedLocal.conversationId,
-      p_session_id: mergedLocal.sessionId ?? null,
-      p_cf_session_id: mergedLocal.cfSessionId ?? null,
-      p_goal: mergedLocal.goal.slice(0, 2000),
-      p_plan: mergedLocal.plan.slice(0, 8),
-      p_status: mergedLocal.status,
-      p_step: mergedLocal.step,
-      p_max_steps: mergedLocal.maxSteps,
-      p_current_url: mergedLocal.currentUrl ?? null,
-      p_current_title: mergedLocal.currentTitle?.slice(0, 240) ?? null,
-      p_checkpoints: mergedLocal.checkpoints,
-      p_evidence: mergedLocal.evidence,
-      p_seen_signatures: mergedLocal.seenSignatures.slice(-40),
-      p_pending_approval: mergedLocal.pendingApproval ?? null,
-      p_consumed_approval_ids: mergedLocal.consumedApprovalIds,
-      p_intervention: mergedLocal.intervention ?? null,
-      p_summary: mergedLocal.summary?.slice(0, 2000) ?? null,
-      p_pause_requested: mergedLocal.pauseRequested,
-      p_cancel_requested: mergedLocal.cancelRequested,
-      p_idempotency_key: mergedLocal.idempotencyKey ?? null,
-      p_duration_ms: Math.max(0, Math.round(mergedLocal.durationMs)),
-      p_lease_owner: mergedLocal.leaseOwner ?? null,
-    });
-    if (error) {
-      if (/browser_task_forbidden/i.test(error.message ?? "")) {
-        throw new Problem(403, "Access denied to another user's browser task.");
-      }
-      if (!markSchemaMissingIfNeeded(error)) {
-        return {
-          saved: false,
-          cancelRequested: effectiveCancel,
-          pauseRequested: effectivePause,
-          effectiveStatus,
-        };
-      }
-    } else if (Array.isArray(data) && data[0]) {
-      const row = data[0] as {
-        saved?: boolean;
-        effective_status?: BrowserTaskStatus;
-        cancel_requested?: boolean;
-        pause_requested?: boolean;
-      };
+  const validateAndBuildLocal = ():
+    | { ok: true; next: PersistedBrowserTask }
+    | { ok: false; res: SaveBrowserTaskResult } => {
+    const prev = MEM_TASKS.get(record.taskId);
+    if (prev && prev.userId !== record.userId) {
+      throw new Problem(403, "Access denied to another user's browser task.");
+    }
+    if (requireLease && (!cleanOwner || cleanOwner.length > 128)) {
       return {
-        saved: Boolean(row.saved),
-        cancelRequested: Boolean(row.cancel_requested),
-        pauseRequested: Boolean(row.pause_requested),
-        effectiveStatus: row.effective_status ?? effectiveStatus,
+        ok: false,
+        res: {
+          saved: false,
+          cancelRequested: Boolean(prev?.cancelRequested),
+          pauseRequested: Boolean(prev?.pauseRequested),
+          effectiveStatus: prev?.status ?? record.status,
+          conflictReason: "lease_missing",
+          checkpointRevision: prev?.checkpointRevision ?? 0,
+          leaseFencingToken: prev?.leaseFencingToken ?? 0,
+        },
       };
     }
-  } catch (err) {
-    if (err instanceof Problem) throw err;
-    markSchemaMissingIfNeeded(err);
+
+    if (prev) {
+      // Terminal state immutability.
+      if (isTerminalBrowserStatus(prev.status)) {
+        return {
+          ok: false,
+          res: {
+            saved: false,
+            cancelRequested: prev.cancelRequested,
+            pauseRequested: prev.pauseRequested,
+            effectiveStatus: prev.status,
+            conflictReason: "terminal_state",
+            checkpointRevision: prev.checkpointRevision ?? 0,
+            leaseFencingToken: prev.leaseFencingToken ?? 0,
+          },
+        };
+      }
+
+      if (requireLease || cleanOwner) {
+        if (!prev.leaseOwner) {
+          return {
+            ok: false,
+            res: {
+              saved: false,
+              cancelRequested: prev.cancelRequested,
+              pauseRequested: prev.pauseRequested,
+              effectiveStatus: prev.status,
+              conflictReason: "lease_missing",
+              checkpointRevision: prev.checkpointRevision ?? 0,
+              leaseFencingToken: prev.leaseFencingToken ?? 0,
+            },
+          };
+        }
+        if (prev.leaseOwner !== cleanOwner) {
+          return {
+            ok: false,
+            res: {
+              saved: false,
+              cancelRequested: prev.cancelRequested,
+              pauseRequested: prev.pauseRequested,
+              effectiveStatus: prev.status,
+              conflictReason: "lease_conflict",
+              checkpointRevision: prev.checkpointRevision ?? 0,
+              leaseFencingToken: prev.leaseFencingToken ?? 0,
+            },
+          };
+        }
+        if (prev.leaseExpiresAt && Date.parse(prev.leaseExpiresAt) <= Date.now()) {
+          return {
+            ok: false,
+            res: {
+              saved: false,
+              cancelRequested: prev.cancelRequested,
+              pauseRequested: prev.pauseRequested,
+              effectiveStatus: prev.status,
+              conflictReason: "lease_expired",
+              checkpointRevision: prev.checkpointRevision ?? 0,
+              leaseFencingToken: prev.leaseFencingToken ?? 0,
+            },
+          };
+        }
+        if (
+          typeof prev.leaseFencingToken === "number" &&
+          prev.leaseFencingToken > 0 &&
+          typeof record.leaseFencingToken === "number" &&
+          record.leaseFencingToken !== prev.leaseFencingToken
+        ) {
+          return {
+            ok: false,
+            res: {
+              saved: false,
+              cancelRequested: prev.cancelRequested,
+              pauseRequested: prev.pauseRequested,
+              effectiveStatus: prev.status,
+              conflictReason: "fencing_token_mismatch",
+              checkpointRevision: prev.checkpointRevision ?? 0,
+              leaseFencingToken: prev.leaseFencingToken,
+            },
+          };
+        }
+        if (
+          typeof prev.checkpointRevision === "number" &&
+          typeof record.checkpointRevision === "number" &&
+          record.checkpointRevision !== prev.checkpointRevision
+        ) {
+          return {
+            ok: false,
+            res: {
+              saved: false,
+              cancelRequested: prev.cancelRequested,
+              pauseRequested: prev.pauseRequested,
+              effectiveStatus: prev.status,
+              conflictReason: "revision_conflict",
+              checkpointRevision: prev.checkpointRevision,
+              leaseFencingToken: prev.leaseFencingToken ?? 0,
+            },
+          };
+        }
+      }
+
+      if (record.step < prev.step) {
+        return {
+          ok: false,
+          res: {
+            saved: false,
+            cancelRequested: prev.cancelRequested,
+            pauseRequested: prev.pauseRequested,
+            effectiveStatus: prev.status,
+            conflictReason: "stale_step",
+            checkpointRevision: prev.checkpointRevision ?? 0,
+            leaseFencingToken: prev.leaseFencingToken ?? 0,
+          },
+        };
+      }
+
+      if (prev.cancelRequested && record.status !== "cancelled") {
+        return {
+          ok: false,
+          res: {
+            saved: false,
+            cancelRequested: true,
+            pauseRequested: prev.pauseRequested,
+            effectiveStatus: prev.status,
+            conflictReason: "cancelled",
+            checkpointRevision: prev.checkpointRevision ?? 0,
+            leaseFencingToken: prev.leaseFencingToken ?? 0,
+          },
+        };
+      }
+
+      if (prev.pauseRequested && record.status === "running") {
+        return {
+          ok: false,
+          res: {
+            saved: false,
+            cancelRequested: prev.cancelRequested,
+            pauseRequested: true,
+            effectiveStatus: prev.status,
+            conflictReason: "pause_requested",
+            checkpointRevision: prev.checkpointRevision ?? 0,
+            leaseFencingToken: prev.leaseFencingToken ?? 0,
+          },
+        };
+      }
+    }
+
+    const mergedConsumed = [
+      ...new Set([
+        ...(prev?.consumedApprovalIds ?? []),
+        ...record.consumedApprovalIds,
+      ]),
+    ].slice(-24);
+    const effectiveCancel = Boolean(prev?.cancelRequested || record.cancelRequested);
+    const effectivePause = Boolean(
+      prev?.pauseRequested || record.pauseRequested,
+    );
+    const effectiveStatus: BrowserTaskStatus = effectiveCancel
+      ? "cancelled"
+      : effectivePause && record.status === "running"
+        ? "paused"
+        : record.status;
+    const isTerminal = isTerminalBrowserStatus(effectiveStatus);
+    const safePending =
+      effectiveCancel ||
+      isTerminal ||
+      (record.pendingApproval && mergedConsumed.includes(record.pendingApproval.id))
+        ? undefined
+        : record.pendingApproval;
+    const nextRev = (prev?.checkpointRevision ?? 0) + 1;
+    const nextToken =
+      prev?.leaseFencingToken && prev.leaseFencingToken > 0
+        ? prev.leaseFencingToken
+        : record.leaseFencingToken && record.leaseFencingToken > 0
+          ? record.leaseFencingToken
+          : cleanOwner
+            ? 1
+            : 0;
+    const leaseSecs = options.leaseSeconds ?? 90;
+
     return {
-      saved: false,
-      cancelRequested: effectiveCancel,
-      pauseRequested: effectivePause,
-      effectiveStatus,
+      ok: true,
+      next: {
+        ...record,
+        currentUrl: sanitizedUrl,
+        checkpoints: sanitizedCheckpoints,
+        evidence: sanitizedEvidence,
+        actionEvidence: sanitizedActionEvidence,
+        consumedApprovalIds: mergedConsumed,
+        pendingApproval: safePending,
+        intervention: isTerminal ? undefined : record.intervention,
+        cancelRequested: effectiveCancel,
+        pauseRequested: isTerminal ? false : effectivePause,
+        status: effectiveStatus,
+        outcomeKind: effectiveCancel ? "cancelled" : record.outcomeKind,
+        checkpointRevision: nextRev,
+        leaseFencingToken: nextToken,
+        leaseOwner: isTerminal ? undefined : (cleanOwner || prev?.leaseOwner),
+        leaseExpiresAt: isTerminal
+          ? undefined
+          : cleanOwner
+            ? new Date(Date.now() + leaseSecs * 1000).toISOString()
+            : prev?.leaseExpiresAt,
+      },
     };
+  };
+
+  if (canUseSupabase(record.userId)) {
+    const db = await getDb();
+    try {
+      const payload = {
+        p_task_id: record.taskId,
+        p_user_id: record.userId,
+        p_conversation_id: record.conversationId.slice(0, 128),
+        p_session_id: record.sessionId ?? null,
+        p_cf_session_id: record.cfSessionId ?? null,
+        p_goal: record.goal.slice(0, 2000),
+        p_plan: record.plan.slice(0, 8),
+        p_status: record.status,
+        p_outcome_kind: record.outcomeKind ?? null,
+        p_step: record.step,
+        p_max_steps: record.maxSteps,
+        p_current_url: sanitizedUrl ?? null,
+        p_current_title: record.currentTitle?.slice(0, 240) ?? null,
+        p_checkpoints: sanitizedCheckpoints,
+        p_evidence: sanitizedEvidence,
+        p_action_evidence: sanitizedActionEvidence,
+        p_seen_signatures: record.seenSignatures.slice(-40),
+        p_pending_approval: record.pendingApproval ?? null,
+        p_consumed_approval_ids: [...new Set(record.consumedApprovalIds)].slice(-24),
+        p_intervention: record.intervention ?? null,
+        p_summary: record.summary?.slice(0, 2000) ?? null,
+        p_pause_requested: record.pauseRequested,
+        p_cancel_requested: record.cancelRequested,
+        p_idempotency_key: record.idempotencyKey ?? null,
+        p_duration_ms: Math.max(0, Math.round(record.durationMs)),
+        p_lease_owner: cleanOwner || null,
+        p_fencing_token: record.leaseFencingToken ?? 0,
+        p_expected_revision: record.checkpointRevision ?? 0,
+        p_renew_lease_seconds: options.leaseSeconds ?? 90,
+      };
+      let { data, error } = await db.rpc("browser_save_checkpoint_fenced", payload);
+
+      // Compatibility fallback if the Phase 6.2.1 migration has not yet been applied
+      // in production Supabase (falls back to Phase 6.2 `browser_save_checkpoint_safe`).
+      if (error && isMissingSchemaError(error)) {
+        const legacyRes = await db.rpc("browser_save_checkpoint_safe", {
+          p_task_id: payload.p_task_id,
+          p_user_id: payload.p_user_id,
+          p_conversation_id: payload.p_conversation_id,
+          p_session_id: payload.p_session_id,
+          p_cf_session_id: payload.p_cf_session_id,
+          p_goal: payload.p_goal,
+          p_plan: payload.p_plan,
+          p_status: payload.p_status === "partially_completed" ? "completed" : payload.p_status,
+          p_step: payload.p_step,
+          p_max_steps: payload.p_max_steps,
+          p_current_url: payload.p_current_url,
+          p_current_title: payload.p_current_title,
+          p_checkpoints: payload.p_checkpoints,
+          p_evidence: payload.p_evidence,
+          p_seen_signatures: payload.p_seen_signatures,
+          p_pending_approval: payload.p_pending_approval,
+          p_consumed_approval_ids: payload.p_consumed_approval_ids,
+          p_intervention: payload.p_intervention,
+          p_summary: payload.p_summary,
+          p_pause_requested: payload.p_pause_requested,
+          p_cancel_requested: payload.p_cancel_requested,
+          p_idempotency_key: payload.p_idempotency_key,
+          p_duration_ms: payload.p_duration_ms,
+          p_lease_owner: payload.p_lease_owner,
+        });
+        data = legacyRes.data;
+        error = legacyRes.error;
+      }
+
+      if (error) {
+        if (/browser_task_forbidden/i.test(error.message ?? "")) {
+          throw new Problem(403, "Access denied to another user's browser task.");
+        }
+        if (!markSchemaMissingIfNeeded(error)) {
+          return {
+            saved: false,
+            cancelRequested: record.cancelRequested,
+            pauseRequested: record.pauseRequested,
+            effectiveStatus: record.status,
+            conflictReason: "persistence_error",
+          };
+        }
+      } else if (Array.isArray(data) && data[0]) {
+        const row = data[0] as {
+          saved?: boolean;
+          effective_status?: BrowserTaskStatus;
+          cancel_requested?: boolean;
+          pause_requested?: boolean;
+          conflict_reason?: string | null;
+          checkpoint_revision?: number | string;
+          lease_fencing_token?: number | string;
+        };
+        const result: SaveBrowserTaskResult = {
+          saved: Boolean(row.saved),
+          cancelRequested: Boolean(row.cancel_requested),
+          pauseRequested: Boolean(row.pause_requested),
+          effectiveStatus: row.effective_status ?? record.status,
+          conflictReason: row.conflict_reason ?? undefined,
+          checkpointRevision:
+            row.checkpoint_revision !== undefined
+              ? Number(row.checkpoint_revision)
+              : undefined,
+          leaseFencingToken:
+            row.lease_fencing_token !== undefined
+              ? Number(row.lease_fencing_token)
+              : undefined,
+        };
+        if (result.saved) {
+          MEM_TASKS.set(record.taskId, {
+            ...record,
+            currentUrl: sanitizedUrl,
+            checkpoints: sanitizedCheckpoints,
+            evidence: sanitizedEvidence,
+            actionEvidence: sanitizedActionEvidence,
+            status: result.effectiveStatus,
+            cancelRequested: result.cancelRequested,
+            pauseRequested: result.pauseRequested,
+            checkpointRevision: result.checkpointRevision ?? (record.checkpointRevision ?? 0) + 1,
+            leaseFencingToken: result.leaseFencingToken ?? record.leaseFencingToken,
+            leaseOwner: isTerminalBrowserStatus(result.effectiveStatus)
+              ? undefined
+              : cleanOwner || record.leaseOwner,
+            leaseExpiresAt: isTerminalBrowserStatus(result.effectiveStatus)
+              ? undefined
+              : new Date(Date.now() + (options.leaseSeconds ?? 90) * 1000).toISOString(),
+          });
+        }
+        return result;
+      }
+    } catch (err) {
+      if (err instanceof Problem) throw err;
+      if (!markSchemaMissingIfNeeded(err)) {
+        return {
+          saved: false,
+          cancelRequested: record.cancelRequested,
+          pauseRequested: record.pauseRequested,
+          effectiveStatus: record.status,
+          conflictReason: "persistence_error",
+        };
+      }
+    }
   }
+
+  const localCheck = validateAndBuildLocal();
+  if (!localCheck.ok) return localCheck.res;
+  MEM_TASKS.set(record.taskId, localCheck.next);
   return {
     saved: true,
-    cancelRequested: effectiveCancel,
-    pauseRequested: effectivePause,
-    effectiveStatus,
+    cancelRequested: localCheck.next.cancelRequested,
+    pauseRequested: localCheck.next.pauseRequested,
+    effectiveStatus: localCheck.next.status,
+    checkpointRevision: localCheck.next.checkpointRevision,
+    leaseFencingToken: localCheck.next.leaseFencingToken,
   };
 }
 
@@ -482,7 +921,7 @@ export async function listUserPersistedBrowserTasks(
 }
 
 /**
- * Atomically claims a lease on a browser task so two isolates or retried
+ * Atomically claims a fenced lease on a browser task so two isolates or retried
  * mobile requests cannot execute the same step concurrently.
  */
 export async function claimBrowserTaskLease(
@@ -495,16 +934,39 @@ export async function claimBrowserTaskLease(
   status?: BrowserTaskStatus;
   cancelRequested: boolean;
   pauseRequested: boolean;
+  fencingToken?: number;
+  checkpointRevision?: number;
+  conflictReason?: string;
 }> {
+  const cleanOwner = leaseOwner.trim();
+  if (!cleanOwner || cleanOwner.length > 128) {
+    return {
+      acquired: false,
+      cancelRequested: false,
+      pauseRequested: false,
+      conflictReason: "lease_invalid",
+    };
+  }
+
   if (canUseSupabase(userId)) {
     try {
       const db = await getDb();
-      const { data, error } = await db.rpc("browser_claim_task_lease", {
+      let { data, error } = await db.rpc("browser_claim_task_lease_v2", {
         p_task_id: taskId,
         p_user_id: userId,
-        p_lease_owner: leaseOwner,
+        p_lease_owner: cleanOwner,
         p_lease_seconds: leaseSeconds,
       });
+      if (error && isMissingSchemaError(error)) {
+        const legacy = await db.rpc("browser_claim_task_lease", {
+          p_task_id: taskId,
+          p_user_id: userId,
+          p_lease_owner: cleanOwner,
+          p_lease_seconds: leaseSeconds,
+        });
+        data = legacy.data;
+        error = legacy.error;
+      }
       if (error) {
         if (/browser_task_forbidden/i.test(error.message ?? "")) {
           throw new Problem(403, "Access denied to another user's browser task.");
@@ -516,6 +978,7 @@ export async function claimBrowserTaskLease(
             acquired: false,
             cancelRequested: false,
             pauseRequested: false,
+            conflictReason: "persistence_error",
           };
         }
       } else if (Array.isArray(data) && data[0]) {
@@ -524,12 +987,22 @@ export async function claimBrowserTaskLease(
           current_status?: BrowserTaskStatus | null;
           cancel_requested?: boolean;
           pause_requested?: boolean;
+          fencing_token?: number | string;
+          checkpoint_revision?: number | string;
+          conflict_reason?: string | null;
         };
         return {
           acquired: Boolean(row.acquired),
           status: row.current_status ?? undefined,
           cancelRequested: Boolean(row.cancel_requested),
           pauseRequested: Boolean(row.pause_requested),
+          fencingToken:
+            row.fencing_token !== undefined ? Number(row.fencing_token) : undefined,
+          checkpointRevision:
+            row.checkpoint_revision !== undefined
+              ? Number(row.checkpoint_revision)
+              : undefined,
+          conflictReason: row.conflict_reason ?? undefined,
         };
       }
     } catch (err) {
@@ -539,6 +1012,7 @@ export async function claimBrowserTaskLease(
           acquired: false,
           cancelRequested: false,
           pauseRequested: false,
+          conflictReason: "persistence_error",
         };
       }
     }
@@ -546,23 +1020,31 @@ export async function claimBrowserTaskLease(
 
   const mem = MEM_TASKS.get(taskId);
   if (!mem) {
-    return { acquired: false, cancelRequested: false, pauseRequested: false };
+    return {
+      acquired: false,
+      cancelRequested: false,
+      pauseRequested: false,
+      conflictReason: "task_not_found",
+    };
   }
   if (mem.userId !== userId) {
     throw new Problem(403, "Access denied to another user's browser task.");
   }
-  if (mem.cancelRequested || mem.status === "cancelled" || mem.status === "completed") {
+  if (mem.cancelRequested || isTerminalBrowserStatus(mem.status)) {
     return {
       acquired: false,
       status: mem.status,
       cancelRequested: mem.cancelRequested,
       pauseRequested: mem.pauseRequested,
+      fencingToken: mem.leaseFencingToken ?? 0,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+      conflictReason: "terminal_state",
     };
   }
   const now = Date.now();
   if (
     mem.leaseOwner &&
-    mem.leaseOwner !== leaseOwner &&
+    mem.leaseOwner !== cleanOwner &&
     mem.leaseExpiresAt &&
     Date.parse(mem.leaseExpiresAt) > now
   ) {
@@ -571,16 +1053,229 @@ export async function claimBrowserTaskLease(
       status: mem.status,
       cancelRequested: mem.cancelRequested,
       pauseRequested: mem.pauseRequested,
+      fencingToken: mem.leaseFencingToken ?? 0,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+      conflictReason: "lease_conflict",
     };
   }
-  mem.leaseOwner = leaseOwner;
+  const nextToken = (mem.leaseFencingToken ?? 0) + 1;
+  mem.leaseOwner = cleanOwner;
   mem.leaseExpiresAt = new Date(now + leaseSeconds * 1000).toISOString();
+  mem.leaseFencingToken = nextToken;
   mem.updatedAt = new Date(now).toISOString();
   return {
     acquired: true,
     status: mem.status,
     cancelRequested: mem.cancelRequested,
     pauseRequested: mem.pauseRequested,
+    fencingToken: nextToken,
+    checkpointRevision: mem.checkpointRevision ?? 0,
+  };
+}
+
+/**
+ * Atomically requests pause without needing to own the active worker lease.
+ */
+export async function requestPauseBrowserTaskPersisted(
+  userId: string,
+  taskId: string,
+): Promise<{
+  applied: boolean;
+  effectiveStatus: BrowserTaskStatus;
+  pauseRequested: boolean;
+  cancelRequested: boolean;
+  checkpointRevision?: number;
+}> {
+  if (canUseSupabase(userId)) {
+    try {
+      const db = await getDb();
+      const { data, error } = await db.rpc("browser_request_pause", {
+        p_task_id: taskId,
+        p_user_id: userId,
+      });
+      if (error) {
+        if (/browser_task_forbidden/i.test(error.message ?? "")) {
+          throw new Problem(403, "Access denied to another user's browser task.");
+        }
+        if (!isMissingSchemaError(error)) {
+          throw new Problem(503, "Failed to persist browser pause request.");
+        }
+      } else if (Array.isArray(data) && data[0]) {
+        const row = data[0] as {
+          applied?: boolean;
+          effective_status?: BrowserTaskStatus | null;
+          pause_requested?: boolean;
+          cancel_requested?: boolean;
+          checkpoint_revision?: number | string;
+        };
+        if (!row.effective_status) {
+          throw new Problem(404, "Browser task not found.");
+        }
+        const mem = MEM_TASKS.get(taskId);
+        if (mem && mem.userId === userId) {
+          mem.pauseRequested = Boolean(row.pause_requested);
+          mem.cancelRequested = Boolean(row.cancel_requested);
+          mem.status = row.effective_status;
+          if (row.checkpoint_revision !== undefined) {
+            mem.checkpointRevision = Number(row.checkpoint_revision);
+          }
+        }
+        return {
+          applied: Boolean(row.applied),
+          effectiveStatus: row.effective_status,
+          pauseRequested: Boolean(row.pause_requested),
+          cancelRequested: Boolean(row.cancel_requested),
+          checkpointRevision:
+            row.checkpoint_revision !== undefined
+              ? Number(row.checkpoint_revision)
+              : undefined,
+        };
+      }
+    } catch (err) {
+      if (err instanceof Problem) throw err;
+      if (!isMissingSchemaError(err)) {
+        throw new Problem(503, "Failed to persist browser pause request.");
+      }
+    }
+  }
+
+  const mem = MEM_TASKS.get(taskId);
+  if (!mem) throw new Problem(404, "Browser task not found.");
+  if (mem.userId !== userId) {
+    throw new Problem(403, "Access denied to another user's browser task.");
+  }
+  if (isTerminalBrowserStatus(mem.status)) {
+    return {
+      applied: false,
+      effectiveStatus: mem.status,
+      pauseRequested: mem.pauseRequested,
+      cancelRequested: mem.cancelRequested,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+    };
+  }
+  mem.pauseRequested = true;
+  if (mem.status === "running") {
+    mem.status = "paused";
+    mem.outcomeKind = "paused";
+  }
+  mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
+  mem.updatedAt = new Date().toISOString();
+  return {
+    applied: true,
+    effectiveStatus: mem.status,
+    pauseRequested: true,
+    cancelRequested: mem.cancelRequested,
+    checkpointRevision: mem.checkpointRevision,
+  };
+}
+
+/**
+ * Atomically cancels a task without overwriting already-completed or failed tasks.
+ */
+export async function requestCancelBrowserTaskPersisted(
+  userId: string,
+  taskId: string,
+): Promise<{
+  applied: boolean;
+  effectiveStatus: BrowserTaskStatus;
+  cancelRequested: boolean;
+  checkpointRevision?: number;
+}> {
+  if (canUseSupabase(userId)) {
+    try {
+      const db = await getDb();
+      const { data, error } = await db.rpc("browser_request_cancel", {
+        p_task_id: taskId,
+        p_user_id: userId,
+      });
+      if (error) {
+        if (/browser_task_forbidden/i.test(error.message ?? "")) {
+          throw new Problem(403, "Access denied to another user's browser task.");
+        }
+        if (!isMissingSchemaError(error)) {
+          throw new Problem(503, "Failed to persist browser cancellation.");
+        }
+      } else if (Array.isArray(data) && data[0]) {
+        const row = data[0] as {
+          applied?: boolean;
+          effective_status?: BrowserTaskStatus | null;
+          cancel_requested?: boolean;
+          checkpoint_revision?: number | string;
+        };
+        if (!row.effective_status) {
+          throw new Problem(404, "Browser task not found.");
+        }
+        const mem = MEM_TASKS.get(taskId);
+        if (mem && mem.userId === userId) {
+          mem.cancelRequested = Boolean(row.cancel_requested);
+          mem.pauseRequested = false;
+          mem.status = row.effective_status;
+          if (row.effective_status === "cancelled") {
+            mem.pendingApproval = undefined;
+            mem.leaseOwner = undefined;
+            mem.leaseExpiresAt = undefined;
+          }
+          if (row.checkpoint_revision !== undefined) {
+            mem.checkpointRevision = Number(row.checkpoint_revision);
+          }
+        }
+        return {
+          applied: Boolean(row.applied),
+          effectiveStatus: row.effective_status,
+          cancelRequested: Boolean(row.cancel_requested),
+          checkpointRevision:
+            row.checkpoint_revision !== undefined
+              ? Number(row.checkpoint_revision)
+              : undefined,
+        };
+      }
+    } catch (err) {
+      if (err instanceof Problem) throw err;
+      if (!isMissingSchemaError(err)) {
+        throw new Problem(503, "Failed to persist browser cancellation.");
+      }
+    }
+  }
+
+  const mem = MEM_TASKS.get(taskId);
+  if (!mem) throw new Problem(404, "Browser task not found.");
+  if (mem.userId !== userId) {
+    throw new Problem(403, "Access denied to another user's browser task.");
+  }
+  if (
+    mem.status === "completed" ||
+    mem.status === "partially_completed" ||
+    mem.status === "failed"
+  ) {
+    return {
+      applied: false,
+      effectiveStatus: mem.status,
+      cancelRequested: mem.cancelRequested,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+    };
+  }
+  if (mem.status === "cancelled" && mem.cancelRequested) {
+    return {
+      applied: true,
+      effectiveStatus: "cancelled",
+      cancelRequested: true,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+    };
+  }
+  mem.cancelRequested = true;
+  mem.pauseRequested = false;
+  mem.status = "cancelled";
+  mem.outcomeKind = "cancelled";
+  mem.pendingApproval = undefined;
+  mem.leaseOwner = undefined;
+  mem.leaseExpiresAt = undefined;
+  mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
+  mem.updatedAt = new Date().toISOString();
+  return {
+    applied: true,
+    effectiveStatus: "cancelled",
+    cancelRequested: true,
+    checkpointRevision: mem.checkpointRevision,
   };
 }
 
@@ -593,13 +1288,16 @@ export async function consumeBrowserApproval(
   taskId: string,
   approvalId: string,
 ): Promise<{ consumed: boolean; action?: BrowserAction }> {
+  const cleanId = approvalId.trim();
+  if (!cleanId || cleanId.length > 128) return { consumed: false };
+
   if (canUseSupabase(userId)) {
     try {
       const db = await getDb();
       const { data, error } = await db.rpc("browser_consume_approval", {
         p_task_id: taskId,
         p_user_id: userId,
-        p_approval_id: approvalId,
+        p_approval_id: cleanId,
       });
       if (error) {
         if (/browser_task_forbidden/i.test(error.message ?? "")) {
@@ -612,6 +1310,18 @@ export async function consumeBrowserApproval(
         }
       } else if (Array.isArray(data) && data[0]) {
         const row = data[0] as { consumed?: boolean; action_json?: BrowserAction | null };
+        if (row.consumed) {
+          const mem = MEM_TASKS.get(taskId);
+          if (mem && mem.userId === userId) {
+            mem.consumedApprovalIds = [...new Set([...mem.consumedApprovalIds, cleanId])];
+            mem.pendingApproval = undefined;
+            mem.status = "running";
+            mem.pauseRequested = false;
+            mem.leaseOwner = undefined;
+            mem.leaseExpiresAt = undefined;
+            mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
+          }
+        }
         return {
           consumed: Boolean(row.consumed),
           action: row.action_json ?? undefined,
@@ -631,16 +1341,30 @@ export async function consumeBrowserApproval(
     throw new Problem(403, "Access denied to another user's browser task.");
   }
   if (
-    mem.consumedApprovalIds.includes(approvalId) ||
+    mem.cancelRequested ||
+    isTerminalBrowserStatus(mem.status) ||
+    mem.consumedApprovalIds.includes(cleanId) ||
     mem.status !== "awaiting_approval" ||
-    mem.pendingApproval?.id !== approvalId
+    mem.pendingApproval?.id !== cleanId
   ) {
     return { consumed: false };
   }
+  if (mem.pendingApproval.expiresAt && mem.pendingApproval.expiresAt < Date.now()) {
+    mem.pendingApproval = undefined;
+    mem.status = "paused";
+    mem.outcomeKind = "paused";
+    mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
+    mem.updatedAt = new Date().toISOString();
+    return { consumed: false };
+  }
   const action = mem.pendingApproval.action;
-  mem.consumedApprovalIds = [...mem.consumedApprovalIds, approvalId];
+  mem.consumedApprovalIds = [...mem.consumedApprovalIds, cleanId];
   mem.pendingApproval = undefined;
   mem.status = "running";
+  mem.pauseRequested = false;
+  mem.leaseOwner = undefined;
+  mem.leaseExpiresAt = undefined;
+  mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
   mem.updatedAt = new Date().toISOString();
   return { consumed: true, action };
 }

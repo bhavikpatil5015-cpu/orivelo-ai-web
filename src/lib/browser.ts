@@ -12,7 +12,9 @@ import { researchIntent } from "./router.ts";
 export const BROWSER_MAX_STEPS = 8;
 export const BROWSER_DEFAULT_MAX_STEPS = 6;
 export const BROWSER_MAX_TABS = 4;
-export const BROWSER_MAX_SCREENSHOT_BASE64 = 190_000;
+export const BROWSER_MAX_SCREENSHOT_BASE64 = 180_000;
+export const BROWSER_MAX_SCREENSHOT_DATA_URL = 190_000;
+export const BROWSER_APPROVAL_TTL_MS = 10 * 60 * 1000;
 export const BROWSER_MAX_ELEMENTS = 45;
 export const BROWSER_MAX_VISIBLE_TEXT = 3_600;
 export const BROWSER_FREE_DAILY_MS = 10 * 60 * 1000; // Cloudflare Workers Free: 10 min/day
@@ -231,6 +233,7 @@ export interface BrowserPendingApproval {
   reason: string;
   url: string;
   createdAt: number;
+  expiresAt?: number;
 }
 
 export interface BrowserObservation {
@@ -265,8 +268,32 @@ export interface BrowserStateDiff {
   textDeltaChars: number;
   elementCountDelta: number;
   becameLoading: boolean;
+  dialogChanged?: boolean;
+  focusChanged?: boolean;
+  controlStateChanged?: boolean;
   summary: string;
 }
+
+export interface BrowserActionEvidence {
+  step: number;
+  type: BrowserAction["type"];
+  url: string;
+  verified: boolean;
+  stateChanged: boolean;
+  detail: string;
+  strategyUsed?: BrowserActionStrategy;
+  bytes?: number;
+  timestamp: number;
+}
+
+export type BrowserOutcomeKind =
+  | "completed"
+  | "partially_completed"
+  | "paused"
+  | "cancelled"
+  | "failed"
+  | "awaiting_approval"
+  | "awaiting_user";
 
 export type BrowserActionStatus =
   | "ok"
@@ -302,6 +329,7 @@ export type BrowserTaskStatus =
   | "awaiting_approval"
   | "awaiting_user"
   | "completed"
+  | "partially_completed"
   | "failed"
   | "cancelled";
 
@@ -360,9 +388,21 @@ export const browserCardPayloadSchema = z.object({
     "awaiting_approval",
     "awaiting_user",
     "completed",
+    "partially_completed",
     "failed",
     "cancelled",
   ]),
+  outcomeKind: z
+    .enum([
+      "completed",
+      "partially_completed",
+      "paused",
+      "cancelled",
+      "failed",
+      "awaiting_approval",
+      "awaiting_user",
+    ])
+    .optional(),
   goal: z.string().optional(),
   currentUrl: z.string().optional(),
   currentTitle: z.string().optional(),
@@ -546,7 +586,10 @@ const SENSITIVE_FIELD_RE =
   /\b(?:password|passwd|pwd|passcode|pin|otp|2fa|mfa|verification\s+code|totp|secret|token|api[_\s-]?key|card[_\s-]?number|ccnum|cvv|cvc|iban|routing|ssn|tax\s*id|billing)\b/i;
 
 const SENSITIVE_URL_RE =
-  /\/(?:checkout|payment|billing|pay|order|purchase|login|signin|sign-in|auth|oauth|logout|delete|remove|settings\/security|admin)(?:\/|$|\?|#)/i;
+  /\/(?:checkout|payment|billing|pay|order|purchase|login|signin|sign-in|auth|oauth|logout|delete|remove|unsubscribe|deactivate|settings\/security|admin)(?:\/|$|\?|#)/i;
+
+const SENSITIVE_QUERY_ACTION_RE =
+  /[?&](?:action|op|cmd|method)=(?:delete|remove|destroy|unsubscribe|logout|pay|checkout|purchase|transfer|confirm|reset|deactivate)/i;
 
 /**
  * Determines whether a planned browser action is sensitive or irreversible
@@ -561,22 +604,46 @@ export function classifySensitiveAction(
     if ("ref" in action && action.ref) {
       return observation.interactiveElements.find((e) => e.ref === action.ref);
     }
+    if ("text" in action && action.text) {
+      const lower = action.text.trim().toLowerCase();
+      return observation.interactiveElements.find(
+        (e) => e.name.trim().toLowerCase() === lower,
+      );
+    }
     return undefined;
   };
 
+  if (action.type === "navigate" || (action.type === "open_tab" && action.url)) {
+    const targetUrl = action.url ?? "";
+    if (
+      SENSITIVE_QUERY_ACTION_RE.test(targetUrl) ||
+      /\/(?:delete|remove|unsubscribe|deactivate|logout|checkout\/confirm|order\/confirm|pay\/confirm)(?:\/|$|\?|#)/i.test(
+        targetUrl,
+      )
+    ) {
+      return {
+        sensitive: true,
+        reason: "Navigating to a destructive, checkout confirmation, or logout URL requires your approval.",
+      };
+    }
+  }
+
   if (action.type === "type") {
     const el = findElement();
+    const selectorHint = action.selector ?? "";
     if (
       el?.type === "password" ||
       el?.sensitive ||
-      (el && SENSITIVE_FIELD_RE.test(`${el.name} ${el.type ?? ""}`))
+      (el && SENSITIVE_FIELD_RE.test(`${el.name} ${el.type ?? ""}`)) ||
+      (selectorHint && SENSITIVE_FIELD_RE.test(selectorHint)) ||
+      /type\s*=\s*["']?password/i.test(selectorHint)
     ) {
       return {
         sensitive: true,
         reason: "Entering data into a password, payment, or sensitive credential field requires your approval.",
       };
     }
-    if (action.submit && observation && SENSITIVE_URL_RE.test(observation.url)) {
+    if (action.submit && observation && (SENSITIVE_URL_RE.test(observation.url) || SENSITIVE_QUERY_ACTION_RE.test(observation.url))) {
       return {
         sensitive: true,
         reason: "Submitting a form on an authentication, billing, or account page requires your approval.",
@@ -598,7 +665,7 @@ export function classifySensitiveAction(
         reason: `Visual click "${desc.slice(0, 60)}" may trigger a sensitive or irreversible action.`,
       };
     }
-    if (observation && SENSITIVE_URL_RE.test(observation.url)) {
+    if (observation && (SENSITIVE_URL_RE.test(observation.url) || SENSITIVE_QUERY_ACTION_RE.test(observation.url))) {
       return {
         sensitive: true,
         reason: "Visual coordinate clicking on an authentication, billing, or account page requires approval.",
@@ -615,7 +682,7 @@ export function classifySensitiveAction(
         reason: `Clicking "${label.slice(0, 60) || "control"}" may trigger a sensitive or irreversible action.`,
       };
     }
-    if (el?.href && SENSITIVE_URL_RE.test(el.href)) {
+    if (el?.href && (SENSITIVE_URL_RE.test(el.href) || SENSITIVE_QUERY_ACTION_RE.test(el.href))) {
       return {
         sensitive: true,
         reason: "Following an authentication, checkout, or account-modification link requires your approval.",
@@ -623,14 +690,15 @@ export function classifySensitiveAction(
     }
   }
 
-  if (action.type === "press_key" && action.key === "Enter" && observation) {
+  if (action.type === "press_key" && (action.key === "Enter" || action.key === "Space") && observation) {
     if (
       SENSITIVE_URL_RE.test(observation.url) ||
+      SENSITIVE_QUERY_ACTION_RE.test(observation.url) ||
       observation.forms.some((f) => f.hasPassword || f.hasPaymentField)
     ) {
       return {
         sensitive: true,
-        reason: "Pressing Enter may submit a sensitive authentication or payment form.",
+        reason: `Pressing ${action.key} may trigger or submit a sensitive authentication or payment action.`,
       };
     }
   }

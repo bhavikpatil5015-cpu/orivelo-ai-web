@@ -23,10 +23,12 @@ import {
   describeBrowserAction,
   getBrowserVisionCapability,
   type BrowserAction,
+  type BrowserActionEvidence,
   type BrowserCardPayload,
   type BrowserCheckpoint,
   type BrowserIntervention,
   type BrowserObservation,
+  type BrowserOutcomeKind,
   type BrowserPendingApproval,
   type BrowserSourceEvidence,
   type BrowserStreamState,
@@ -43,7 +45,11 @@ import {
 import {
   claimBrowserTaskLease,
   consumeBrowserApproval,
+  createBrowserTaskWithLease,
+  isTerminalBrowserStatus,
   loadBrowserTask,
+  requestCancelBrowserTaskPersisted,
+  requestPauseBrowserTaskPersisted,
   resetBrowserStoreForTests,
   saveBrowserTask,
   type PersistedBrowserTask,
@@ -64,12 +70,14 @@ export interface BrowserTaskRecord {
   goal: string;
   plan: string[];
   status: BrowserTaskStatus;
+  outcomeKind?: BrowserOutcomeKind;
   step: number;
   maxSteps: number;
   currentUrl?: string;
   currentTitle?: string;
   checkpoints: BrowserCheckpoint[];
   evidence: BrowserSourceEvidence[];
+  actionEvidence: BrowserActionEvidence[];
   seenSignatures: string[];
   pendingApproval?: BrowserPendingApproval;
   consumedApprovalIds: string[];
@@ -79,10 +87,25 @@ export interface BrowserTaskRecord {
   pauseRequested: boolean;
   cancelRequested: boolean;
   idempotencyKey?: string;
+  leaseOwner?: string;
+  leaseFencingToken?: number;
+  checkpointRevision?: number;
+  visionUsed?: boolean;
+  visionFallbackReason?: string;
+  qwenCalls?: number;
   createdAt: number;
   updatedAt: number;
   durationMs: number;
   abortController?: AbortController;
+}
+
+class LeaseOrPersistenceError extends Error {
+  readonly reason: string;
+  constructor(reason: string, message?: string) {
+    super(message ?? `Browser task stopped due to persistence/lease conflict (${reason}).`);
+    this.name = "LeaseOrPersistenceError";
+    this.reason = reason;
+  }
 }
 
 const TASKS = new Map<string, BrowserTaskRecord>();
@@ -97,12 +120,14 @@ function toPersisted(task: BrowserTaskRecord): PersistedBrowserTask {
     goal: task.goal,
     plan: task.plan,
     status: task.status,
+    outcomeKind: task.outcomeKind,
     step: task.step,
     maxSteps: task.maxSteps,
     currentUrl: task.currentUrl,
     currentTitle: task.currentTitle,
     checkpoints: task.checkpoints,
     evidence: task.evidence,
+    actionEvidence: task.actionEvidence,
     seenSignatures: task.seenSignatures,
     pendingApproval: task.pendingApproval,
     consumedApprovalIds: task.consumedApprovalIds,
@@ -111,6 +136,9 @@ function toPersisted(task: BrowserTaskRecord): PersistedBrowserTask {
     pauseRequested: task.pauseRequested,
     cancelRequested: task.cancelRequested,
     idempotencyKey: task.idempotencyKey,
+    leaseOwner: task.leaseOwner,
+    leaseFencingToken: task.leaseFencingToken,
+    checkpointRevision: task.checkpointRevision,
     durationMs: task.durationMs,
     createdAt: new Date(task.createdAt).toISOString(),
     updatedAt: new Date(task.updatedAt).toISOString(),
@@ -127,12 +155,14 @@ function fromPersisted(p: PersistedBrowserTask): BrowserTaskRecord {
     goal: p.goal,
     plan: p.plan,
     status: p.status,
+    outcomeKind: p.outcomeKind,
     step: p.step,
     maxSteps: p.maxSteps,
     currentUrl: p.currentUrl,
     currentTitle: p.currentTitle,
     checkpoints: p.checkpoints,
     evidence: p.evidence,
+    actionEvidence: p.actionEvidence ?? [],
     seenSignatures: p.seenSignatures,
     pendingApproval: p.pendingApproval,
     consumedApprovalIds: p.consumedApprovalIds,
@@ -141,19 +171,34 @@ function fromPersisted(p: PersistedBrowserTask): BrowserTaskRecord {
     pauseRequested: p.pauseRequested,
     cancelRequested: p.cancelRequested,
     idempotencyKey: p.idempotencyKey,
+    leaseOwner: p.leaseOwner,
+    leaseFencingToken: p.leaseFencingToken,
+    checkpointRevision: p.checkpointRevision,
     durationMs: p.durationMs,
     createdAt: Date.parse(p.createdAt) || Date.now(),
     updatedAt: Date.parse(p.updatedAt) || Date.now(),
   };
 }
 
-async function persistTask(task: BrowserTaskRecord) {
-  TASKS.set(task.taskId, task);
-  const res = await saveBrowserTask(toPersisted(task)).catch(() => null);
-  if (res) {
-    if (res.cancelRequested) task.cancelRequested = true;
-    if (res.pauseRequested) task.pauseRequested = true;
+async function persistTaskStrict(task: BrowserTaskRecord): Promise<{
+  saved: boolean;
+  cancelRequested: boolean;
+  pauseRequested: boolean;
+  conflictReason?: string;
+}> {
+  const res = await saveBrowserTask(toPersisted(task), { requireLease: true });
+  if (res.cancelRequested) task.cancelRequested = true;
+  if (res.pauseRequested) task.pauseRequested = true;
+  if (res.saved) {
+    if (typeof res.checkpointRevision === "number") {
+      task.checkpointRevision = res.checkpointRevision;
+    }
+    if (typeof res.leaseFencingToken === "number") {
+      task.leaseFencingToken = res.leaseFencingToken;
+    }
+    TASKS.set(task.taskId, task);
   }
+  return res;
 }
 
 function pruneTasks(now = Date.now()) {
@@ -237,8 +282,9 @@ export function requestPauseBrowserTask(userId: string, taskId: string) {
   if (task.status === "running") {
     task.pauseRequested = true;
     task.status = "paused";
+    task.outcomeKind = "paused";
     task.updatedAt = Date.now();
-    void persistTask(task);
+    void requestPauseBrowserTaskPersisted(userId, taskId).catch(() => {});
   }
   return serializeTaskPublic(task);
 }
@@ -246,27 +292,39 @@ export function requestPauseBrowserTask(userId: string, taskId: string) {
 export async function requestPauseBrowserTaskAsync(userId: string, taskId: string) {
   const task = await getOwnedBrowserTaskAsync(userId, taskId);
   if (!task) throw new Problem(404, "Browser task not found.");
-  if (task.status === "running") {
-    task.pauseRequested = true;
-    task.status = "paused";
-    task.updatedAt = Date.now();
-    await persistTask(task);
+  const res = await requestPauseBrowserTaskPersisted(userId, taskId);
+  task.pauseRequested = res.pauseRequested;
+  task.cancelRequested = res.cancelRequested;
+  task.status = res.effectiveStatus;
+  if (res.effectiveStatus === "paused") task.outcomeKind = "paused";
+  if (typeof res.checkpointRevision === "number") {
+    task.checkpointRevision = res.checkpointRevision;
   }
+  task.updatedAt = Date.now();
+  TASKS.set(task.taskId, task);
   return serializeTaskPublic(task);
 }
 
 export async function requestCancelBrowserTask(userId: string, taskId: string) {
   const task = await getOwnedBrowserTaskAsync(userId, taskId);
   if (!task) throw new Problem(404, "Browser task not found.");
-  task.cancelRequested = true;
-  task.status = "cancelled";
-  task.pendingApproval = undefined;
-  task.updatedAt = Date.now();
-  task.abortController?.abort();
-  await persistTask(task);
-  if (task.sessionId) {
-    await closeBrowserSession(userId, task.sessionId).catch(() => {});
+  const res = await requestCancelBrowserTaskPersisted(userId, taskId);
+  task.cancelRequested = res.cancelRequested;
+  task.status = res.effectiveStatus;
+  if (res.effectiveStatus === "cancelled") {
+    task.outcomeKind = "cancelled";
+    task.pendingApproval = undefined;
+    task.pauseRequested = false;
+    task.abortController?.abort();
+    if (task.sessionId) {
+      await closeBrowserSession(userId, task.sessionId).catch(() => {});
+    }
   }
+  if (typeof res.checkpointRevision === "number") {
+    task.checkpointRevision = res.checkpointRevision;
+  }
+  task.updatedAt = Date.now();
+  TASKS.set(task.taskId, task);
   return serializeTaskPublic(task);
 }
 
@@ -289,9 +347,12 @@ export async function approveAndResumeBrowserTask(
       "This approval has already been used, expired, or does not match the active step.",
     );
   }
-  task.consumedApprovalIds = [...task.consumedApprovalIds, approvalId];
+  task.consumedApprovalIds = [...new Set([...task.consumedApprovalIds, approvalId])];
   task.pendingApproval = undefined;
-  await persistTask(task);
+  task.status = "running";
+  task.pauseRequested = false;
+  task.leaseOwner = undefined;
+  TASKS.set(task.taskId, task);
   return runBrowserTask({
     taskId: task.taskId,
     resumeTaskId: task.taskId,
@@ -311,7 +372,7 @@ export async function resumePausedBrowserTask(
 ) {
   const task = await getOwnedBrowserTaskAsync(userId, taskId);
   if (!task) throw new Problem(404, "Browser task not found.");
-  if (task.cancelRequested || task.status === "cancelled" || task.status === "completed") {
+  if (task.cancelRequested || isTerminalBrowserStatus(task.status)) {
     throw new Problem(409, `Cannot resume task in status "${task.status}".`);
   }
   if (task.status === "awaiting_approval") {
@@ -333,6 +394,7 @@ export function toBrowserCardPayload(task: BrowserTaskRecord): BrowserCardPayloa
     taskId: task.taskId,
     sessionId: task.sessionId,
     status: task.status,
+    outcomeKind: task.outcomeKind,
     goal: task.goal.slice(0, 200),
     currentUrl: task.currentUrl,
     currentTitle: task.currentTitle,
@@ -360,7 +422,8 @@ export function toBrowserCardPayload(task: BrowserTaskRecord): BrowserCardPayloa
       : undefined,
     intervention: task.intervention,
     durationMs: task.durationMs,
-    visionMode: getBrowserVisionCapability().mode,
+    // Honest capability reporting: only claim multimodal when actual vision inference succeeded.
+    visionMode: task.visionUsed ? "multimodal" : "dom-accessibility",
   };
 }
 
@@ -385,7 +448,14 @@ export type BrowserStepDecider = (input: {
  * Default step decider backed strictly by Qwen 3.8 27B (`complete`).
  * Zero extra AI providers or paid APIs.
  */
-function makeQwenDecider(userId: string): BrowserStepDecider {
+function makeQwenDecider(
+  userId: string,
+  telemetry: {
+    visionUsed: boolean;
+    visionFallbackReason?: string;
+    qwenCalls: number;
+  },
+): BrowserStepDecider {
   return async ({ goal, step, maxSteps, observation, checkpoints, lastError, signal }) => {
     const system = [
       "You are Orivelo Browser Planner powered by Qwen 3.8 27B.",
@@ -441,6 +511,7 @@ function makeQwenDecider(userId: string): BrowserStepDecider {
       ? `data:image/jpeg;base64,${observation!.screenshotBase64}`
       : undefined;
 
+    telemetry.qwenCalls += 1;
     let res: Awaited<ReturnType<typeof complete>>;
     try {
       res = await complete(messages, signal, () => {}, true, userId, undefined, {
@@ -448,8 +519,11 @@ function makeQwenDecider(userId: string): BrowserStepDecider {
         allowContinuation: false,
         ...(imageDataUrl ? { imageDataUrl } : {}),
       });
+      if (useVision) telemetry.visionUsed = true;
     } catch (err) {
       if (!useVision || signal.aborted) throw err;
+      telemetry.visionFallbackReason =
+        err instanceof Error ? err.message.slice(0, 120) : "multimodal_rejected";
       // Seamless text-only DOM + accessibility fallback if Workers AI rejects image payload.
       res = await complete(messages, signal, () => {}, true, userId, undefined, {
         taskCategory: "reasoning",
@@ -507,22 +581,54 @@ export async function runBrowserTask(
 }> {
   const startedAt = Date.now();
   const maxSteps = Math.max(1, Math.min(BROWSER_MAX_STEPS, opts.maxSteps ?? BROWSER_DEFAULT_MAX_STEPS));
-  const visionMode = getBrowserVisionCapability().mode;
   const controller = new AbortController();
   const signal = AbortSignal.any([opts.signal, controller.signal, AbortSignal.timeout(90_000)]);
+  const leaseOwner = `run-${crypto.randomUUID().slice(0, 12)}`;
+  const telemetry: { visionUsed: boolean; visionFallbackReason?: string; qwenCalls: number } = {
+    visionUsed: false,
+    qwenCalls: 0,
+  };
 
   let task: BrowserTaskRecord;
   if (opts.resumeTaskId) {
     const existing = await getOwnedBrowserTaskAsync(opts.userId, opts.resumeTaskId);
     if (!existing) throw new Problem(404, "Browser task checkpoint not found.");
+    if (existing.cancelRequested || isTerminalBrowserStatus(existing.status)) {
+      return buildResult(existing);
+    }
+    const lease = await claimBrowserTaskLease(opts.userId, existing.taskId, leaseOwner, 90);
+    if (lease.cancelRequested) {
+      existing.status = "cancelled";
+      existing.outcomeKind = "cancelled";
+      existing.summary = "Browser task was stopped.";
+      return buildResult(existing);
+    }
+    if (!lease.acquired) {
+      throw new Problem(
+        409,
+        lease.conflictReason === "lease_conflict"
+          ? "This browser task is already executing on another worker."
+          : `Cannot claim task lease (${lease.conflictReason ?? "unavailable"}).`,
+      );
+    }
     task = existing;
     task.status = "running";
+    task.outcomeKind = undefined;
     task.pauseRequested = false;
     task.cancelRequested = false;
     task.pendingApproval = undefined;
     task.intervention = undefined;
+    task.leaseOwner = leaseOwner;
+    if (typeof lease.fencingToken === "number") task.leaseFencingToken = lease.fencingToken;
+    if (typeof lease.checkpointRevision === "number") task.checkpointRevision = lease.checkpointRevision;
     task.abortController = controller;
+    TASKS.set(task.taskId, task);
   } else {
+    // Prevent cross-user taskId collision before touching TASKS.
+    const existingLocal = TASKS.get(opts.taskId);
+    if (existingLocal && existingLocal.userId !== opts.userId) {
+      throw new Problem(403, "Access denied to another user's browser task.");
+    }
     task = {
       taskId: opts.taskId,
       userId: opts.userId,
@@ -534,30 +640,34 @@ export async function runBrowserTask(
       maxSteps,
       checkpoints: [],
       evidence: [],
+      actionEvidence: [],
       seenSignatures: [],
       consumedApprovalIds: [],
       pauseRequested: false,
       cancelRequested: false,
       idempotencyKey: opts.taskId,
+      leaseOwner,
+      leaseFencingToken: 1,
+      checkpointRevision: 1,
       createdAt: startedAt,
       updatedAt: startedAt,
       durationMs: 0,
       abortController: controller,
     };
+    const created = await createBrowserTaskWithLease(toPersisted(task), leaseOwner, 90);
+    if (!created.created) {
+      if (created.conflictReason === "task_exists") {
+        throw new Problem(409, "A browser task with this ID already exists.");
+      }
+      throw new Problem(
+        503,
+        `Could not initialize leased browser task (${created.conflictReason ?? "persistence_error"}).`,
+      );
+    }
+    task.leaseFencingToken = created.fencingToken;
+    task.checkpointRevision = created.checkpointRevision;
     TASKS.set(task.taskId, task);
     pruneTasks();
-  }
-  await persistTask(task);
-
-  const leaseOwner = `run-${crypto.randomUUID().slice(0, 12)}`;
-  const lease = await claimBrowserTaskLease(opts.userId, task.taskId, leaseOwner, 90);
-  if (lease.cancelRequested) {
-    task.status = "cancelled";
-    task.summary = "Browser task was stopped.";
-    return buildResult(task);
-  }
-  if (!lease.acquired && lease.status === "running") {
-    throw new Problem(409, "This browser task is already executing on another worker.");
   }
 
   const emitProgress = (stage: string, actionLabel?: string, obs?: BrowserObservation) => {
@@ -597,7 +707,7 @@ export async function runBrowserTask(
           url: e.url,
           title: e.title || e.url,
         })),
-        visionMode,
+        visionMode: telemetry.visionUsed ? "multimodal" : "dom-accessibility",
       },
     });
   };
@@ -608,6 +718,7 @@ export async function runBrowserTask(
     const check = validateBrowserUrl(raw);
     if (!check.ok) {
       task.status = "failed";
+      task.outcomeKind = "failed";
       task.summary = `Blocked URL: ${check.reason}`;
       emitProgress("Blocked unsafe URL");
       throw new Problem(403, task.summary, { code: "ssrf_blocked" });
@@ -616,11 +727,41 @@ export async function runBrowserTask(
   }
 
   const execAction = opts.actionExecutor ?? executeBrowserAction;
-  const decider = opts.decider ?? makeQwenDecider(opts.userId);
+  const decider = opts.decider ?? makeQwenDecider(opts.userId, telemetry);
   let session: ManagedBrowserSession | null = null;
   let lastObservation: BrowserObservation | undefined;
   let lastError: string | undefined;
   let consecutiveNoProgress = 0;
+  let persistenceLost = false;
+  let needsRemotePoll = Boolean(opts.resumeTaskId);
+
+  const hasVerifiedEvidence = () =>
+    task.evidence.length > 0 || task.actionEvidence.some((a) => a.verified);
+
+  const persistOrStop = async () => {
+    const res = await persistTaskStrict(task);
+    if (!res.saved) {
+      if (res.cancelRequested) {
+        task.cancelRequested = true;
+        task.status = "cancelled";
+        task.outcomeKind = "cancelled";
+        task.summary = "Browser task stopped.";
+        throw new LeaseOrPersistenceError("cancelled", "Browser task cancelled.");
+      }
+      if (res.pauseRequested && task.status === "running") {
+        task.pauseRequested = true;
+        task.status = "paused";
+        task.outcomeKind = "paused";
+        task.summary = "Browser task paused at checkpoint.";
+        throw new LeaseOrPersistenceError("pause_requested", "Browser task paused.");
+      }
+      persistenceLost = true;
+      throw new LeaseOrPersistenceError(
+        res.conflictReason ?? "persistence_error",
+      );
+    }
+    needsRemotePoll = false;
+  };
 
   try {
     emitProgress("Launching cloud browser session");
@@ -639,8 +780,8 @@ export async function runBrowserTask(
     task.sessionId = session.sessionId;
     task.cfSessionId = session.cfSessionId;
 
-    // Helper to record verified evidence and checkpoint.
-    const recordStepResult = (
+    // Helper to record verified page & action evidence and persist STRICTLY before continuing.
+    const recordStepResult = async (
       action: BrowserAction,
       res: Awaited<ReturnType<typeof executeBrowserAction>>,
     ) => {
@@ -665,6 +806,25 @@ export async function runBrowserTask(
           else task.evidence.push(entry);
         }
       }
+      // Record real, verified action evidence (never fabricated).
+      if (res.verified && res.status === "ok") {
+        task.actionEvidence.push({
+          step: task.step,
+          type: action.type,
+          url: res.afterUrl,
+          verified: true,
+          stateChanged: res.stateChanged,
+          detail: stripPromptNoise(res.message, 160),
+          strategyUsed: res.strategyUsed,
+          bytes:
+            action.type === "screenshot"
+              ? res.observation?.screenshotBytes
+              : res.extracted
+                ? res.extracted.length
+                : undefined,
+          timestamp: Date.now(),
+        });
+      }
       task.checkpoints.push({
         step: task.step,
         url: res.afterUrl,
@@ -675,7 +835,7 @@ export async function runBrowserTask(
         stateChanged: res.stateChanged,
         timestamp: Date.now(),
       });
-      void persistTask(task);
+      await persistOrStop();
     };
 
     // Fast path: if an approved action is being resumed, execute it first.
@@ -688,9 +848,10 @@ export async function runBrowserTask(
         captureScreenshot: Boolean(opts.wantsScreenshot),
         lastObservation,
       });
-      recordStepResult(opts.approvedAction, res);
+      await recordStepResult(opts.approvedAction, res);
       if (res.status === "user_intervention_required" && res.intervention) {
         task.status = "awaiting_user";
+        task.outcomeKind = "awaiting_user";
         task.intervention = res.intervention;
         task.summary = res.intervention.message;
         emitProgress("Paused for user verification", undefined, res.observation);
@@ -709,17 +870,19 @@ export async function runBrowserTask(
         signal,
         captureScreenshot: Boolean(opts.wantsScreenshot),
       });
-      recordStepResult(navAction, res);
+      await recordStepResult(navAction, res);
       task.seenSignatures.push(browserActionSignature(navAction, validStartUrls[0]));
 
       if (res.status === "blocked_ssrf") {
         task.status = "failed";
+        task.outcomeKind = "failed";
         task.summary = res.message;
         emitProgress("Blocked unsafe destination");
         return buildResult(task);
       }
       if (res.status === "user_intervention_required" && res.intervention) {
         task.status = "awaiting_user";
+        task.outcomeKind = "awaiting_user";
         task.intervention = res.intervention;
         task.summary = res.intervention.message;
         emitProgress("Paused for user verification", undefined, res.observation);
@@ -730,22 +893,25 @@ export async function runBrowserTask(
 
     // Sequential autonomous loop: Observe → Select action → Execute → Verify
     while (task.step < task.maxSteps) {
-      // Check persisted cancel/pause flags so controls work across Worker isolates.
-      if (task.step > 0) {
+      // Only poll remote DB when we haven't just performed an authoritative fenced write.
+      if (needsRemotePoll) {
         const remote = await loadBrowserTask(opts.userId, task.taskId).catch(() => null);
         if (remote) {
           if (remote.cancelRequested) task.cancelRequested = true;
           if (remote.pauseRequested) task.pauseRequested = true;
         }
+        needsRemotePoll = false;
       }
       if (signal.aborted || task.cancelRequested) {
         task.status = "cancelled";
+        task.outcomeKind = "cancelled";
         task.summary = "Browser task stopped.";
         emitProgress("Browser task stopped", undefined, lastObservation);
         break;
       }
       if (task.pauseRequested) {
         task.status = "paused";
+        task.outcomeKind = "paused";
         task.summary = "Browser task paused at checkpoint.";
         emitProgress("Browser task paused", undefined, lastObservation);
         break;
@@ -766,13 +932,15 @@ export async function runBrowserTask(
       } catch (err) {
         if (signal.aborted || task.cancelRequested) {
           task.status = "cancelled";
+          task.outcomeKind = "cancelled";
           task.summary = "Browser task stopped.";
           break;
         }
-        // If we already gathered verified evidence, complete honestly with what we observed.
-        if (task.evidence.length > 0) {
-          task.status = "completed";
-          task.summary = buildEvidenceFallbackSummary(task.evidence);
+        // Distinguish partial completion when real actions succeeded before planner error.
+        if (hasVerifiedEvidence()) {
+          task.status = "partially_completed";
+          task.outcomeKind = "partially_completed";
+          task.summary = buildEvidenceFallbackSummary(task, true);
           break;
         }
         throw err;
@@ -784,14 +952,15 @@ export async function runBrowserTask(
       }
 
       if (decision.done) {
-        if (!task.evidence.length) {
+        if (!hasVerifiedEvidence()) {
           lastError =
-            "Cannot complete without verified browser evidence. Navigate or extract page content first.";
+            "Cannot complete without verified browser evidence. Navigate, interact, or extract page content first.";
           consecutiveNoProgress += 1;
           if (consecutiveNoProgress >= 2) {
             task.status = "failed";
+            task.outcomeKind = "failed";
             task.summary =
-              "Stopped without claiming success because no verified page evidence was observed.";
+              "Stopped without claiming success because no verified browser evidence was observed.";
             break;
           }
           continue;
@@ -805,11 +974,22 @@ export async function runBrowserTask(
           );
           if (cap.observation?.screenshotBase64) {
             task.latestScreenshot = cap.observation.screenshotBase64;
+            task.actionEvidence.push({
+              step: task.step + 1,
+              type: "screenshot",
+              url: cap.afterUrl,
+              verified: true,
+              stateChanged: false,
+              detail: stripPromptNoise(cap.message, 160),
+              bytes: cap.observation.screenshotBytes,
+              timestamp: Date.now(),
+            });
           }
         }
         task.status = "completed";
+        task.outcomeKind = "completed";
         task.summary = stripPromptNoise(
-          decision.summary || buildEvidenceFallbackSummary(task.evidence),
+          decision.summary || buildEvidenceFallbackSummary(task, false),
           1600,
         );
         emitProgress("Verified completion", undefined, lastObservation);
@@ -820,9 +1000,10 @@ export async function runBrowserTask(
         lastError = "Missing action in planner response. Provide one valid action or done=true.";
         consecutiveNoProgress += 1;
         if (consecutiveNoProgress >= 2) {
-          task.status = task.evidence.length ? "completed" : "failed";
-          task.summary = task.evidence.length
-            ? buildEvidenceFallbackSummary(task.evidence)
+          task.status = hasVerifiedEvidence() ? "partially_completed" : "failed";
+          task.outcomeKind = task.status;
+          task.summary = hasVerifiedEvidence()
+            ? buildEvidenceFallbackSummary(task, true)
             : "Planner could not choose a valid next browser action.";
           break;
         }
@@ -837,9 +1018,10 @@ export async function runBrowserTask(
         lastError = `Duplicate action blocked (${describeBrowserAction(decision.action)}). Choose a different step or finish with verified evidence.`;
         consecutiveNoProgress += 1;
         if (consecutiveNoProgress >= 2) {
-          task.status = task.evidence.length ? "completed" : "failed";
-          task.summary = task.evidence.length
-            ? buildEvidenceFallbackSummary(task.evidence)
+          task.status = hasVerifiedEvidence() ? "partially_completed" : "failed";
+          task.outcomeKind = task.status;
+          task.summary = hasVerifiedEvidence()
+            ? buildEvidenceFallbackSummary(task, true)
             : "Stopped to prevent an infinite loop of repeated browser actions.";
           emitProgress("Stopped duplicate loop", undefined, lastObservation);
           break;
@@ -860,16 +1042,19 @@ export async function runBrowserTask(
 
       if (res.status === "approval_required" && res.pendingApproval) {
         task.status = "awaiting_approval";
+        task.outcomeKind = "awaiting_approval";
         task.pendingApproval = res.pendingApproval;
         task.summary = res.pendingApproval.reason;
+        await persistOrStop();
         emitProgress("Waiting for user approval", label, lastObservation);
         break;
       }
 
-      recordStepResult(decision.action, res);
+      await recordStepResult(decision.action, res);
 
       if (res.status === "user_intervention_required" && res.intervention) {
         task.status = "awaiting_user";
+        task.outcomeKind = "awaiting_user";
         task.intervention = res.intervention;
         task.summary = res.intervention.message;
         emitProgress("Paused for user verification", label, res.observation);
@@ -882,7 +1067,12 @@ export async function runBrowserTask(
       } else if (res.status === "stale_element" || res.status === "timeout" || res.status === "error") {
         lastError = res.message;
         consecutiveNoProgress += 1;
-      } else if (!res.stateChanged && decision.action.type !== "extract" && decision.action.type !== "screenshot") {
+      } else if (
+        !res.stateChanged &&
+        decision.action.type !== "extract" &&
+        decision.action.type !== "screenshot" &&
+        decision.action.type !== "observe"
+      ) {
         consecutiveNoProgress += 1;
         lastError = "Previous action produced no page state change.";
       } else {
@@ -892,31 +1082,63 @@ export async function runBrowserTask(
       emitProgress(res.message, label, res.observation);
 
       if (consecutiveNoProgress >= 3) {
-        task.status = task.evidence.length ? "completed" : "failed";
-        task.summary = task.evidence.length
-          ? buildEvidenceFallbackSummary(task.evidence)
+        task.status = hasVerifiedEvidence() ? "partially_completed" : "failed";
+        task.outcomeKind = task.status;
+        task.summary = hasVerifiedEvidence()
+          ? buildEvidenceFallbackSummary(task, true)
           : `Stopped after repeated unrecoverable browser steps: ${lastError ?? "no progress"}.`;
         break;
       }
     }
 
     if (task.status === "running") {
-      task.status = task.evidence.length ? "completed" : "failed";
-      task.summary = task.evidence.length
-        ? buildEvidenceFallbackSummary(task.evidence)
+      task.status = hasVerifiedEvidence() ? "partially_completed" : "failed";
+      task.outcomeKind = task.status;
+      task.summary = hasVerifiedEvidence()
+        ? buildEvidenceFallbackSummary(task, true)
         : "Reached step limit before gathering verified evidence.";
       emitProgress("Finished browser task", undefined, lastObservation);
     }
 
+    task.visionUsed = telemetry.visionUsed;
+    task.visionFallbackReason = telemetry.visionFallbackReason;
+    task.qwenCalls = telemetry.qwenCalls;
     return buildResult(task);
   } catch (err) {
+    if (err instanceof LeaseOrPersistenceError) {
+      if (err.reason === "cancelled") {
+        task.status = "cancelled";
+        task.outcomeKind = "cancelled";
+        task.summary = "Browser task stopped.";
+        emitProgress("Browser task stopped", undefined, lastObservation);
+        return buildResult(task);
+      }
+      if (err.reason === "pause_requested") {
+        task.status = "paused";
+        task.outcomeKind = "paused";
+        task.summary = "Browser task paused at checkpoint.";
+        emitProgress("Browser task paused", undefined, lastObservation);
+        return buildResult(task);
+      }
+      // Lease conflict or persistence failure MUST stop browser actions immediately.
+      task.status = "failed";
+      task.outcomeKind = "failed";
+      task.summary = err.message;
+      emitProgress(task.summary, undefined, lastObservation);
+      throw new Problem(
+        err.reason === "persistence_error" ? 503 : 409,
+        err.message,
+      );
+    }
     if (signal.aborted || task.cancelRequested) {
       task.status = "cancelled";
+      task.outcomeKind = "cancelled";
       task.summary = "Browser task stopped.";
       emitProgress("Browser task stopped", undefined, lastObservation);
       return buildResult(task);
     }
     task.status = "failed";
+    task.outcomeKind = "failed";
     task.summary = err instanceof Problem ? err.message : "Browser task failed unexpectedly.";
     emitProgress(task.summary, undefined, lastObservation);
     throw err;
@@ -924,6 +1146,9 @@ export async function runBrowserTask(
     task.abortController = undefined;
     task.durationMs = Date.now() - task.createdAt;
     task.updatedAt = Date.now();
+    task.visionUsed = telemetry.visionUsed;
+    task.visionFallbackReason = telemetry.visionFallbackReason;
+    task.qwenCalls = telemetry.qwenCalls;
     const shouldKeep =
       opts.keepSessionAliveOnPause !== false &&
       (task.status === "paused" ||
@@ -931,7 +1156,10 @@ export async function runBrowserTask(
         task.status === "awaiting_user");
     const shouldClose =
       opts.closeSessionOnFinish !== false && !shouldKeep && Boolean(session);
-    await persistTask(task);
+    // Only persist in finally if we still hold a valid lease (never overwrite a conflicted worker's state).
+    if (!persistenceLost && task.leaseOwner) {
+      await persistTaskStrict(task).catch(() => {});
+    }
     if (shouldKeep && session) {
       await disconnectBrowserSession(opts.userId, session.sessionId).catch(() => {});
     } else if (shouldClose && session) {
@@ -940,10 +1168,20 @@ export async function runBrowserTask(
   }
 }
 
-function buildEvidenceFallbackSummary(evidence: BrowserSourceEvidence[]): string {
-  const first = evidence[0];
-  if (!first) return "No verified page content was captured.";
-  return `Verified content from ${first.title}: ${first.excerpt.slice(0, 420)}`;
+function buildEvidenceFallbackSummary(task: BrowserTaskRecord, partial: boolean): string {
+  const prefix = partial ? "Partially completed. " : "";
+  const first = task.evidence[0];
+  if (first) {
+    return `${prefix}Verified content from ${first.title}: ${first.excerpt.slice(0, 420)}`;
+  }
+  const verifiedActions = task.actionEvidence.filter((a) => a.verified);
+  if (verifiedActions.length > 0) {
+    return `${prefix}Verified ${verifiedActions.length} browser action(s): ${verifiedActions
+      .slice(-3)
+      .map((a) => a.detail)
+      .join("; ")}.`;
+  }
+  return "No verified page content was captured.";
 }
 
 function buildResult(task: BrowserTaskRecord) {
