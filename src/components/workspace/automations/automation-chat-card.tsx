@@ -34,8 +34,12 @@ interface AutomationCardPayload {
     | "run_completed"
     | "awaiting_confirmation"
     | "confirm_delete"
+    | "suggestion"
+    | "dismissed"
     | "error";
   id?: string;
+  fingerprint?: string;
+  reason?: string;
   runId?: string | null;
   name: string;
   templateId?: string | null;
@@ -62,11 +66,36 @@ const STATE_PILL: Record<string, string> = {
   paused: "pill-warning",
   awaiting_confirmation: "pill-warning",
   confirm_delete: "pill-danger",
+  suggestion: "pill",
+  dismissed: "pill",
   cancelled: "pill-warning",
   deleted: "pill",
   error: "pill-danger",
   list: "pill",
 };
+
+function isSuggestionHidden(
+  fingerprint?: string,
+  userId?: string,
+): boolean {
+  if (typeof localStorage === "undefined") return false;
+  try {
+    const disabledKey = userId
+      ? `orivelo:auto-suggestions-disabled:${userId}`
+      : "orivelo:auto-suggestions-disabled";
+    if (localStorage.getItem(disabledKey) === "1") return true;
+    if (fingerprint) {
+      const raw = localStorage.getItem("orivelo:dismissed-suggestions");
+      const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+      if (typeof map[fingerprint] === "number" && map[fingerprint] > Date.now()) {
+        return true;
+      }
+    }
+  } catch {
+    /* Ignore storage restrictions */
+  }
+  return false;
+}
 
 export function AutomationChatCard({
   rawJson,
@@ -77,32 +106,76 @@ export function AutomationChatCard({
   userId?: string;
   onOpenAutomations?: () => void;
 }) {
+  const parsedData = (() => {
+    try {
+      return JSON.parse(rawJson) as AutomationCardPayload;
+    } catch {
+      return null;
+    }
+  })();
+
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [overrideState, setOverrideState] = useState<AutomationCardPayload["state"] | null>(null);
   const [overrideId, setOverrideId] = useState<string | null>(null);
   const [overrideStatus, setOverrideStatus] = useState<string | null>(null);
+  const [suggestionHidden] = useState(() =>
+    parsedData?.state === "suggestion"
+      ? isSuggestionHidden(parsedData.fingerprint, userId)
+      : false,
+  );
 
-  let data: AutomationCardPayload | null = null;
-  try {
-    data = JSON.parse(rawJson) as AutomationCardPayload;
-  } catch {
-    return null;
-  }
+  const data = parsedData;
   if (!data || !data.name) return null;
 
   const activeId = overrideId ?? data.id ?? null;
   const activeState = overrideState ?? data.state;
+
+  if (activeState === "dismissed" || (activeState === "suggestion" && suggestionHidden)) {
+    return null;
+  }
+
   const displayStatus =
     overrideStatus ??
     (activeState === "awaiting_confirmation"
       ? "needs confirmation"
-      : activeState === "confirm_delete"
-        ? "confirm delete"
-        : activeState === "list"
-          ? `${data.items?.length ?? 0} shown`
-          : data.status ?? activeState.replace(/_/g, " "));
+      : activeState === "suggestion"
+        ? "optional"
+        : activeState === "confirm_delete"
+          ? "confirm delete"
+          : activeState === "list"
+            ? `${data.items?.length ?? 0} shown`
+            : data.status ?? activeState.replace(/_/g, " "));
+
+  function handleDismissSuggestion() {
+    if (data?.fingerprint && typeof localStorage !== "undefined") {
+      try {
+        const raw = localStorage.getItem("orivelo:dismissed-suggestions");
+        const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+        map[data.fingerprint] = Date.now() + 7 * 86_400_000;
+        const pruned = Object.entries(map)
+          .filter(([, until]) => until > Date.now())
+          .slice(-100);
+        localStorage.setItem("orivelo:dismissed-suggestions", JSON.stringify(Object.fromEntries(pruned)));
+      } catch {
+        /* Ignore */
+      }
+    }
+    setOverrideState("dismissed");
+  }
+
+  function handleDisableAllSuggestions() {
+    if (typeof localStorage !== "undefined") {
+      try {
+        const disabledKey = userId ? `orivelo:auto-suggestions-disabled:${userId}` : "orivelo:auto-suggestions-disabled";
+        localStorage.setItem(disabledKey, "1");
+      } catch {
+        /* Ignore */
+      }
+    }
+    setOverrideState("dismissed");
+  }
 
   async function handleConfirmCreate() {
     if (!userId || !data?.draft) return;
@@ -237,6 +310,10 @@ export function AutomationChatCard({
         <pre className="auto-chat-summary">{data.outputSummary.slice(0, 500)}</pre>
       )}
 
+      {activeState === "suggestion" && data.reason && (
+        <div className="auto-chat-card-detail">{data.reason}</div>
+      )}
+
       {activeState === "awaiting_confirmation" && (
         <div className="auto-chat-card-notes">
           {Boolean(data.ambiguousFields?.length) && (
@@ -273,6 +350,34 @@ export function AutomationChatCard({
       )}
 
       <div className="auto-chat-card-actions">
+        {activeState === "suggestion" && data.draft && userId && (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy}
+              onClick={() => void handleConfirmCreate()}
+            >
+              {busy ? "Enabling…" : "Enable automation"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={handleDismissSuggestion}
+            >
+              Dismiss
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={handleDisableAllSuggestions}
+            >
+              Don&apos;t suggest
+            </button>
+          </>
+        )}
         {activeState === "awaiting_confirmation" && data.draft && userId && (
           <button
             type="button"

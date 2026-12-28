@@ -83,6 +83,8 @@ export const scheduleConfigSchema = z.object({
     .enum(["manual", "once", "interval", "daily", "weekly", "cron"])
     .default("daily"),
   runAt: z.string().datetime().optional(),
+  startAt: z.string().datetime().optional(),
+  endAt: z.string().datetime().optional(),
   intervalMinutes: z.number().int().min(5).max(10080).optional(),
   hour: z.number().int().min(0).max(23).optional(),
   minute: z.number().int().min(0).max(59).optional(),
@@ -91,6 +93,19 @@ export const scheduleConfigSchema = z.object({
   missedPolicy: z.enum(["skip", "run_once"]).default("run_once"),
 });
 export type ScheduleConfig = z.infer<typeof scheduleConfigSchema>;
+
+const scheduleConfigPatchSchema = z.object({
+  frequency: z.enum(["manual", "once", "interval", "daily", "weekly", "cron"]).optional(),
+  runAt: z.string().datetime().optional(),
+  startAt: z.string().datetime().optional(),
+  endAt: z.string().datetime().optional(),
+  intervalMinutes: z.number().int().min(5).max(10080).optional(),
+  hour: z.number().int().min(0).max(23).optional(),
+  minute: z.number().int().min(0).max(59).optional(),
+  daysOfWeek: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+  cron: z.string().trim().min(9).max(80).optional(),
+  missedPolicy: z.enum(["skip", "run_once"]).optional(),
+});
 
 export const eventConditionsSchema = z.object({
   url: z.string().url().max(500).optional(),
@@ -147,8 +162,22 @@ export const notificationsSchema = z.object({
   onCondition: z.boolean().default(true),
   inApp: z.boolean().default(true),
   inChat: z.boolean().default(true),
+  quietHoursStart: z.number().int().min(0).max(23).optional(),
+  quietHoursEnd: z.number().int().min(0).max(23).optional(),
+  dedupeMinutes: z.number().int().min(0).max(1440).optional(),
 });
 export type AutomationNotifications = z.infer<typeof notificationsSchema>;
+
+const notificationsPatchSchema = z.object({
+  onSuccess: z.boolean().optional(),
+  onFailure: z.boolean().optional(),
+  onCondition: z.boolean().optional(),
+  inApp: z.boolean().optional(),
+  inChat: z.boolean().optional(),
+  quietHoursStart: z.number().int().min(0).max(23).optional(),
+  quietHoursEnd: z.number().int().min(0).max(23).optional(),
+  dedupeMinutes: z.number().int().min(0).max(1440).optional(),
+});
 
 export const hooksSchema = z.object({
   before: z
@@ -223,7 +252,89 @@ export const automationCreateSchema = z.object({
 });
 export type AutomationCreateInput = z.infer<typeof automationCreateSchema>;
 
-export const automationUpdateSchema = automationCreateSchema.partial();
+// Default-free partial update schema so Zod v4 NEVER overwrites omitted fields
+// with defaults during pause, resume, rename, token rotation, or partial edits.
+export const automationUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+  instructions: z.string().trim().min(1).max(6000).optional(),
+  templateId: z.enum(AUTOMATION_TEMPLATE_IDS).nullable().optional(),
+  status: z.enum(AUTOMATION_STATUSES).optional(),
+  triggerType: z.enum(AUTOMATION_TRIGGER_TYPES).optional(),
+  scheduleConfig: scheduleConfigPatchSchema.optional(),
+  timezone: z.string().trim().min(1).max(80).optional(),
+  eventConditions: z
+    .object({
+      url: z.string().url().max(500).optional(),
+      method: z.enum(["GET", "HEAD"]).optional(),
+      expectedStatus: z.number().int().min(100).max(599).optional(),
+      maxLatencyMs: z.number().int().min(100).max(15000).optional(),
+      bodyContains: z.string().max(200).optional(),
+      jsonPathEquals: z
+        .object({
+          path: z.string().trim().min(1).max(120),
+          value: z.string().max(200),
+        })
+        .optional(),
+      eventType: z.string().trim().max(80).optional(),
+      notifyOn: z.enum(["always", "on_failure", "on_change"]).optional(),
+      metricThreshold: z
+        .object({
+          metric: z.enum(["failure_count", "consecutive_failures", "latency_ms", "daily_runs"]),
+          op: z.enum(["gt", "gte", "lt", "lte", "eq"]),
+          value: z.number().finite(),
+        })
+        .optional(),
+    })
+    .optional(),
+  capabilities: z.array(z.enum(AUTOMATION_CAPABILITIES)).max(12).optional(),
+  requiredTools: z.array(z.enum(AUTOMATION_TOOLS)).max(12).optional(),
+  targetRef: targetRefSchema.partial().optional(),
+  permissions: z
+    .object({
+      allowNetworkRead: z.boolean().optional(),
+      allowAiInference: z.boolean().optional(),
+      allowRepoRead: z.boolean().optional(),
+      allowRepoWrite: z.boolean().optional(),
+      allowDestructive: z.boolean().optional(),
+      allowMerge: z.boolean().optional(),
+      allowDeploy: z.boolean().optional(),
+      requireApprovalForWrites: z.boolean().optional(),
+    })
+    .optional(),
+  notifications: notificationsPatchSchema.optional(),
+  hooks: z
+    .object({
+      before: z
+        .object({
+          enabled: z.boolean().optional(),
+          checkQuota: z.boolean().optional(),
+          checkKillSwitch: z.boolean().optional(),
+          note: z.string().max(240).optional(),
+        })
+        .optional(),
+      after: z
+        .object({
+          enabled: z.boolean().optional(),
+          notifyOnResult: z.boolean().optional(),
+          verifyOutput: z.boolean().optional(),
+          note: z.string().max(240).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+  budget: z
+    .object({
+      maxRunsPerDay: z.number().int().min(1).max(144).optional(),
+      maxNeuronsPerRun: z.number().int().min(0).max(4000).optional(),
+      maxRetries: z.number().int().min(0).max(4).optional(),
+      timeoutSeconds: z.number().int().min(10).max(120).optional(),
+      maxRepairLoops: z.number().int().min(0).max(3).optional(),
+      maxHookDepth: z.number().int().min(1).max(3).optional(),
+    })
+    .optional(),
+  conversationId: z.string().min(1).max(128).nullable().optional(),
+});
 export type AutomationUpdateInput = z.infer<typeof automationUpdateSchema>;
 
 export interface AutomationTemplate {
@@ -700,6 +811,8 @@ function getLocalParts(date: Date, timeZone: string): LocalParts {
 
 /**
  * Converts a local calendar timestamp in `timeZone` to the corresponding UTC Date.
+ * Uses a two-pass offset convergence so DST spring-forward / fall-back boundaries
+ * never drift by 1 hour.
  */
 function zonedPartsToUtc(
   year: number,
@@ -709,19 +822,47 @@ function zonedPartsToUtc(
   minute: number,
   timeZone: string,
 ): Date {
-  const guess = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-  const actual = getLocalParts(new Date(guess), timeZone);
-  const actualAsUtc = Date.UTC(
-    actual.year,
-    actual.month - 1,
-    actual.day,
-    actual.hour,
-    actual.minute,
-    actual.second,
-    0,
-  );
-  const offsetMs = actualAsUtc - guess;
-  return new Date(guess - offsetMs);
+  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const pass = (utcMs: number) => {
+    const actual = getLocalParts(new Date(utcMs), timeZone);
+    const actualAsUtc = Date.UTC(
+      actual.year,
+      actual.month - 1,
+      actual.day,
+      actual.hour,
+      actual.minute,
+      actual.second,
+      0,
+    );
+    return targetAsUtc - (actualAsUtc - utcMs);
+  };
+  const first = pass(targetAsUtc);
+  const second = pass(first);
+  return new Date(second);
+}
+
+/**
+ * Checks whether `now` falls inside an automation's configured local quiet hours.
+ */
+export function isWithinQuietHours(
+  now: Date,
+  timeZone: string,
+  quietHoursStart?: number,
+  quietHoursEnd?: number,
+): boolean {
+  if (
+    typeof quietHoursStart !== "number" ||
+    typeof quietHoursEnd !== "number" ||
+    quietHoursStart === quietHoursEnd
+  ) {
+    return false;
+  }
+  const hour = getLocalParts(now, resolveTimezone(timeZone)).hour;
+  if (quietHoursStart < quietHoursEnd) {
+    return hour >= quietHoursStart && hour < quietHoursEnd;
+  }
+  // Overnight range, e.g., 22 -> 7
+  return hour >= quietHoursStart || hour < quietHoursEnd;
 }
 
 function parseCronField(field: string, min: number, max: number): Set<number> | null {
@@ -801,6 +942,19 @@ export function computeNextRunAt(
 ): Date | null {
   if (triggerType === "manual" || triggerType === "webhook") return null;
   const tz = resolveTimezone(rawTimezone);
+  const startBound = config.startAt ? new Date(config.startAt) : null;
+  const endBound = config.endAt ? new Date(config.endAt) : null;
+  const effectiveFrom =
+    startBound && Number.isFinite(startBound.getTime()) && startBound.getTime() > from.getTime()
+      ? new Date(startBound.getTime() - 1000)
+      : from;
+  const clampEnd = (candidate: Date | null): Date | null => {
+    if (!candidate) return null;
+    if (endBound && Number.isFinite(endBound.getTime()) && candidate.getTime() > endBound.getTime()) {
+      return null;
+    }
+    return candidate;
+  };
   const freq = config.frequency;
 
   if (triggerType === "once" || freq === "once") {
@@ -808,28 +962,30 @@ export function computeNextRunAt(
     const target = new Date(config.runAt);
     if (!Number.isFinite(target.getTime())) return null;
     if (target.getTime() <= from.getTime()) {
-      return config.missedPolicy === "run_once" ? new Date(from.getTime() + 1000) : null;
+      return clampEnd(
+        config.missedPolicy === "run_once" ? new Date(from.getTime() + 1000) : null,
+      );
     }
-    return target;
+    return clampEnd(target);
   }
 
   if (freq === "manual") return null;
 
   if (freq === "interval") {
     const mins = Math.max(5, Math.min(10080, config.intervalMinutes ?? 60));
-    return new Date(from.getTime() + mins * 60_000);
+    return clampEnd(new Date(effectiveFrom.getTime() + mins * 60_000));
   }
 
   if (freq === "daily") {
     const targetHour = config.hour ?? 9;
     const targetMinute = config.minute ?? 0;
-    const local = getLocalParts(from, tz);
+    const local = getLocalParts(effectiveFrom, tz);
     let candidate = zonedPartsToUtc(local.year, local.month, local.day, targetHour, targetMinute, tz);
-    if (candidate.getTime() <= from.getTime()) {
+    if (candidate.getTime() <= effectiveFrom.getTime()) {
       const tomorrow = zonedPartsToUtc(local.year, local.month, local.day + 1, targetHour, targetMinute, tz);
       candidate = tomorrow;
     }
-    return candidate;
+    return clampEnd(candidate);
   }
 
   if (freq === "weekly") {
@@ -838,7 +994,7 @@ export function computeNextRunAt(
     const allowedDays = new Set(
       config.daysOfWeek?.length ? config.daysOfWeek : [1],
     );
-    const local = getLocalParts(from, tz);
+    const local = getLocalParts(effectiveFrom, tz);
     for (let offset = 0; offset <= 7; offset++) {
       const candidate = zonedPartsToUtc(
         local.year,
@@ -848,9 +1004,9 @@ export function computeNextRunAt(
         targetMinute,
         tz,
       );
-      if (candidate.getTime() <= from.getTime()) continue;
+      if (candidate.getTime() <= effectiveFrom.getTime()) continue;
       const candLocal = getLocalParts(candidate, tz);
-      if (allowedDays.has(candLocal.weekday)) return candidate;
+      if (allowedDays.has(candLocal.weekday)) return clampEnd(candidate);
     }
     return null;
   }
@@ -858,11 +1014,11 @@ export function computeNextRunAt(
   if (freq === "cron" && config.cron) {
     const parsed = validateCronExpression(config.cron);
     if (!parsed.valid) return null;
-    const cursor = new Date(from.getTime());
+    const cursor = new Date(effectiveFrom.getTime());
     cursor.setUTCSeconds(0, 0);
     cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
     // Bound search to 366 days * 24 * 60 minutes using smart skips.
-    const limit = from.getTime() + 366 * 86_400_000;
+    const limit = effectiveFrom.getTime() + 366 * 86_400_000;
     while (cursor.getTime() <= limit) {
       const lp = getLocalParts(cursor, tz);
       if (!parsed.months!.has(lp.month)) {
@@ -883,7 +1039,7 @@ export function computeNextRunAt(
         cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
         continue;
       }
-      return new Date(cursor.getTime());
+      return clampEnd(new Date(cursor.getTime()));
     }
     return null;
   }
@@ -944,16 +1100,55 @@ export interface ParsedAutomationDraft {
 }
 
 const CREATE_AUTOMATION_INTENT_RE =
-  /\b(?:automate|create\s+(?:an?\s+)?automation|set\s*up\s+(?:an?\s+)?(?:automation|monitor|reminder|alert|check|report|digest)|schedule\s+(?:an?\s+)?(?:task|check|report|reminder|research|review|audit|run)|remind\s+me|monitor\s+(?:my\s+)?(?:website|site|url|api|endpoint)|check\s+(?:my\s+)?(?:website|site|url|api|endpoint)\s+every|every\s+(?:\d+\s*(?:min(?:ute)?s?|hrs?|hours?)|day|morning|evening|night|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.{0,80}\b(?:check|monitor|notify|alert|remind|research|report|summarize|review|audit|scan|test|fix))\b/i;
+  /\b(?:automate|create\s+(?:an?\s+)?automation|set\s*up\s+(?:an?\s+)?(?:automation|monitor|reminder|alert|check|report|digest)|schedule\s+(?:an?\s+)?(?:task|check|report|reminder|research|review|audit|run)|remind\s+me\s+(?!what\b|how\b|why\b|who\b|where\b|when\b|which\b)|monitor\s+(?:my\s+)?(?:website|site|url|api|endpoint|https?:\/\/)|check\s+(?:my\s+)?(?:website|site|url|api|endpoint|https?:\/\/)\s+every|every\s+(?:\d+\s*(?:min(?:ute)?s?|hrs?|hours?)|day|morning|afternoon|evening|night|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.{0,80}\b(?:check|monitor|notify|alert|remind|research|report|summarize|review|audit|scan|test|fix))\b/i;
+
+const MULTILINGUAL_CREATE_INTENT_RE =
+  /(?:याद\s*दिला(?:\s*(?:देना|दो|दीजिए|ओ|ना|एं|इए))|रिमाइंडर\s*(?:सेट|लगा)|हर\s*(?:दिन|सुबह|शाम|रात|घंटे|\d+\s*(?:मिनट|घंट))|वेबसाइट.{0,30}(?:मॉनिटर|चेक)|yaad\s+dila(?:o|na|dena|do|\s+dena|\s+do|\s+dijiye)|reminder\s+(?:set|laga)|har\s+(?:din|roz|subah|shaam|raat|ghante|\d+\s*(?:min|minute|ghante))|યાદ\s*(?:અપાવજો|કરાવજો)|રિમાઇન્ડર|દર\s*(?:\d+\s*(?:મિનિટે|કલાકે)|રોજ|સવારે|સાંજે)|recuérdame|recordatorio|rappelle[- ]moi|erinnere\s+mich|ذكرني|تذكير)/i;
+
+const FALSE_POSITIVE_GUARD_RE =
+  /^(?:how|what|why|when|where|who|which|can\s+you\s+explain|explain|help\s+me\s+understand|define|describe|tell\s+me\s+about|what\s+if|suppose|in\s+theory)\b|\b(?:yesterday|last\s+week|last\s+month|ago\s+i|i\s+already\s+scheduled)\b/i;
 
 export function isAutomationCreationPrompt(prompt: string): boolean {
   const clean = prompt.trim();
   if (clean.length < 10 || clean.length > 1500) return false;
-  // Avoid hijacking meta questions like "how do I create an automation?"
-  if (/^(?:how|what|why|when|can\s+you\s+explain|explain|help\s+me\s+understand)\b/i.test(clean)) {
+  if (FALSE_POSITIVE_GUARD_RE.test(clean)) return false;
+  // Avoid triggering on coding/concept questions that happen to mention "monitor" or "remind"
+  if (/\?\s*$/.test(clean) && !/\b(?:can\s+you|could\s+you|please|will\s+you)\s+(?:set\s*up|create|schedule|remind|monitor)\b/i.test(clean) && !MULTILINGUAL_CREATE_INTENT_RE.test(clean)) {
     return false;
   }
-  return CREATE_AUTOMATION_INTENT_RE.test(clean);
+  return CREATE_AUTOMATION_INTENT_RE.test(clean) || MULTILINGUAL_CREATE_INTENT_RE.test(clean);
+}
+
+/**
+ * Parses explicit natural one-time date/time phrases (e.g., "in 30 minutes",
+ * "tomorrow at 9am", "kal subah 9 baje", "today at 6pm") in `timeZone`.
+ */
+function parseOneTimeSchedule(
+  text: string,
+  tz: string,
+  now = new Date(),
+): Date | null {
+  const relMin = text.match(/\bin\s+(\d{1,4})\s*(?:m|min|mins|minute|minutes)\b/i);
+  if (relMin) {
+    const mins = Number(relMin[1]);
+    if (mins >= 1 && mins <= 10080) return new Date(now.getTime() + mins * 60_000);
+  }
+  const relHr = text.match(/\bin\s+(\d{1,3})\s*(?:h|hr|hrs|hour|hours)\b/i);
+  if (relHr) {
+    const hrs = Number(relHr[1]);
+    if (hrs >= 1 && hrs <= 168) return new Date(now.getTime() + hrs * 3_600_000);
+  }
+  const isTomorrow = /\b(?:tomorrow|kal|mañana|demain|morgen)\b|कल|આવતીકાલે|غداً/i.test(text);
+  const isToday = /\b(?:today|aaj|hoy|aujourd'hui|heute)\b|आज|આજે|اليوم/i.test(text);
+  if (isTomorrow || isToday) {
+    const time = parseTimeOfDay(text) ?? { hour: 9, minute: 0 };
+    const local = getLocalParts(now, tz);
+    const dayOffset = isTomorrow ? 1 : 0;
+    const target = zonedPartsToUtc(local.year, local.month, local.day + dayOffset, time.hour, time.minute, tz);
+    if (target.getTime() > now.getTime()) return target;
+    if (isToday) return zonedPartsToUtc(local.year, local.month, local.day + 1, time.hour, time.minute, tz);
+  }
+  return null;
 }
 
 const DAY_NAME_MAP: Record<string, number> = {
@@ -993,10 +1188,19 @@ function parseTimeOfDay(text: string): { hour: number; minute: number } | null {
       return { hour, minute };
     }
   }
-  if (/\bmorning\b/i.test(text)) return { hour: 9, minute: 0 };
-  if (/\bafternoon\b/i.test(text)) return { hour: 14, minute: 0 };
-  if (/\bevening\b/i.test(text)) return { hour: 18, minute: 0 };
-  if (/\bnight\b/i.test(text)) return { hour: 21, minute: 0 };
+  const mBaje = text.match(/\b(\d{1,2})\s*(?:baje|वाग्ये|बजे)\b/i);
+  if (mBaje) {
+    let hour = Number(mBaje[1]);
+    if (hour >= 1 && hour <= 12) {
+      if (/(?:shaam|evening|raat|night|शाम|रात|સાંજે|રાત્રે)/i.test(text) && hour < 12) hour += 12;
+      if (/(?:subah|morning|सुबह|સવારે)/i.test(text) && hour === 12) hour = 0;
+      return { hour, minute: 0 };
+    }
+  }
+  if (/\bmorning\b|subah|सुबह|સવારે/i.test(text)) return { hour: 9, minute: 0 };
+  if (/\bafternoon\b|dopahar|दोपहर|બપોરે/i.test(text)) return { hour: 14, minute: 0 };
+  if (/\bevening\b|shaam|शाम|સાંજે/i.test(text)) return { hour: 18, minute: 0 };
+  if (/\bnight\b|raat|रात|રાત્રે/i.test(text)) return { hour: 21, minute: 0 };
   return null;
 }
 
@@ -1044,12 +1248,15 @@ export function parseAutomationPrompt(
   let scheduleConfig: ScheduleConfig = { ...template.defaults.scheduleConfig };
   let scheduleRecognized = false;
 
-  const everyMin = text.match(/\bevery\s+(\d+)\s*(?:m|min|mins|minute|minutes)\b/i);
-  const everyHour = text.match(/\bevery\s+(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
-  const hourly = /\bhourly|every\s+hour\b/i.test(text);
-  const daily = /\bdaily|every\s+(?:day|morning|afternoon|evening|night)\b/i.test(text);
+  const everyMin = text.match(/\b(?:every|har|dar)\s+(\d+)\s*(?:m|min|mins|minute|minutes|मिनट|મિનિટ)\b/i) ?? text.match(/(?:हर|દર)\s+(\d+)\s*(?:मिनट|મિનિટ|મિનિટે)/i);
+  const everyHour = text.match(/\b(?:every|har|dar)\s+(\d+)\s*(?:h|hr|hrs|hour|hours|ghante|घंटे|કલાક)\b/i) ?? text.match(/(?:हर|દર)\s+(\d+)\s*(?:घंटे|કલાક|કલાકે)/i);
+  const hourly = /\bhourly|every\s+hour|har\s+ghante\b|हर\s*घंटे|દર\s*કલાકે/i.test(text);
+  const daily = /\bdaily|every\s+(?:day|morning|afternoon|evening|night)|har\s+(?:din|roz|subah|shaam|raat)\b|हर\s*(?:दिन|सुबह|शाम|रात)|रोज|દરરોજ|દર\s*(?:રોજ|સવારે|સાંજે)/i.test(text);
   const weeklyMatch = text.match(/\bevery\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/i);
   const timeOfDay = parseTimeOfDay(text);
+  const oneTimeTarget = !daily && !weeklyMatch && !everyMin && !everyHour && !hourly
+    ? parseOneTimeSchedule(text, tz)
+    : null;
 
   if (cronMatch) {
     const valid = validateCronExpression(cronMatch[1]);
@@ -1063,6 +1270,14 @@ export function parseAutomationPrompt(
   } else if (/\bwebhook|on\s+push|on\s+pull\s+request|when\s+an?\s+event\b/i.test(text)) {
     triggerType = "webhook";
     scheduleConfig = { frequency: "manual", missedPolicy: "skip" };
+    scheduleRecognized = true;
+  } else if (oneTimeTarget) {
+    triggerType = "once";
+    scheduleConfig = {
+      frequency: "once",
+      runAt: oneTimeTarget.toISOString(),
+      missedPolicy: "run_once",
+    };
     scheduleRecognized = true;
   } else if (everyMin) {
     const mins = Number(everyMin[1]);
@@ -1420,4 +1635,118 @@ export function isAutomationPrompt(prompt: string): boolean {
     isAutomationCreationPrompt(prompt) ||
     parseAutomationManagementCommand(prompt) !== null
   );
+}
+
+// ============================================================================
+// Non-Intrusive Context-Aware Automation Suggestion Engine
+// ============================================================================
+
+export interface AutomationSuggestion {
+  fingerprint: string;
+  title: string;
+  reason: string;
+  scheduleLabel: string;
+  templateId: AutomationTemplateId;
+  draft: AutomationCreateInput;
+}
+
+const GREETING_OR_CASUAL_RE =
+  /^(?:hi+|hello+|hey+|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|ok|okay|cool|great|nice|bye|namaste|kem\s+cho|how\s+are\s+you|who\s+are\s+you|what\s+is|explain|define|write\s+a\s+(?:poem|story|joke|essay))\b/i;
+
+const HIGH_VALUE_SUGGESTION_RE =
+  /(?:https?:\/\/[^\s<>"')]+.{0,60}\b(?:uptime|downtime|status|alive|health|goes?\s+down|keeps?\s+failing|monitor|watch)\b|\b(?:keep\s+(?:me\s+)?updated|track\s+(?:this|the|latest|price|updates?|news|releases?)|let\s+me\s+know\s+when|every\s+(?:week|day|morning|month)|need\s+to\s+remember\s+to|upcoming\s+deadline|recurring\s+report|weekly\s+digest|daily\s+news|stay\s+informed\s+on)\b)/i;
+
+/**
+ * Deterministically evaluates whether the user's message represents a genuinely
+ * valuable background automation opportunity. Strict rules:
+ * - Never suggests for greetings, explanations, casual chat, or existing explicit requests.
+ * - Never activates anything automatically; returns a draft awaiting user consent.
+ * - Respects disabled preference and dismissed fingerprints.
+ */
+export function evaluateAutomationSuggestion(
+  prompt: string,
+  options?: {
+    timezone?: string;
+    disabled?: boolean;
+    dismissedFingerprints?: ReadonlySet<string>;
+  },
+): AutomationSuggestion | null {
+  if (options?.disabled) return null;
+  const text = prompt.trim();
+  if (text.length < 22 || text.length > 1500) return null;
+  if (GREETING_OR_CASUAL_RE.test(text)) return null;
+  if (isAutomationPrompt(text)) return null;
+  if (!HIGH_VALUE_SUGGESTION_RE.test(text)) return null;
+
+  const tz = resolveTimezone(options?.timezone ?? "UTC");
+  const urlMatch = text.match(/https?:\/\/[^\s<>"')]+/i);
+  const url = urlMatch?.[0]?.replace(/[.,;!?]+$/, "");
+
+  let templateId: AutomationTemplateId = "daily_research";
+  let title = "Track updates automatically";
+  let reason = "Run cited checks in the background instead of asking manually each time.";
+  let triggerType: AutomationTriggerType = "recurring";
+  let scheduleConfig: ScheduleConfig = { frequency: "daily", hour: 9, minute: 0, missedPolicy: "skip" };
+
+  if (url) {
+    templateId = "website_monitor";
+    let host = "this site";
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      /* fallback */
+    }
+    title = `Monitor ${host} automatically`;
+    reason = "Checks uptime and latency in the background with zero AI cost.";
+    scheduleConfig = { frequency: "interval", intervalMinutes: 30, missedPolicy: "skip" };
+  } else if (/\b(?:remember\s+to|upcoming\s+deadline)\b/i.test(text)) {
+    templateId = "scheduled_reminder";
+    const oneTime = parseOneTimeSchedule(text, tz);
+    if (oneTime) {
+      triggerType = "once";
+      scheduleConfig = { frequency: "once", runAt: oneTime.toISOString(), missedPolicy: "run_once" };
+    } else {
+      scheduleConfig = { frequency: "daily", hour: 9, minute: 0, missedPolicy: "run_once" };
+    }
+    title = "Set a scheduled reminder";
+    reason = "Sends a single reminder in your timezone even if this tab is closed.";
+  } else if (/\b(?:weekly\s+digest|recurring\s+report)\b/i.test(text)) {
+    templateId = "recurring_report";
+    scheduleConfig = { frequency: "weekly", daysOfWeek: [1], hour: 9, minute: 0, missedPolicy: "run_once" };
+    title = "Automate a weekly digest";
+    reason = "Compiles your summary on schedule automatically.";
+  }
+
+  const fingerprint = `${templateId}:${(url ?? text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 48))}`;
+  if (options?.dismissedFingerprints?.has(fingerprint)) return null;
+
+  const tpl = getAutomationTemplate(templateId)!;
+  const draft: AutomationCreateInput = {
+    ...tpl.defaults,
+    name: title.slice(0, 120),
+    description: reason.slice(0, 500),
+    instructions: text.slice(0, 2000),
+    templateId,
+    status: "paused",
+    triggerType,
+    scheduleConfig,
+    timezone: tz,
+    eventConditions: {
+      ...tpl.defaults.eventConditions,
+      ...(url ? { url } : {}),
+    },
+    targetRef: {
+      ...tpl.defaults.targetRef,
+      ...(url ? { url } : {}),
+    },
+  };
+
+  return {
+    fingerprint,
+    title,
+    reason,
+    scheduleLabel: formatScheduleLabel(triggerType, scheduleConfig, tz),
+    templateId,
+    draft,
+  };
 }

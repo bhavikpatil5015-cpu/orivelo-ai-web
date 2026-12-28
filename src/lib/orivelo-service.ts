@@ -36,6 +36,16 @@ export async function generateText(
       return "UTC";
     }
   })();
+  const disableSuggestions = (() => {
+    try {
+      return (
+        typeof localStorage !== "undefined" &&
+        localStorage.getItem(`orivelo:auto-suggestions-disabled:${user}`) === "1"
+      );
+    } catch {
+      return false;
+    }
+  })();
   const response = await fetch("/api/run", {
     method: "POST",
     signal,
@@ -49,6 +59,7 @@ export async function generateText(
       request: requestId,
       clientContext: {
         timezone: browserTimezone,
+        disableAutomationSuggestions: disableSuggestions,
         ...input.clientContext,
       },
     }),

@@ -8,6 +8,7 @@ import {
   interpretAutomationPrompt,
   listAutomationsDashboard,
   markNotificationsRead,
+  pauseAllUserAutomations,
 } from "@/server/automations/orchestrator";
 
 export const GET = route(async (req) => {
@@ -56,6 +57,9 @@ const postSchema = z.discriminatedUnion("action", [
     action: z.literal("mark_notifications_read"),
     notificationIds: z.array(z.uuid()).max(50).optional(),
   }),
+  z.object({
+    action: z.literal("pause_all"),
+  }),
 ]);
 
 export const POST = route(async (req) => {
@@ -95,6 +99,9 @@ export const POST = route(async (req) => {
   }
   if (input.action === "mark_notifications_read") {
     return markNotificationsRead(id, input.notificationIds);
+  }
+  if (input.action === "pause_all") {
+    return pauseAllUserAutomations(id);
   }
   return createAutomation(id, input.automation, {
     generateWebhookToken: input.generateWebhookToken,

@@ -173,6 +173,17 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
   const [templates, setTemplates] = useState<AutomationTemplate[]>([]);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [suggestionsDisabled, setSuggestionsDisabled] = useState(() => {
+    try {
+      return (
+        typeof localStorage !== "undefined" &&
+        localStorage.getItem(`orivelo:auto-suggestions-disabled:${userId}`) === "1"
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [confirmPauseAll, setConfirmPauseAll] = useState(false);
 
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -442,6 +453,32 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
     }
   }
 
+  function handleToggleSuggestions() {
+    setSuggestionsDisabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(
+          `orivelo:auto-suggestions-disabled:${userId}`,
+          next ? "1" : "0",
+        );
+      } catch {
+        /* Ignore storage errors */
+      }
+      return next;
+    });
+  }
+
+  async function handlePauseAll() {
+    try {
+      await api(userId, "automations", "POST", { action: "pause_all" });
+      setConfirmPauseAll(false);
+      await load();
+    } catch (err) {
+      setConfirmPauseAll(false);
+      setError(err instanceof Error ? err.message : "Failed to pause all automations.");
+    }
+  }
+
   function openEdit(a: AutomationRecord) {
     setEditingRecord(a);
     setEditorInitial({
@@ -488,6 +525,42 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
           </p>
         </div>
         <div className="auto-header-actions">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            aria-pressed={!suggestionsDisabled}
+            title="Toggle optional automation suggestions in chat"
+            onClick={handleToggleSuggestions}
+          >
+            {suggestionsDisabled ? "Suggestions off" : "Suggestions on"}
+          </button>
+          {summary.active > 0 && !confirmPauseAll && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setConfirmPauseAll(true)}
+            >
+              Pause all
+            </button>
+          )}
+          {confirmPauseAll && (
+            <span className="auto-confirm-inline">
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => void handlePauseAll()}
+              >
+                Confirm pause all
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setConfirmPauseAll(false)}
+              >
+                Cancel
+              </button>
+            </span>
+          )}
           {isAdmin && (
             <button
               type="button"

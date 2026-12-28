@@ -26,6 +26,7 @@ export const job = z.object({
   clientContext: z
     .object({
       timezone: z.string().max(80).optional(),
+      disableAutomationSuggestions: z.boolean().optional(),
     })
     .optional(),
 });

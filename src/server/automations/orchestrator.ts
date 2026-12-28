@@ -13,6 +13,7 @@ import {
   computeNextRunAt,
   formatScheduleLabel,
   getAutomationTemplate,
+  isWithinQuietHours,
   parseAutomationPrompt,
   type AutomationChatCommand,
   type AutomationCreateInput,
@@ -53,7 +54,7 @@ export interface DashboardSummary {
   globalMaxConcurrent: number;
 }
 
-function validateAutomationConfig(input: Partial<AutomationCreateInput>) {
+function validateAutomationConfig(input: Partial<AutomationCreateInput> | AutomationUpdateInput) {
   const url = input.eventConditions?.url ?? input.targetRef?.url;
   if (url) {
     const check = validateMonitorUrl(url);
@@ -480,7 +481,35 @@ export async function updateAutomation(
 
   const status = patch.status ?? existing.status;
   const triggerType = patch.triggerType ?? existing.trigger_type;
-  const scheduleConfig = (patch.scheduleConfig ?? existing.schedule_config) as ScheduleConfig;
+  const mergedSchedule = patch.scheduleConfig
+    ? ({ ...(existing.schedule_config ?? {}), ...patch.scheduleConfig } as ScheduleConfig)
+    : (existing.schedule_config as ScheduleConfig);
+  const mergedEventConditions = patch.eventConditions
+    ? { ...(existing.event_conditions ?? {}), ...patch.eventConditions }
+    : undefined;
+  const mergedTargetRef = patch.targetRef
+    ? { ...(existing.target_ref ?? {}), ...patch.targetRef }
+    : undefined;
+  const mergedPermissions = patch.permissions
+    ? { ...(existing.permissions ?? {}), ...patch.permissions }
+    : undefined;
+  const mergedNotifications = patch.notifications
+    ? { ...(existing.notifications ?? {}), ...patch.notifications }
+    : undefined;
+  const mergedHooks = patch.hooks
+    ? {
+        ...(existing.hooks ?? {}),
+        ...(patch.hooks.before
+          ? { before: { ...(existing.hooks?.before ?? {}), ...patch.hooks.before } }
+          : {}),
+        ...(patch.hooks.after
+          ? { after: { ...(existing.hooks?.after ?? {}), ...patch.hooks.after } }
+          : {}),
+      }
+    : undefined;
+  const mergedBudget = patch.budget
+    ? { ...(existing.budget ?? {}), ...patch.budget }
+    : undefined;
   const timezone = resolveTimezone(patch.timezone ?? existing.timezone);
 
   const scheduleChanged =
@@ -493,7 +522,7 @@ export async function updateAutomation(
     status !== "active"
       ? null
       : scheduleChanged || !existing.next_run_at
-        ? computeNextRunAt(triggerType, scheduleConfig, timezone, new Date())
+        ? computeNextRunAt(triggerType, mergedSchedule, timezone, new Date())
         : new Date(existing.next_run_at);
 
   const updatePayload: Record<string, unknown> = {
@@ -506,16 +535,17 @@ export async function updateAutomation(
   if (patch.templateId !== undefined) updatePayload.template_id = patch.templateId;
   if (patch.status !== undefined) updatePayload.status = patch.status;
   if (patch.triggerType !== undefined) updatePayload.trigger_type = patch.triggerType;
-  if (patch.scheduleConfig !== undefined) updatePayload.schedule_config = patch.scheduleConfig;
+  if (patch.scheduleConfig !== undefined) updatePayload.schedule_config = mergedSchedule;
   if (patch.timezone !== undefined) updatePayload.timezone = timezone;
-  if (patch.eventConditions !== undefined) updatePayload.event_conditions = patch.eventConditions;
+  if (mergedEventConditions !== undefined) updatePayload.event_conditions = mergedEventConditions;
   if (patch.capabilities !== undefined) updatePayload.capabilities = patch.capabilities;
   if (patch.requiredTools !== undefined) updatePayload.required_tools = patch.requiredTools;
-  if (patch.targetRef !== undefined) updatePayload.target_ref = patch.targetRef;
-  if (patch.permissions !== undefined) updatePayload.permissions = patch.permissions;
-  if (patch.notifications !== undefined) updatePayload.notifications = patch.notifications;
-  if (patch.hooks !== undefined) updatePayload.hooks = patch.hooks;
-  if (patch.budget !== undefined) updatePayload.budget = patch.budget;
+  if (mergedTargetRef !== undefined) updatePayload.target_ref = mergedTargetRef;
+  if (mergedPermissions !== undefined) updatePayload.permissions = mergedPermissions;
+  if (mergedNotifications !== undefined) updatePayload.notifications = mergedNotifications;
+  if (mergedHooks !== undefined) updatePayload.hooks = mergedHooks;
+  if (mergedBudget !== undefined) updatePayload.budget = mergedBudget;
+  if (patch.conversationId !== undefined) updatePayload.conversation_id = patch.conversationId;
 
   let newWebhookToken: string | undefined;
   if (options.rotateWebhookToken) {
@@ -757,31 +787,72 @@ async function processClaimedRun(params: {
   }
   const finalStatus = String(finalStatusRes.data ?? result.outcome);
 
-  if (result.shouldNotify || finalStatus === "dead_letter") {
-    const notifRes = await db.from("automation_notifications").insert({
-      user_id: params.automation.user_id,
-      automation_id: params.automation.id,
-      run_id: params.runId,
-      conversation_id: params.automation.conversation_id ?? null,
-      kind: finalStatus === "dead_letter" ? "dead_letter" : result.notificationKind,
-      severity: finalStatus === "dead_letter" ? "error" : result.notificationSeverity,
-      title:
-        finalStatus === "dead_letter"
-          ? `${params.automation.name} moved to dead-letter`
-          : result.notificationKind === "approval_required"
-            ? `Approval required: ${params.automation.name}`
-            : params.automation.name,
-      body: result.summary.slice(0, 1800),
-      meta: { status: finalStatus, neurons: result.neuronsEstimated },
-    });
-    if (notifRes.error) {
-      logDiagnosticEvent("warn", {
-        scope: "automations",
-        event: "notification_insert_failed",
-        requestId: params.runId,
-        errorCode: notifRes.error.code ?? null,
-        errorCategory: notifRes.error.message ?? "db_error",
+  const notifPrefs = (params.automation.notifications ?? {}) as {
+    inApp?: boolean;
+    quietHoursStart?: number;
+    quietHoursEnd?: number;
+    dedupeMinutes?: number;
+  };
+  const wantsNotify =
+    (result.shouldNotify || finalStatus === "dead_letter") &&
+    notifPrefs.inApp !== false;
+  const isUrgent =
+    finalStatus === "dead_letter" ||
+    result.notificationKind === "approval_required" ||
+    result.notificationSeverity === "error";
+  const inQuietHours =
+    !isUrgent &&
+    isWithinQuietHours(
+      new Date(),
+      params.automation.timezone,
+      notifPrefs.quietHoursStart,
+      notifPrefs.quietHoursEnd,
+    );
+
+  if (wantsNotify && !inQuietHours) {
+    const kind = finalStatus === "dead_letter" ? "dead_letter" : result.notificationKind;
+    const title =
+      finalStatus === "dead_letter"
+        ? `${params.automation.name} moved to dead-letter`
+        : result.notificationKind === "approval_required"
+          ? `Approval required: ${params.automation.name}`
+          : params.automation.name;
+    const dedupeMinutes =
+      typeof notifPrefs.dedupeMinutes === "number" ? notifPrefs.dedupeMinutes : 60;
+    let isDuplicate = false;
+    if (!isUrgent && dedupeMinutes > 0) {
+      const sinceIso = new Date(Date.now() - dedupeMinutes * 60_000).toISOString();
+      const recent = await db
+        .from("automation_notifications")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", params.automation.user_id)
+        .eq("automation_id", params.automation.id)
+        .eq("kind", kind)
+        .eq("title", title)
+        .gte("created_at", sinceIso);
+      if (!recent.error && (recent.count ?? 0) > 0) isDuplicate = true;
+    }
+    if (!isDuplicate) {
+      const notifRes = await db.from("automation_notifications").insert({
+        user_id: params.automation.user_id,
+        automation_id: params.automation.id,
+        run_id: params.runId,
+        conversation_id: params.automation.conversation_id ?? null,
+        kind,
+        severity: finalStatus === "dead_letter" ? "error" : result.notificationSeverity,
+        title,
+        body: result.summary.slice(0, 1800),
+        meta: { status: finalStatus, neurons: result.neuronsEstimated },
       });
+      if (notifRes.error) {
+        logDiagnosticEvent("warn", {
+          scope: "automations",
+          event: "notification_insert_failed",
+          requestId: params.runId,
+          errorCode: notifRes.error.code ?? null,
+          errorCategory: notifRes.error.message ?? "db_error",
+        });
+      }
     }
   }
 
@@ -1352,6 +1423,29 @@ export async function dispatchDueAutomations(options: {
   }
 
   return { skipped: false, materialized, processed, results };
+}
+
+export async function pauseAllUserAutomations(userId: string) {
+  const db = database();
+  const res = await db
+    .from("automations")
+    .update({
+      status: "paused",
+      next_run_at: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("user_id", userId)
+    .eq("status", "active")
+    .select("id");
+  dbError(res.error, "Unable to pause automations.");
+  const count = Array.isArray(res.data) ? res.data.length : 0;
+  await writeAuditLog({
+    userId,
+    actor: "user",
+    action: "pause_all",
+    detail: { pausedCount: count },
+  });
+  return { ok: true, pausedCount: count };
 }
 
 export async function markNotificationsRead(userId: string, notificationIds?: string[]) {

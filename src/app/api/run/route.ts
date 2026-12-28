@@ -35,6 +35,7 @@ import {
 } from "@/server/route-engine";
 import { isFreeOnlyMode } from "@/server/providers";
 import {
+  evaluateAutomationSuggestion,
   formatScheduleLabel,
   isAutomationCreationPrompt,
   isAutomationPrompt,
@@ -546,6 +547,29 @@ export const POST = route(async (req) => {
           );
           signal.throwIfAborted();
           if (result) send({ delta: result });
+          // Non-intrusive post-answer suggestion: only after primary answer completes,
+          // at most one compact draft card, never activates without user consent.
+          if (!input.structured && input.files.length === 0) {
+            const suggestion = evaluateAutomationSuggestion(input.prompt, {
+              timezone: input.clientContext?.timezone ?? "UTC",
+              disabled: Boolean(input.clientContext?.disableAutomationSuggestions),
+            });
+            if (suggestion) {
+              const sugPayload = {
+                state: "suggestion",
+                name: suggestion.title,
+                reason: suggestion.reason,
+                fingerprint: suggestion.fingerprint,
+                templateId: suggestion.templateId,
+                scheduleLabel: suggestion.scheduleLabel,
+                requiresAi: Boolean(suggestion.draft.permissions?.allowAiInference),
+                draft: suggestion.draft,
+              };
+              send({
+                delta: `\n\n\`\`\`orivelo-automation\n${JSON.stringify(sugPayload)}\n\`\`\``,
+              });
+            }
+          }
           await finish(id, key, "done");
           logDiagnosticEvent("info", {
             scope: "run",
