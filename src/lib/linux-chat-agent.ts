@@ -740,7 +740,7 @@ export async function runLinuxChatAgent(
         }
         continue;
       }
-      if (kernel.guestActive || ["delete_file", "exec", "install_deps", "run_tests"].includes(toolName) || (toolName === "start_dev_server" && parsedInput.command)) {
+      if (kernel.guestActive || ["exec", "install_deps", "run_tests"].includes(toolName) || (toolName === "start_dev_server" && parsedInput.command)) {
         await kernel.ensureGuest();
       }
       if (toolName === "write_file") {
@@ -1124,7 +1124,8 @@ export async function runLinuxChatAgent(
     }
 
     if (!wc && !kernel.guestActive && !hasPackageJson && previewReady && !remaining().length && !remainingLinks().length && !actionErrors.length &&
-        toolResults.length && toolResults.every(result => /^\[(?:preview_url|start_dev_server)\] OK/.test(result))) break;
+        toolResults.some(result => /^\[(?:preview_url|start_dev_server)\] OK/.test(result)) &&
+        toolResults.every(result => /^\[(?:write_file|patch_file|preview_url|start_dev_server)\] OK/.test(result))) break;
 
     if (toolResults.length > 0) {
       if (!wc && !kernel.guestActive && !hasPackageJson && fileContents.has("index.html") &&
