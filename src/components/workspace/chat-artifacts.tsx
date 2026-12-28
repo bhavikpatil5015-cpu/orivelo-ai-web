@@ -185,12 +185,11 @@ export function ChatArtifactsPanel({
 
   function handleDownload() {
     if (!filesArt) return;
-    const now = Date.now();
     const blob = buildZipBlob(
       filesArt.files.map((f) => ({
         path: f.path,
         content: f.content,
-        updatedAt: now,
+        updatedAt: filesArt.updatedAt,
       })),
     );
     const url = URL.createObjectURL(blob);
