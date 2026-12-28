@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Account, Settings } from "./account";
+import { AutomationsDashboard } from "./automations/automations-dashboard";
 import type { OriveloState, Update, View } from "@/lib/workspace";
 
 export function Modules({
@@ -34,6 +35,10 @@ export function Modules({
   onRetrySync?: () => void;
 }) {
   const [avatarFailed, setAvatarFailed] = useState(false);
+
+  if (view === "automations") {
+    return <AutomationsDashboard userId={user} />;
+  }
 
   if (view === "settings") {
     return (

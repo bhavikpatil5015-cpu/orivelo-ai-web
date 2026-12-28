@@ -6,8 +6,16 @@
  */
 
 import { researchIntent } from "./router.ts";
+import { isAutomationCreationPrompt } from "./automations.ts";
 
-export type InternalCapabilityId = "research_engine" | "skills_engine";
+export type InternalCapabilityId =
+  | "research_engine"
+  | "skills_engine"
+  | "automation_engine"
+  | "scheduling"
+  | "monitoring"
+  | "github_ops"
+  | "testing";
 
 export type InternalSkillId =
   | "research"
@@ -15,7 +23,8 @@ export type InternalSkillId =
   | "debugging"
   | "planning"
   | "writing"
-  | "code_review";
+  | "code_review"
+  | "automation";
 
 export interface InternalSkill {
   id: InternalSkillId;
@@ -60,10 +69,16 @@ export const INTERNAL_SKILLS: Readonly<Record<InternalSkillId, InternalSkill>> =
     instruction:
       "Check correctness, security, edge cases, clarity, and maintainability.",
   },
+  automation: {
+    id: "automation",
+    label: "Automation",
+    instruction:
+      "Configure validated schedules, permissions, and honest runtime limits. Confirm ambiguous times or sensitive actions.",
+  },
 };
 
 export interface InternalRoutePlan {
-  kind: "simple" | "research" | "planning" | "analysis" | "writing";
+  kind: "simple" | "research" | "planning" | "analysis" | "writing" | "automation";
   capabilities: InternalCapabilityId[];
   skills: InternalSkill[];
   statuses: string[];
@@ -78,12 +93,43 @@ export function routeInternalCapabilities(
     return { kind: "simple", capabilities: [], skills: [], statuses: [] };
   }
 
+  if (isAutomationCreationPrompt(q)) {
+    const caps: InternalCapabilityId[] = ["automation_engine", "scheduling"];
+    if (/\b(?:website|site|api|uptime|endpoint|monitor|health)\b/i.test(q)) {
+      caps.push("monitoring");
+    }
+    if (/\b(?:github|pull\s+request|pr\b|repo(?:sitory)?)\b/i.test(q)) {
+      caps.push("github_ops");
+    }
+    if (/\b(?:test|regression|suite)\b/i.test(q)) {
+      caps.push("testing");
+    }
+    if (/\b(?:research|news|updates?|briefing)\b/i.test(q)) {
+      caps.push("research_engine");
+    }
+    return {
+      kind: "automation",
+      capabilities: caps,
+      skills: [INTERNAL_SKILLS.automation],
+      statuses: ["Preparing automation"],
+    };
+  }
+
   if (researchIntent(q)) {
     return {
       kind: "research",
       capabilities: ["research_engine", "skills_engine"],
       skills: [INTERNAL_SKILLS.research],
       statuses: ["Researching web sources"],
+    };
+  }
+
+  if (/\b(?:pull\s+request|pr\s+#?\d+|github\s+pr)\b/i.test(q)) {
+    return {
+      kind: "analysis",
+      capabilities: ["github_ops", "skills_engine"],
+      skills: [INTERNAL_SKILLS.code_review],
+      statuses: ["Analyzing pull request"],
     };
   }
 
@@ -102,6 +148,15 @@ export function routeInternalCapabilities(
       capabilities: ["skills_engine"],
       skills: [INTERNAL_SKILLS.debugging, INTERNAL_SKILLS.coding],
       statuses: ["Analyzing issue"],
+    };
+  }
+
+  if (/\b(?:run\s+tests?|unit\s+test|regression\s+test|test\s+suite)\b/i.test(q)) {
+    return {
+      kind: "analysis",
+      capabilities: ["testing", "skills_engine"],
+      skills: [INTERNAL_SKILLS.coding],
+      statuses: ["Preparing testing guidance"],
     };
   }
 

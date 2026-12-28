@@ -36,7 +36,7 @@ export const initialState: OriveloState = {
   name: "Guest",
 };
 export type Mode = Conversation["mode"];
-export type View = Mode | "settings" | "profile";
+export type View = Mode | "automations" | "settings" | "profile";
 export type Update = (fn: (s: OriveloState) => OriveloState) => void;
 export type Draft = { text: string; files: File[] };
 
@@ -48,6 +48,7 @@ export function selection(state: OriveloState, id: string | null, mode: Mode) {
 const VALID_VIEWS: ReadonlySet<string> = new Set<View>([
   "assistant",
   "agent",
+  "automations",
   "settings",
   "profile",
 ]);
@@ -76,7 +77,9 @@ export function restoreSelection(
     : undefined;
   if (current) {
     const view: View =
-      rawView === "settings" || rawView === "profile" ? rawView : current.mode;
+      rawView === "automations" || rawView === "settings" || rawView === "profile"
+        ? rawView
+        : current.mode;
     return { id: current.id, view };
   }
   const view: View = isView(rawView) ? rawView : "assistant";

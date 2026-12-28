@@ -220,13 +220,17 @@ export function Workspace({
               <AssistantWorkspace
                 current={current}
                 chat={chat}
+                userId={userId}
                 onModeChange={handleModeChange}
+                onOpenAutomations={() => navigate("automations")}
               />
             ) : view === "agent" ? (
               <AgentWorkspace
                 current={current}
                 chat={chat}
+                userId={userId}
                 onModeChange={handleModeChange}
+                onOpenAutomations={() => navigate("automations")}
               />
             ) : (
               <Modules

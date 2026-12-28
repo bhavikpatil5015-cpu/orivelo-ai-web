@@ -1,6 +1,7 @@
-import { memo, useRef, useEffect, useMemo, useState } from "react";
+import { memo, useRef, useEffect, useMemo, useState, createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { AutomationChatCard } from "./automations/automation-chat-card";
 import {
   Paperclip,
   Copy,
@@ -63,6 +64,11 @@ function humanizeStage(stage?: string): string {
   return raw;
 }
 
+const AutomationCardContext = createContext<{
+  userId?: string;
+  onOpenAutomations?: () => void;
+}>({});
+
 const CodeBlock = memo(function CodeBlock({
   children,
   streaming = false,
@@ -70,6 +76,7 @@ const CodeBlock = memo(function CodeBlock({
   children?: React.ReactNode;
   streaming?: boolean;
 }) {
+  const autoCtx = useContext(AutomationCardContext);
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -123,6 +130,16 @@ const CodeBlock = memo(function CodeBlock({
     } catch {
       setCopied(false);
     }
+  }
+
+  if (language === "orivelo-automation" && rawCode.trim()) {
+    return (
+      <AutomationChatCard
+        rawJson={rawCode.trim()}
+        userId={autoCtx.userId}
+        onOpenAutomations={autoCtx.onOpenAutomations}
+      />
+    );
   }
 
   return (
@@ -421,13 +438,21 @@ export const MessageList = memo(function MessageList({
   messages,
   streaming,
   progress,
+  userId,
+  onOpenAutomations,
   ...actions
 }: Actions & {
   messages: Message[];
   streaming?: boolean;
   progress?: Progress;
   onStop?: () => void;
+  userId?: string;
+  onOpenAutomations?: () => void;
 }) {
+  const autoCtxValue = useMemo(
+    () => ({ userId, onOpenAutomations }),
+    [userId, onOpenAutomations],
+  );
   const containerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
@@ -526,26 +551,28 @@ export const MessageList = memo(function MessageList({
   }
 
   return (
-    <div ref={containerRef} className="message-stream">
-      {messages.map((m) => (
-        <MessageRenderer key={m.id} m={m} {...actions} />
-      ))}
-      {(streaming || progress) && (
-        <StreamingMessage busy={Boolean(streaming)} progress={progress} />
-      )}
-      {showScrollBottom && (
-        <div className="scroll-bottom-anchor">
-          <button
-            type="button"
-            className="scroll-bottom-btn"
-            onClick={scrollToBottom}
-            aria-label="Scroll to latest message"
-            title="Scroll to bottom"
-          >
-            <ArrowDown size={15} strokeWidth={2} />
-          </button>
-        </div>
-      )}
-    </div>
+    <AutomationCardContext.Provider value={autoCtxValue}>
+      <div ref={containerRef} className="message-stream">
+        {messages.map((m) => (
+          <MessageRenderer key={m.id} m={m} {...actions} />
+        ))}
+        {(streaming || progress) && (
+          <StreamingMessage busy={Boolean(streaming)} progress={progress} />
+        )}
+        {showScrollBottom && (
+          <div className="scroll-bottom-anchor">
+            <button
+              type="button"
+              className="scroll-bottom-btn"
+              onClick={scrollToBottom}
+              aria-label="Scroll to latest message"
+              title="Scroll to bottom"
+            >
+              <ArrowDown size={15} strokeWidth={2} />
+            </button>
+          </div>
+        )}
+      </div>
+    </AutomationCardContext.Provider>
   );
 });

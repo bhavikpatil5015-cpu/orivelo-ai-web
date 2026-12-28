@@ -6,7 +6,9 @@ import type { Chat } from "./use-conversations";
 type Props = {
   current?: Conversation;
   chat: Chat;
+  userId?: string;
   onModeChange: (mode: Mode) => void;
+  onOpenAutomations?: () => void;
 };
 
 export function AssistantWorkspace(props: Props) {
@@ -21,7 +23,9 @@ function ChatWorkspace({
   view,
   current,
   chat,
+  userId,
   onModeChange,
+  onOpenAutomations,
 }: { view: Mode } & Props) {
   const { busy, regenerate, flash } = chat;
   const isAgent = view === "agent";
@@ -68,6 +72,8 @@ function ChatWorkspace({
             streaming={busy}
             progress={chat.progress}
             onStop={chat.stop}
+            userId={userId}
+            onOpenAutomations={onOpenAutomations}
           />
         )}
       </div>

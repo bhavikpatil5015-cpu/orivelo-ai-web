@@ -35,6 +35,12 @@ import {
 } from "@/server/route-engine";
 import { isFreeOnlyMode } from "@/server/providers";
 import {
+  formatScheduleLabel,
+  isAutomationCreationPrompt,
+  parseAutomationPrompt,
+} from "@/lib/automations";
+import { createAutomation } from "@/server/automations/orchestrator";
+import {
   checkAccountWideWorkersAiQuota,
   isWorkersAiAvailable,
   recordUsageRecord,
@@ -109,9 +115,12 @@ export const POST = route(async (req) => {
     classification: routeDecision.classification,
     toolStatus,
   });
-  checkResearchAccess(pipeline.web);
+  const wantsAutomation = isAutomationCreationPrompt(input.prompt);
+  if (!wantsAutomation) {
+    checkResearchAccess(pipeline.web);
+  }
 
-  if (!pipeline.web && !workersAiReady) {
+  if (!wantsAutomation && !pipeline.web && !workersAiReady) {
     throw new Problem(503, "Workers AI binding (AI) unavailable.", {
       code: "unconfigured",
     });
@@ -119,6 +128,94 @@ export const POST = route(async (req) => {
 
   const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
   const key = input.request;
+
+  // Fast deterministic chat-to-automation path: zero unnecessary AI invocation.
+  if (wantsAutomation && !input.structured && input.files.length === 0) {
+    const parsed = parseAutomationPrompt(
+      input.prompt,
+      input.clientContext?.timezone ?? "UTC",
+    );
+    const scheduleLabel = formatScheduleLabel(
+      parsed.draft.triggerType,
+      parsed.draft.scheduleConfig,
+      parsed.draft.timezone,
+    );
+    let cardPayload: Record<string, unknown>;
+    let introLine = "";
+    if (!parsed.needsConfirmation && parsed.confidence === "high") {
+      try {
+        const created = await createAutomation(id, {
+          ...parsed.draft,
+          conversationId: input.conversation,
+          status: "active",
+        });
+        cardPayload = {
+          state: "created",
+          id: created.automation.id,
+          name: created.automation.name,
+          templateId: created.automation.template_id,
+          status: created.automation.status,
+          triggerType: created.automation.trigger_type,
+          scheduleLabel,
+          timezone: created.automation.timezone,
+          nextRunAt: created.automation.next_run_at,
+          targetUrl: created.automation.event_conditions?.url ?? created.automation.target_ref?.url ?? null,
+          requiresAi: Boolean(created.automation.permissions?.allowAiInference),
+          draft: null,
+        };
+        introLine = `Created and activated **${created.automation.name}** (${scheduleLabel}).`;
+      } catch (err) {
+        const msg = err instanceof Problem ? err.message : "Could not save automation right now.";
+        cardPayload = {
+          state: "error",
+          name: parsed.draft.name,
+          scheduleLabel,
+          error: msg,
+          draft: parsed.draft,
+        };
+        introLine = `Could not activate automation: ${msg}`;
+      }
+    } else {
+      cardPayload = {
+        state: "awaiting_confirmation",
+        name: parsed.draft.name,
+        templateId: parsed.draft.templateId ?? null,
+        status: "paused",
+        triggerType: parsed.draft.triggerType,
+        scheduleLabel,
+        timezone: parsed.draft.timezone,
+        ambiguousFields: parsed.ambiguousFields,
+        sensitivePermissions: parsed.sensitivePermissions,
+        requiresAi: Boolean(parsed.draft.permissions?.allowAiInference),
+        draft: parsed.draft,
+      };
+      introLine = `Review and confirm this automation before activation: **${parsed.draft.name}**.`;
+    }
+
+    const markdown = `${introLine}\n\n\`\`\`orivelo-automation\n${JSON.stringify(cardPayload)}\n\`\`\``;
+    const autoStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        const emit = (payload: object) =>
+          controller.enqueue(
+            enc.encode("data: " + JSON.stringify({ sessionId: key, timestamp: Date.now(), ...payload }) + "\n\n"),
+          );
+        emit({ seq: 1, event: "task_started", stage: "Configuring automation", capabilities: pipeline.internalPlan.capabilities });
+        emit({ seq: 2, delta: markdown });
+        emit({ seq: 3, event: "task_completed", done: true });
+        controller.close();
+      },
+    });
+    return new Response(autoStream, {
+      headers: {
+        ...privateHeaders,
+        "Cache-Control": "private, no-store, no-transform",
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }
+
   await reserve(id, key, input.kind);
 
   const cancel = new AbortController();

@@ -1,0 +1,81 @@
+import { z } from "zod";
+import { AUTOMATION_TEMPLATES, automationCreateSchema } from "@/lib/automations";
+import { identity } from "@/server/auth";
+import { admin, body, checkDistributedRateLimit, Problem, route } from "@/server/security";
+import {
+  createAutomation,
+  interpretAutomationPrompt,
+  listAutomationsDashboard,
+  markNotificationsRead,
+} from "@/server/automations/orchestrator";
+
+export const GET = route(async (req) => {
+  const { id } = await identity(req);
+  const params = new URL(req.url).searchParams;
+  const search = params.get("search") ?? "";
+  const status = params.get("status") ?? "";
+  const data = await listAutomationsDashboard(id, { search, status });
+  return {
+    ...data,
+    templates: AUTOMATION_TEMPLATES,
+    isAdmin: admin(id),
+    capabilities: {
+      webSearchConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
+      githubConfigured: Boolean(process.env.GITHUB_TOKEN?.trim()),
+      webhookHmacConfigured: Boolean(
+        process.env.AUTOMATION_WEBHOOK_MASTER_KEY &&
+          process.env.AUTOMATION_WEBHOOK_MASTER_KEY.trim().length >= 16,
+      ),
+      dispatchSecretConfigured: Boolean(
+        process.env.AUTOMATION_DISPATCH_SECRET &&
+          process.env.AUTOMATION_DISPATCH_SECRET.trim().length >= 16,
+      ),
+      shellRuntimeAvailable: false,
+    },
+  };
+});
+
+const postSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("interpret"),
+    prompt: z.string().trim().min(4).max(1500),
+    timezone: z.string().trim().max(80).default("UTC"),
+    useAi: z.boolean().default(true),
+  }),
+  z.object({
+    action: z.literal("create"),
+    automation: automationCreateSchema,
+    generateWebhookToken: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal("mark_notifications_read"),
+    notificationIds: z.array(z.uuid()).max(50).optional(),
+  }),
+]);
+
+export const POST = route(async (req) => {
+  const { id } = await identity(req);
+  const rl = await checkDistributedRateLimit("automations:write", id, 25, 60);
+  if (!rl.ok) {
+    throw new Problem(
+      429,
+      `Too many automation requests. Wait ${rl.retryAfterSeconds}s and retry.`,
+      { code: "rate_limit", retryAfterSeconds: rl.retryAfterSeconds },
+    );
+  }
+  const input = await body(req, postSchema, 32768);
+  if (input.action === "interpret") {
+    return interpretAutomationPrompt(
+      input.prompt,
+      input.timezone,
+      input.useAi,
+      req.signal,
+    );
+  }
+  if (input.action === "mark_notifications_read") {
+    return markNotificationsRead(id, input.notificationIds);
+  }
+  return createAutomation(id, input.automation, {
+    generateWebhookToken: input.generateWebhookToken,
+  });
+});

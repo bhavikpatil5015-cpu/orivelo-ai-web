@@ -1,0 +1,1139 @@
+/**
+ * Orivelo AI — Single Unified Automations Orchestrator
+ *
+ * Consolidates lifecycle CRUD, pause/resume, enable/disable, duplicate, run-now,
+ * cancel, approve/reject, retry, webhook ingestion, AI-assisted NL interpretation,
+ * notifications, audit logs, emergency kill switch, and background cron dispatching.
+ */
+
+import { z } from "zod";
+import {
+  automationCreateSchema,
+  automationUpdateSchema,
+  computeNextRunAt,
+  getAutomationTemplate,
+  parseAutomationPrompt,
+  type AutomationCreateInput,
+  type AutomationUpdateInput,
+  type ParsedAutomationDraft,
+  type ScheduleConfig,
+} from "../../lib/automations.ts";
+import { resolveTimezone } from "../../lib/system-context.ts";
+import { database } from "../database.ts";
+import { complete } from "../intelligence.ts";
+import { logDiagnosticEvent } from "../diagnostics.ts";
+import { Problem } from "../security.ts";
+import { checkAccountWideWorkersAiQuota, isWorkersAiAvailable } from "../workers-ai.ts";
+import { executeAutomation, type AutomationRow } from "./handlers.ts";
+import {
+  deriveWebhookSigningSecret,
+  sha256Hex,
+  validateMonitorUrl,
+  verifyWebhookSignature,
+} from "./security.ts";
+
+export interface DashboardSummary {
+  total: number;
+  active: number;
+  paused: number;
+  disabled: number;
+  running: number;
+  awaitingApproval: number;
+  completed: number;
+  failed: number;
+  deadLetter: number;
+  unreadNotifications: number;
+  killSwitch: boolean;
+  globalMaxConcurrent: number;
+}
+
+function validateAutomationConfig(input: Partial<AutomationCreateInput>) {
+  const url = input.eventConditions?.url ?? input.targetRef?.url;
+  if (url) {
+    const check = validateMonitorUrl(url);
+    if (!check.ok) throw new Problem(400, check.reason, { code: "ssrf_blocked" });
+  }
+}
+
+function dbError(error: { message?: string; code?: string } | null, fallback: string) {
+  if (!error) return;
+  const msg = error.message ?? "";
+  if (/relation.*does not exist|could not find the table/i.test(msg)) {
+    throw new Problem(
+      503,
+      "Automations database migration has not been applied yet. Run supabase/migrations/20261228120000_automations.sql.",
+      { code: "migration_pending" },
+    );
+  }
+  throw new Problem(503, fallback);
+}
+
+export async function writeAuditLog(entry: {
+  userId: string;
+  automationId?: string | null;
+  runId?: string | null;
+  actor: "user" | "system" | "scheduler" | "webhook" | "admin";
+  action: string;
+  detail?: Record<string, unknown>;
+}) {
+  const db = database();
+  await db
+    .from("automation_audit_logs")
+    .insert({
+      user_id: entry.userId,
+      automation_id: entry.automationId ?? null,
+      run_id: entry.runId ?? null,
+      actor: entry.actor,
+      action: entry.action,
+      detail: entry.detail ?? {},
+    })
+    .then(() => {}, () => {});
+}
+
+export async function getAutomationSettings() {
+  const db = database();
+  const res = await db
+    .from("automation_settings")
+    .select("*")
+    .eq("singleton", true)
+    .maybeSingle();
+  if (res.error) {
+    dbError(res.error, "Unable to read automation control plane settings.");
+  }
+  return {
+    killSwitch: Boolean(res.data?.kill_switch),
+    killSwitchReason: String(res.data?.kill_switch_reason ?? ""),
+    globalMaxConcurrent: Number(res.data?.global_max_concurrent ?? 6),
+    perUserMaxAutomations: Number(res.data?.per_user_max_automations ?? 25),
+    perUserMaxConcurrent: Number(res.data?.per_user_max_concurrent ?? 2),
+    perUserDailyRuns: Number(res.data?.per_user_daily_runs ?? 48),
+  };
+}
+
+export async function updateAutomationSettings(patch: {
+  killSwitch?: boolean;
+  killSwitchReason?: string;
+  globalMaxConcurrent?: number;
+}) {
+  const db = database();
+  const payload: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (typeof patch.killSwitch === "boolean") payload.kill_switch = patch.killSwitch;
+  if (typeof patch.killSwitchReason === "string") {
+    payload.kill_switch_reason = patch.killSwitchReason.slice(0, 300);
+  }
+  if (typeof patch.globalMaxConcurrent === "number") {
+    payload.global_max_concurrent = Math.max(1, Math.min(20, Math.floor(patch.globalMaxConcurrent)));
+  }
+  const res = await db
+    .from("automation_settings")
+    .update(payload)
+    .eq("singleton", true)
+    .select("*")
+    .single();
+  dbError(res.error, "Unable to update automation settings.");
+  return res.data;
+}
+
+export async function getDashboardSummary(userId: string): Promise<DashboardSummary> {
+  const db = database();
+  const res = await db.rpc("automation_dashboard_summary", { p_user_id: userId });
+  if (res.error) {
+    dbError(res.error, "Unable to load automation summary.");
+  }
+  const d = (res.data ?? {}) as Partial<DashboardSummary>;
+  return {
+    total: Number(d.total ?? 0),
+    active: Number(d.active ?? 0),
+    paused: Number(d.paused ?? 0),
+    disabled: Number(d.disabled ?? 0),
+    running: Number(d.running ?? 0),
+    awaitingApproval: Number(d.awaitingApproval ?? 0),
+    completed: Number(d.completed ?? 0),
+    failed: Number(d.failed ?? 0),
+    deadLetter: Number(d.deadLetter ?? 0),
+    unreadNotifications: Number(d.unreadNotifications ?? 0),
+    killSwitch: Boolean(d.killSwitch),
+    globalMaxConcurrent: Number(d.globalMaxConcurrent ?? 6),
+  };
+}
+
+export async function listAutomationsDashboard(
+  userId: string,
+  options: { search?: string; status?: string; limit?: number } = {},
+) {
+  const db = database();
+  const limit = Math.max(1, Math.min(100, options.limit ?? 50));
+
+  let autoQuery = db
+    .from("automations")
+    .select(
+      "id,user_id,name,description,instructions,template_id,status,trigger_type,schedule_config,timezone,event_conditions,capabilities,required_tools,target_ref,permissions,notifications,hooks,budget,webhook_key_version,conversation_id,next_run_at,last_run_at,last_status,last_error,total_runs,success_count,failure_count,consecutive_failures,created_at,updated_at",
+    )
+    .eq("user_id", userId)
+    .order("updated_at", { ascending: false })
+    .limit(limit);
+
+  if (options.status && ["active", "paused", "disabled"].includes(options.status)) {
+    autoQuery = autoQuery.eq("status", options.status);
+  }
+
+  let runsQuery = db
+    .from("automation_runs")
+    .select(
+      "id,automation_id,user_id,status,trigger_source,idempotency_key,attempt,max_attempts,scheduled_for,started_at,finished_at,output_summary,output_data,error_message,runtime_limitation,neurons_estimated,duration_ms,before_hook_result,after_hook_result,conversation_id,created_at",
+    )
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false })
+    .limit(40);
+
+  if (
+    options.status &&
+    ["queued", "running", "awaiting_approval", "completed", "failed", "cancelled", "dead_letter"].includes(
+      options.status,
+    )
+  ) {
+    runsQuery = runsQuery.eq("status", options.status);
+  }
+
+  const [summary, autoRes, runsRes, notifRes] = await Promise.all([
+    getDashboardSummary(userId),
+    autoQuery,
+    runsQuery,
+    db
+      .from("automation_notifications")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(30),
+  ]);
+
+  dbError(autoRes.error, "Unable to list automations.");
+  dbError(runsRes.error, "Unable to list automation runs.");
+
+  const search = options.search?.trim().toLowerCase() ?? "";
+  const automations = (autoRes.data ?? []).filter((a) => {
+    if (!search) return true;
+    return (
+      String(a.name ?? "").toLowerCase().includes(search) ||
+      String(a.instructions ?? "").toLowerCase().includes(search) ||
+      String(a.template_id ?? "").toLowerCase().includes(search)
+    );
+  });
+
+  return {
+    summary,
+    automations,
+    runs: runsRes.data ?? [],
+    notifications: notifRes.data ?? [],
+  };
+}
+
+export async function getAutomationDetail(userId: string, automationId: string) {
+  const db = database();
+  const [autoRes, runsRes, eventsRes, auditRes] = await Promise.all([
+    db
+      .from("automations")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("id", automationId)
+      .maybeSingle(),
+    db
+      .from("automation_runs")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("automation_id", automationId)
+      .order("created_at", { ascending: false })
+      .limit(30),
+    db
+      .from("automation_events")
+      .select("id,event_id,source,signature_valid,run_id,status,received_at")
+      .eq("user_id", userId)
+      .eq("automation_id", automationId)
+      .order("received_at", { ascending: false })
+      .limit(20),
+    db
+      .from("automation_audit_logs")
+      .select("id,actor,action,detail,run_id,created_at")
+      .eq("user_id", userId)
+      .eq("automation_id", automationId)
+      .order("created_at", { ascending: false })
+      .limit(30),
+  ]);
+  dbError(autoRes.error, "Unable to load automation.");
+  if (!autoRes.data) throw new Problem(404, "Automation not found.");
+  const row = autoRes.data as AutomationRow;
+  // Never leak webhook_token_hash to client.
+  const { webhook_token_hash: _hidden, ...safe } = row;
+  void _hidden;
+  return {
+    automation: { ...safe, hasWebhookToken: Boolean(row.webhook_token_hash) },
+    runs: runsRes.data ?? [],
+    events: eventsRes.data ?? [],
+    auditLogs: auditRes.data ?? [],
+  };
+}
+
+/**
+ * Deterministic-first NL interpreter; invokes Qwen only when ambiguous and budget allows.
+ */
+export async function interpretAutomationPrompt(
+  prompt: string,
+  defaultTimezone = "UTC",
+  useAiFallback = true,
+  signal?: AbortSignal,
+): Promise<ParsedAutomationDraft> {
+  const base = parseAutomationPrompt(prompt, defaultTimezone);
+  if (!useAiFallback || base.confidence === "high" || !signal) {
+    return base;
+  }
+  const available = await isWorkersAiAvailable();
+  if (!available) return base;
+  const quota = await checkAccountWideWorkersAiQuota(Date.now(), true).catch(() => null);
+  if (!quota?.verified || quota.remainingNeurons < 600) return base;
+
+  try {
+    let out = "";
+    const res = await complete(
+      [
+        {
+          role: "system",
+          content:
+            "Convert the user's automation request into ONE compact JSON object with optional fields: name (string), templateId (website_monitor|api_health_monitor|scheduled_reminder|conditional_notification|recurring_report|daily_research|pr_review|code_maintenance|bug_fix|auto_coding|auto_testing), triggerType (manual|once|recurring|webhook|condition), frequency (manual|once|interval|daily|weekly), intervalMinutes (int>=5), hour (0-23), minute (0-59), url (https://...), instructions (string). Return JSON only.",
+        },
+        { role: "user", content: prompt.slice(0, 1200) },
+      ],
+      AbortSignal.any([signal, AbortSignal.timeout(12000)]),
+      (c) => { out += c; },
+      true,
+      undefined,
+      undefined,
+      { taskCategory: "conversation", allowContinuation: false },
+    );
+    const parsed = z
+      .object({
+        name: z.string().min(1).max(120).optional(),
+        templateId: z.string().optional(),
+        triggerType: z.enum(["manual", "once", "recurring", "webhook", "condition"]).optional(),
+        frequency: z.enum(["manual", "once", "interval", "daily", "weekly"]).optional(),
+        intervalMinutes: z.number().int().min(5).max(10080).optional(),
+        hour: z.number().int().min(0).max(23).optional(),
+        minute: z.number().int().min(0).max(59).optional(),
+        url: z.string().url().optional(),
+        instructions: z.string().min(1).max(6000).optional(),
+      })
+      .safeParse(JSON.parse(res.text || out));
+
+    if (!parsed.success) return base;
+    const p = parsed.data;
+    const tpl = p.templateId ? getAutomationTemplate(p.templateId) : undefined;
+    const merged: AutomationCreateInput = {
+      ...base.draft,
+      ...(p.name ? { name: p.name } : {}),
+      ...(tpl ? { templateId: tpl.id, capabilities: tpl.defaults.capabilities, requiredTools: tpl.defaults.requiredTools } : {}),
+      ...(p.triggerType ? { triggerType: p.triggerType } : {}),
+      ...(p.instructions ? { instructions: p.instructions } : {}),
+      scheduleConfig: {
+        ...base.draft.scheduleConfig,
+        ...(p.frequency ? { frequency: p.frequency } : {}),
+        ...(p.intervalMinutes ? { intervalMinutes: p.intervalMinutes } : {}),
+        ...(typeof p.hour === "number" ? { hour: p.hour } : {}),
+        ...(typeof p.minute === "number" ? { minute: p.minute } : {}),
+      },
+      ...(p.url && validateMonitorUrl(p.url).ok
+        ? {
+            eventConditions: { ...base.draft.eventConditions, url: p.url },
+            targetRef: { ...base.draft.targetRef, url: p.url },
+          }
+        : {}),
+    };
+    return {
+      ...base,
+      draft: merged,
+      confidence: "medium",
+    };
+  } catch {
+    return base;
+  }
+}
+
+export async function createAutomation(
+  userId: string,
+  rawInput: AutomationCreateInput,
+  options: { generateWebhookToken?: boolean } = {},
+) {
+  const input = automationCreateSchema.parse(rawInput);
+  validateAutomationConfig(input);
+  const timezone = resolveTimezone(input.timezone);
+  const settings = await getAutomationSettings();
+  const db = database();
+
+  const countRes = await db
+    .from("automations")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId);
+  dbError(countRes.error, "Unable to check automation quota.");
+  if ((countRes.count ?? 0) >= settings.perUserMaxAutomations) {
+    throw new Problem(
+      429,
+      `Automation limit reached (${settings.perUserMaxAutomations} per account). Delete or consolidate an automation first.`,
+    );
+  }
+
+  const nextRun =
+    input.status === "active"
+      ? computeNextRunAt(input.triggerType, input.scheduleConfig, timezone, new Date())
+      : null;
+
+  let plainWebhookToken: string | undefined;
+  let webhookTokenHash: string | null = null;
+  if (input.triggerType === "webhook" || options.generateWebhookToken) {
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    plainWebhookToken = `orv_wh_${[...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+    webhookTokenHash = await sha256Hex(plainWebhookToken);
+  }
+
+  const insertRes = await db
+    .from("automations")
+    .insert({
+      user_id: userId,
+      name: input.name,
+      description: input.description,
+      instructions: input.instructions,
+      template_id: input.templateId ?? null,
+      status: input.status,
+      trigger_type: input.triggerType,
+      schedule_config: input.scheduleConfig,
+      timezone,
+      event_conditions: input.eventConditions,
+      capabilities: input.capabilities,
+      required_tools: input.requiredTools,
+      target_ref: input.targetRef,
+      permissions: input.permissions,
+      notifications: input.notifications,
+      hooks: input.hooks,
+      budget: input.budget,
+      webhook_token_hash: webhookTokenHash,
+      conversation_id: input.conversationId ?? null,
+      next_run_at: nextRun ? nextRun.toISOString() : null,
+    })
+    .select("*")
+    .single();
+  dbError(insertRes.error, "Unable to create automation.");
+
+  const row = insertRes.data as AutomationRow;
+  await writeAuditLog({
+    userId,
+    automationId: row.id,
+    actor: "user",
+    action: "create",
+    detail: { triggerType: row.trigger_type, status: row.status, templateId: row.template_id },
+  });
+
+  const { webhook_token_hash: _hidden, ...safe } = row;
+  void _hidden;
+  return {
+    automation: { ...safe, hasWebhookToken: Boolean(row.webhook_token_hash) },
+    ...(plainWebhookToken ? { webhookToken: plainWebhookToken } : {}),
+  };
+}
+
+export async function updateAutomation(
+  userId: string,
+  automationId: string,
+  rawPatch: AutomationUpdateInput,
+  options: { rotateWebhookToken?: boolean } = {},
+) {
+  const patch = automationUpdateSchema.parse(rawPatch);
+  validateAutomationConfig(patch);
+  const db = database();
+  const existingRes = await db
+    .from("automations")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("id", automationId)
+    .maybeSingle();
+  dbError(existingRes.error, "Unable to load automation.");
+  if (!existingRes.data) throw new Problem(404, "Automation not found.");
+  const existing = existingRes.data as AutomationRow;
+
+  const status = patch.status ?? existing.status;
+  const triggerType = patch.triggerType ?? existing.trigger_type;
+  const scheduleConfig = (patch.scheduleConfig ?? existing.schedule_config) as ScheduleConfig;
+  const timezone = resolveTimezone(patch.timezone ?? existing.timezone);
+
+  const nextRun =
+    status === "active"
+      ? computeNextRunAt(triggerType, scheduleConfig, timezone, new Date())
+      : null;
+
+  const updatePayload: Record<string, unknown> = {
+    updated_at: new Date().toISOString(),
+    next_run_at: nextRun ? nextRun.toISOString() : null,
+  };
+  if (patch.name !== undefined) updatePayload.name = patch.name;
+  if (patch.description !== undefined) updatePayload.description = patch.description;
+  if (patch.instructions !== undefined) updatePayload.instructions = patch.instructions;
+  if (patch.templateId !== undefined) updatePayload.template_id = patch.templateId;
+  if (patch.status !== undefined) updatePayload.status = patch.status;
+  if (patch.triggerType !== undefined) updatePayload.trigger_type = patch.triggerType;
+  if (patch.scheduleConfig !== undefined) updatePayload.schedule_config = patch.scheduleConfig;
+  if (patch.timezone !== undefined) updatePayload.timezone = timezone;
+  if (patch.eventConditions !== undefined) updatePayload.event_conditions = patch.eventConditions;
+  if (patch.capabilities !== undefined) updatePayload.capabilities = patch.capabilities;
+  if (patch.requiredTools !== undefined) updatePayload.required_tools = patch.requiredTools;
+  if (patch.targetRef !== undefined) updatePayload.target_ref = patch.targetRef;
+  if (patch.permissions !== undefined) updatePayload.permissions = patch.permissions;
+  if (patch.notifications !== undefined) updatePayload.notifications = patch.notifications;
+  if (patch.hooks !== undefined) updatePayload.hooks = patch.hooks;
+  if (patch.budget !== undefined) updatePayload.budget = patch.budget;
+
+  let newWebhookToken: string | undefined;
+  if (options.rotateWebhookToken) {
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    newWebhookToken = `orv_wh_${[...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+    updatePayload.webhook_token_hash = await sha256Hex(newWebhookToken);
+    updatePayload.webhook_key_version = (existing.webhook_key_version ?? 1) + 1;
+  }
+
+  const res = await db
+    .from("automations")
+    .update(updatePayload)
+    .eq("user_id", userId)
+    .eq("id", automationId)
+    .select("*")
+    .single();
+  dbError(res.error, "Unable to update automation.");
+
+  await writeAuditLog({
+    userId,
+    automationId,
+    actor: "user",
+    action: patch.status ? `status:${patch.status}` : "update",
+    detail: { rotatedToken: Boolean(newWebhookToken) },
+  });
+
+  const row = res.data as AutomationRow;
+  const { webhook_token_hash: _hidden, ...safe } = row;
+  void _hidden;
+  return {
+    automation: { ...safe, hasWebhookToken: Boolean(row.webhook_token_hash) },
+    ...(newWebhookToken ? { webhookToken: newWebhookToken } : {}),
+  };
+}
+
+export async function duplicateAutomation(userId: string, automationId: string) {
+  const { automation } = await getAutomationDetail(userId, automationId);
+  return createAutomation(userId, {
+    name: `${automation.name.slice(0, 108)} (Copy)`,
+    description: automation.description,
+    instructions: automation.instructions,
+    templateId: automation.template_id,
+    status: "paused",
+    triggerType: automation.trigger_type,
+    scheduleConfig: automation.schedule_config as ScheduleConfig,
+    timezone: automation.timezone,
+    eventConditions: automation.event_conditions,
+    capabilities: automation.capabilities as AutomationCreateInput["capabilities"],
+    requiredTools: automation.required_tools as AutomationCreateInput["requiredTools"],
+    targetRef: automation.target_ref,
+    permissions: automation.permissions,
+    notifications: {
+      onSuccess: automation.notifications?.onSuccess ?? true,
+      onFailure: automation.notifications?.onFailure ?? true,
+      onCondition: automation.notifications?.onCondition ?? true,
+      inApp: automation.notifications?.inApp ?? true,
+      inChat: automation.notifications?.inChat ?? true,
+    },
+    hooks: automation.hooks,
+    budget: automation.budget,
+    conversationId: automation.conversation_id,
+  });
+}
+
+export async function deleteAutomation(userId: string, automationId: string) {
+  const db = database();
+  const res = await db
+    .from("automations")
+    .delete()
+    .eq("user_id", userId)
+    .eq("id", automationId)
+    .select("id")
+    .maybeSingle();
+  dbError(res.error, "Unable to delete automation.");
+  if (!res.data) throw new Problem(404, "Automation not found.");
+  await writeAuditLog({
+    userId,
+    automationId: null,
+    actor: "user",
+    action: "delete",
+    detail: { deletedId: automationId },
+  });
+  return { ok: true, id: automationId };
+}
+
+export async function enqueueRun(params: {
+  automation: AutomationRow;
+  triggerSource: "manual" | "schedule" | "webhook" | "condition" | "retry" | "chat";
+  idempotencyKey: string;
+  inputPayload?: Record<string, unknown>;
+  scheduledFor?: string | null;
+}) {
+  const settings = await getAutomationSettings();
+  if (settings.killSwitch) {
+    throw new Problem(
+      503,
+      settings.killSwitchReason || "Automations are temporarily paused by the emergency kill switch.",
+      { code: "kill_switch" },
+    );
+  }
+
+  const db = database();
+  const since = new Date(Date.now() - 86_400_000).toISOString();
+  const dailyCap = Math.min(
+    settings.perUserDailyRuns,
+    params.automation.budget?.maxRunsPerDay ?? settings.perUserDailyRuns,
+  );
+  const dailyRes = await db
+    .from("automation_runs")
+    .select("id", { count: "exact", head: true })
+    .eq("automation_id", params.automation.id)
+    .gte("created_at", since);
+  dbError(dailyRes.error, "Unable to check daily execution budget.");
+  if ((dailyRes.count ?? 0) >= dailyCap) {
+    throw new Problem(429, `Daily automation run budget reached (${dailyCap}/day).`);
+  }
+
+  // Idempotent lookup first to avoid duplicate runs on retries.
+  const existing = await db
+    .from("automation_runs")
+    .select("*")
+    .eq("automation_id", params.automation.id)
+    .eq("idempotency_key", params.idempotencyKey)
+    .maybeSingle();
+  if (existing.data) {
+    return { run: existing.data, deduplicated: true };
+  }
+
+  const insert = await db
+    .from("automation_runs")
+    .insert({
+      automation_id: params.automation.id,
+      user_id: params.automation.user_id,
+      status: "queued",
+      trigger_source: params.triggerSource,
+      idempotency_key: params.idempotencyKey,
+      max_attempts: Math.max(1, Math.min(5, (params.automation.budget?.maxRetries ?? 2) + 1)),
+      scheduled_for: params.scheduledFor ?? null,
+      input_payload: params.inputPayload ?? {},
+      conversation_id: params.automation.conversation_id ?? null,
+    })
+    .select("*")
+    .single();
+  if (insert.error && insert.error.code === "23505") {
+    const again = await db
+      .from("automation_runs")
+      .select("*")
+      .eq("automation_id", params.automation.id)
+      .eq("idempotency_key", params.idempotencyKey)
+      .single();
+    return { run: again.data, deduplicated: true };
+  }
+  dbError(insert.error, "Unable to enqueue automation run.");
+  return { run: insert.data, deduplicated: false };
+}
+
+async function processClaimedRun(params: {
+  workerId: string;
+  runId: string;
+  automation: AutomationRow;
+  inputPayload: Record<string, unknown>;
+  approved?: boolean;
+  signal: AbortSignal;
+}) {
+  const db = database();
+  const result = await executeAutomation({
+    automation: params.automation,
+    runId: params.runId,
+    inputPayload: params.inputPayload,
+    approved: params.approved,
+    signal: params.signal,
+  });
+
+  if (result.steps.length > 0) {
+    await db
+      .from("automation_run_steps")
+      .upsert(
+        result.steps.map((s, idx) => ({
+          run_id: params.runId,
+          automation_id: params.automation.id,
+          user_id: params.automation.user_id,
+          step_index: idx,
+          phase: s.phase,
+          name: s.name,
+          status: s.status,
+          detail: s.detail,
+          duration_ms: s.durationMs,
+          meta: s.meta ?? {},
+        })),
+        { onConflict: "run_id,step_index" },
+      );
+  }
+
+  const finalStatusRes = await db.rpc("automation_complete_run", {
+    p_worker_id: params.workerId,
+    p_run_id: params.runId,
+    p_outcome: result.outcome,
+    p_summary: result.summary,
+    p_data: result.data,
+    p_error: result.error ?? null,
+    p_neurons: result.neuronsEstimated,
+    p_retry_delay_seconds: 60,
+    p_runtime_limitation: result.runtimeLimitation ?? null,
+    p_before_hook: result.beforeHook,
+    p_after_hook: result.afterHook,
+  });
+  const finalStatus = String(finalStatusRes.data ?? result.outcome);
+
+  if (result.shouldNotify || finalStatus === "dead_letter") {
+    await db.from("automation_notifications").insert({
+      user_id: params.automation.user_id,
+      automation_id: params.automation.id,
+      run_id: params.runId,
+      conversation_id: params.automation.conversation_id ?? null,
+      kind: finalStatus === "dead_letter" ? "dead_letter" : result.notificationKind,
+      severity: finalStatus === "dead_letter" ? "error" : result.notificationSeverity,
+      title:
+        finalStatus === "dead_letter"
+          ? `${params.automation.name} moved to dead-letter`
+          : result.notificationKind === "approval_required"
+            ? `Approval required: ${params.automation.name}`
+            : params.automation.name,
+      body: result.summary.slice(0, 1800),
+      meta: { status: finalStatus, neurons: result.neuronsEstimated },
+    });
+  }
+
+  logDiagnosticEvent(finalStatus === "failed" || finalStatus === "dead_letter" ? "warn" : "info", {
+    scope: "run",
+    event: "automation_run",
+    requestId: params.runId,
+    kind: params.automation.template_id ?? "custom",
+    errorCategory: finalStatus,
+    estimatedNeurons: result.neuronsEstimated,
+  });
+
+  return { status: finalStatus, result };
+}
+
+export async function runAutomationNow(
+  userId: string,
+  automationId: string,
+  options: {
+    idempotencyKey?: string;
+    inputPayload?: Record<string, unknown>;
+    approved?: boolean;
+    signal: AbortSignal;
+  },
+) {
+  const db = database();
+  const autoRes = await db
+    .from("automations")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("id", automationId)
+    .maybeSingle();
+  dbError(autoRes.error, "Unable to load automation.");
+  if (!autoRes.data) throw new Problem(404, "Automation not found.");
+  const automation = autoRes.data as AutomationRow;
+  const key = options.idempotencyKey?.trim() || `manual:${crypto.randomUUID()}`;
+  const enqueued = await enqueueRun({
+    automation,
+    triggerSource: "manual",
+    idempotencyKey: key,
+    inputPayload: options.inputPayload,
+  });
+  if (enqueued.deduplicated) {
+    return { run: enqueued.run, deduplicated: true };
+  }
+
+  const workerId = `inline:${crypto.randomUUID().slice(0, 12)}`;
+  const claimRes = await db
+    .from("automation_runs")
+    .update({
+      status: "running",
+      attempt: 1,
+      lease_owner: workerId,
+      lease_expires_at: new Date(Date.now() + 90_000).toISOString(),
+      heartbeat_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", enqueued.run.id)
+    .eq("status", "queued")
+    .select("*")
+    .maybeSingle();
+
+  if (!claimRes.data) {
+    return { run: enqueued.run, deduplicated: false };
+  }
+
+  const processed = await processClaimedRun({
+    workerId,
+    runId: enqueued.run.id,
+    automation,
+    inputPayload: options.inputPayload ?? {},
+    approved: options.approved,
+    signal: options.signal,
+  });
+
+  await writeAuditLog({
+    userId,
+    automationId,
+    runId: enqueued.run.id,
+    actor: "user",
+    action: "run_now",
+    detail: { status: processed.status },
+  });
+
+  const refreshed = await db
+    .from("automation_runs")
+    .select("*")
+    .eq("id", enqueued.run.id)
+    .single();
+  return { run: refreshed.data ?? enqueued.run, deduplicated: false, status: processed.status };
+}
+
+export async function controlAutomationRun(
+  userId: string,
+  runId: string,
+  action: "cancel" | "approve" | "reject" | "retry",
+  signal: AbortSignal,
+) {
+  const db = database();
+  const runRes = await db
+    .from("automation_runs")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("id", runId)
+    .maybeSingle();
+  dbError(runRes.error, "Unable to load run.");
+  if (!runRes.data) throw new Problem(404, "Execution run not found.");
+  const run = runRes.data;
+
+  if (action === "cancel") {
+    if (!["queued", "running", "awaiting_approval", "paused"].includes(run.status)) {
+      throw new Problem(409, `Cannot cancel a run in state "${run.status}".`);
+    }
+    await db
+      .from("automation_runs")
+      .update({
+        status: "cancelled",
+        lease_owner: null,
+        lease_expires_at: null,
+        finished_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", runId)
+      .eq("user_id", userId);
+    await writeAuditLog({ userId, automationId: run.automation_id, runId, actor: "user", action: "cancel_run" });
+    return { ok: true, status: "cancelled" };
+  }
+
+  if (action === "reject") {
+    if (run.status !== "awaiting_approval") {
+      throw new Problem(409, "Run is not awaiting approval.");
+    }
+    await db
+      .from("automation_runs")
+      .update({
+        status: "cancelled",
+        output_summary: "Execution rejected by user at approval gate.",
+        finished_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", runId)
+      .eq("user_id", userId);
+    await writeAuditLog({ userId, automationId: run.automation_id, runId, actor: "user", action: "reject_run" });
+    return { ok: true, status: "cancelled" };
+  }
+
+  const autoRes = await db
+    .from("automations")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("id", run.automation_id)
+    .single();
+  dbError(autoRes.error, "Unable to load parent automation.");
+  const automation = autoRes.data as AutomationRow;
+
+  if (action === "approve") {
+    if (run.status !== "awaiting_approval") {
+      throw new Problem(409, "Run is not awaiting approval.");
+    }
+    const workerId = `approve:${crypto.randomUUID().slice(0, 12)}`;
+    await db
+      .from("automation_runs")
+      .update({
+        status: "running",
+        lease_owner: workerId,
+        lease_expires_at: new Date(Date.now() + 90_000).toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", runId)
+      .eq("user_id", userId);
+    const out = await processClaimedRun({
+      workerId,
+      runId,
+      automation,
+      inputPayload: (run.input_payload ?? {}) as Record<string, unknown>,
+      approved: true,
+      signal,
+    });
+    await writeAuditLog({ userId, automationId: run.automation_id, runId, actor: "user", action: "approve_run", detail: { status: out.status } });
+    return { ok: true, status: out.status };
+  }
+
+  // retry
+  if (!["failed", "dead_letter", "cancelled"].includes(run.status)) {
+    throw new Problem(409, "Only failed, dead-letter, or cancelled runs can be retried.");
+  }
+  return runAutomationNow(userId, automation.id, {
+    idempotencyKey: `retry:${runId}:${Date.now()}`,
+    inputPayload: (run.input_payload ?? {}) as Record<string, unknown>,
+    signal,
+  });
+}
+
+export async function getRunDetail(userId: string, runId: string) {
+  const db = database();
+  const [runRes, stepsRes] = await Promise.all([
+    db.from("automation_runs").select("*").eq("user_id", userId).eq("id", runId).maybeSingle(),
+    db
+      .from("automation_run_steps")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("run_id", runId)
+      .order("step_index", { ascending: true }),
+  ]);
+  dbError(runRes.error, "Unable to load execution run.");
+  if (!runRes.data) throw new Problem(404, "Execution run not found.");
+  return { run: runRes.data, steps: stepsRes.data ?? [] };
+}
+
+export async function ingestWebhookEvent(params: {
+  automationId: string;
+  rawBody: string;
+  headers: Headers;
+  payload: Record<string, unknown>;
+}) {
+  const db = database();
+  const autoRes = await db
+    .from("automations")
+    .select("*")
+    .eq("id", params.automationId)
+    .maybeSingle();
+  if (autoRes.error || !autoRes.data) {
+    throw new Problem(404, "Webhook endpoint not found.");
+  }
+  const automation = autoRes.data as AutomationRow;
+  if (automation.trigger_type !== "webhook") {
+    throw new Problem(400, "This automation is not configured for webhook triggers.");
+  }
+  if (automation.status !== "active") {
+    throw new Problem(409, "Automation is paused or disabled.");
+  }
+
+  const verify = await verifyWebhookSignature({
+    rawBody: params.rawBody,
+    timestampHeader: params.headers.get("x-orivelo-timestamp"),
+    signatureHeader: params.headers.get("x-orivelo-signature"),
+    bearerHeader: params.headers.get("authorization"),
+    automationId: automation.id,
+    keyVersion: automation.webhook_key_version ?? 1,
+    storedTokenHash: automation.webhook_token_hash,
+  });
+  if (!verify.ok) {
+    throw new Problem(401, verify.reason, { code: "webhook_unauthorized" });
+  }
+
+  const rawEventId =
+    params.headers.get("x-orivelo-event-id")?.trim() ||
+    params.headers.get("x-github-delivery")?.trim() ||
+    (await sha256Hex(`${params.automationId}:${params.rawBody}`)).slice(0, 48);
+
+  const eventInsert = await db
+    .from("automation_events")
+    .insert({
+      automation_id: automation.id,
+      user_id: automation.user_id,
+      event_id: rawEventId.slice(0, 160),
+      source: params.headers.get("x-github-event")?.slice(0, 60) || verify.method,
+      signature_valid: true,
+      payload: params.payload,
+      status: "accepted",
+    })
+    .select("id")
+    .single();
+
+  if (eventInsert.error && eventInsert.error.code === "23505") {
+    return { ok: true, deduplicated: true, eventId: rawEventId };
+  }
+  dbError(eventInsert.error, "Unable to persist webhook event.");
+
+  const enqueued = await enqueueRun({
+    automation,
+    triggerSource: "webhook",
+    idempotencyKey: `wh:${rawEventId}`,
+    inputPayload: params.payload,
+  });
+
+  if (eventInsert.data?.id && enqueued.run?.id) {
+    await db
+      .from("automation_events")
+      .update({ run_id: enqueued.run.id })
+      .eq("id", eventInsert.data.id);
+  }
+
+  await writeAuditLog({
+    userId: automation.user_id,
+    automationId: automation.id,
+    runId: enqueued.run?.id ?? null,
+    actor: "webhook",
+    action: "webhook_triggered",
+    detail: { eventId: rawEventId, method: verify.method },
+  });
+
+  return { ok: true, deduplicated: enqueued.deduplicated, runId: enqueued.run?.id, eventId: rawEventId };
+}
+
+/**
+ * Background Cron / Scheduler Dispatcher.
+ * 1. Materializes due scheduled automations atomically & advances `next_run_at`.
+ * 2. Claims queued or expired-lease runs via `automation_claim_due` (respecting kill switch & concurrency).
+ * 3. Executes up to `maxBatch` runs within bounded time budget.
+ */
+export async function dispatchDueAutomations(options: {
+  workerId?: string;
+  maxBatch?: number;
+  signal?: AbortSignal;
+} = {}) {
+  const settings = await getAutomationSettings();
+  if (settings.killSwitch) {
+    return { skipped: true, reason: "kill_switch", materialized: 0, processed: 0 };
+  }
+  const db = database();
+  const workerId = options.workerId ?? `cron:${crypto.randomUUID().slice(0, 12)}`;
+  const maxBatch = Math.max(1, Math.min(8, options.maxBatch ?? 4));
+  const now = new Date();
+  let materialized = 0;
+
+  // Step 1: Materialize due scheduled automations
+  const dueRes = await db
+    .from("automations")
+    .select("*")
+    .eq("status", "active")
+    .not("next_run_at", "is", null)
+    .lte("next_run_at", now.toISOString())
+    .order("next_run_at", { ascending: true })
+    .limit(10);
+
+  if (!dueRes.error && Array.isArray(dueRes.data)) {
+    for (const row of dueRes.data as AutomationRow[]) {
+      const dueAt = row.next_run_at!;
+      const schedule = row.schedule_config as ScheduleConfig;
+      const next =
+        row.trigger_type === "once"
+          ? null
+          : computeNextRunAt(row.trigger_type, schedule, row.timezone, now);
+
+      // Optimistic CAS update prevents duplicate schedule enqueues across concurrent cron ticks.
+      const advanced = await db
+        .from("automations")
+        .update({
+          next_run_at: next ? next.toISOString() : null,
+          ...(row.trigger_type === "once" ? { status: "paused" } : {}),
+          updated_at: now.toISOString(),
+        })
+        .eq("id", row.id)
+        .eq("status", "active")
+        .eq("next_run_at", dueAt)
+        .select("id")
+        .maybeSingle();
+
+      if (!advanced.data) continue;
+
+      try {
+        await enqueueRun({
+          automation: row,
+          triggerSource: row.trigger_type === "condition" ? "condition" : "schedule",
+          idempotencyKey: `sched:${dueAt}`,
+          scheduledFor: dueAt,
+        });
+        materialized += 1;
+      } catch {
+        // Quota or kill-switch blocked enqueue; next_run_at already advanced to avoid hot-looping.
+      }
+    }
+  }
+
+  // Step 2: Claim and execute ready/reclaimed runs
+  let processed = 0;
+  const results: Array<{ runId: string; status: string; reclaimed: boolean }> = [];
+  for (let i = 0; i < maxBatch; i++) {
+    if (options.signal?.aborted) break;
+    const claim = await db.rpc("automation_claim_due", {
+      p_worker_id: workerId,
+      p_lease_seconds: 90,
+    });
+    if (claim.error || !Array.isArray(claim.data) || claim.data.length === 0) break;
+    const claimed = claim.data[0] as {
+      run_id: string;
+      automation_id: string;
+      user_id: string;
+      input_payload: Record<string, unknown>;
+      reclaimed: boolean;
+    };
+    const autoRes = await db
+      .from("automations")
+      .select("*")
+      .eq("id", claimed.automation_id)
+      .maybeSingle();
+    if (!autoRes.data) {
+      await db.rpc("automation_complete_run", {
+        p_worker_id: workerId,
+        p_run_id: claimed.run_id,
+        p_outcome: "failed",
+        p_error: "Parent automation was deleted.",
+      });
+      continue;
+    }
+    const out = await processClaimedRun({
+      workerId,
+      runId: claimed.run_id,
+      automation: autoRes.data as AutomationRow,
+      inputPayload: claimed.input_payload ?? {},
+      signal: options.signal ?? AbortSignal.timeout(45_000),
+    });
+    processed += 1;
+    results.push({ runId: claimed.run_id, status: out.status, reclaimed: claimed.reclaimed });
+  }
+
+  return { skipped: false, materialized, processed, results };
+}
+
+export async function markNotificationsRead(userId: string, notificationIds?: string[]) {
+  const db = database();
+  let query = db
+    .from("automation_notifications")
+    .update({ read_at: new Date().toISOString() })
+    .eq("user_id", userId)
+    .is("read_at", null);
+  if (notificationIds?.length) {
+    query = query.in("id", notificationIds.slice(0, 50));
+  }
+  const res = await query;
+  dbError(res.error, "Unable to update notifications.");
+  return { ok: true };
+}
+
+export { deriveWebhookSigningSecret };

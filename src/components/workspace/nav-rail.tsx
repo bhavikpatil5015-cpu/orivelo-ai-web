@@ -4,6 +4,7 @@ import Link from "next/link";
 import {
   MessageSquare,
   Bot,
+  Workflow,
   Settings,
   User,
 } from "lucide-react";
@@ -14,6 +15,7 @@ import { BRAND } from "@/lib/brand";
 const primaryItems: [View, string, typeof MessageSquare][] = [
   ["assistant", BRAND.products.chat, MessageSquare],
   ["agent", BRAND.products.agent, Bot],
+  ["automations", "Automations", Workflow],
 ];
 
 export function NavRail({

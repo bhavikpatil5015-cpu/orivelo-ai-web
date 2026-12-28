@@ -1,0 +1,1236 @@
+/**
+ * Orivelo AI — Core Automations Domain, Timezone Scheduler, Templates & NL Parser
+ *
+ * Pure, zero-dependency (except zod) module shared across server routes,
+ * Cloudflare Workers, Node tests, and client dashboard.
+ *
+ * Guarantees:
+ * - Deterministic scheduling using Intl.DateTimeFormat (no extra deps)
+ * - No Cloud Agents, no new AI providers (Qwen stays sole inference provider)
+ * - Explicit runtime honesty flags for capabilities that need external auth/runtime
+ */
+
+import { z } from "zod";
+import { resolveTimezone } from "./system-context.ts";
+
+export const AUTOMATION_TEMPLATE_IDS = [
+  "auto_coding",
+  "bug_fix",
+  "pr_review",
+  "code_maintenance",
+  "auto_testing",
+  "daily_research",
+  "website_monitor",
+  "api_health_monitor",
+  "scheduled_reminder",
+  "recurring_report",
+  "conditional_notification",
+] as const;
+
+export type AutomationTemplateId = (typeof AUTOMATION_TEMPLATE_IDS)[number];
+
+export const AUTOMATION_STATUSES = ["active", "paused", "disabled"] as const;
+export type AutomationStatus = (typeof AUTOMATION_STATUSES)[number];
+
+export const AUTOMATION_TRIGGER_TYPES = [
+  "manual",
+  "once",
+  "recurring",
+  "webhook",
+  "condition",
+] as const;
+export type AutomationTriggerType = (typeof AUTOMATION_TRIGGER_TYPES)[number];
+
+export const AUTOMATION_RUN_STATUSES = [
+  "queued",
+  "running",
+  "awaiting_approval",
+  "paused",
+  "completed",
+  "failed",
+  "cancelled",
+  "dead_letter",
+] as const;
+export type AutomationRunStatus = (typeof AUTOMATION_RUN_STATUSES)[number];
+
+export const AUTOMATION_TOOLS = [
+  "http_monitor",
+  "web_search",
+  "qwen_ai",
+  "studio_files",
+  "github_read",
+  "github_write",
+  "command_exec",
+  "notifications",
+] as const;
+export type AutomationTool = (typeof AUTOMATION_TOOLS)[number];
+
+export const AUTOMATION_CAPABILITIES = [
+  "conversation",
+  "research",
+  "coding",
+  "debugging",
+  "testing",
+  "github",
+  "scheduling",
+  "monitoring",
+  "background_automation",
+] as const;
+export type AutomationCapability = (typeof AUTOMATION_CAPABILITIES)[number];
+
+export const scheduleConfigSchema = z.object({
+  frequency: z
+    .enum(["manual", "once", "interval", "daily", "weekly", "cron"])
+    .default("daily"),
+  runAt: z.string().datetime().optional(),
+  intervalMinutes: z.number().int().min(5).max(10080).optional(),
+  hour: z.number().int().min(0).max(23).optional(),
+  minute: z.number().int().min(0).max(59).optional(),
+  daysOfWeek: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+  cron: z.string().trim().min(9).max(80).optional(),
+  missedPolicy: z.enum(["skip", "run_once"]).default("run_once"),
+});
+export type ScheduleConfig = z.infer<typeof scheduleConfigSchema>;
+
+export const eventConditionsSchema = z.object({
+  url: z.string().url().max(500).optional(),
+  method: z.enum(["GET", "HEAD"]).default("GET").optional(),
+  expectedStatus: z.number().int().min(100).max(599).default(200).optional(),
+  maxLatencyMs: z.number().int().min(100).max(15000).optional(),
+  bodyContains: z.string().max(200).optional(),
+  jsonPathEquals: z
+    .object({
+      path: z.string().trim().min(1).max(120),
+      value: z.string().max(200),
+    })
+    .optional(),
+  eventType: z.string().trim().max(80).optional(),
+  notifyOn: z.enum(["always", "on_failure", "on_change"]).default("on_failure").optional(),
+  metricThreshold: z
+    .object({
+      metric: z.enum(["failure_count", "consecutive_failures", "latency_ms", "daily_runs"]),
+      op: z.enum(["gt", "gte", "lt", "lte", "eq"]),
+      value: z.number().finite(),
+    })
+    .optional(),
+});
+export type EventConditions = z.infer<typeof eventConditionsSchema>;
+
+export const targetRefSchema = z.object({
+  projectId: z.string().trim().min(1).max(100).optional(),
+  projectName: z.string().trim().max(120).optional(),
+  githubRepo: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+    .optional(),
+  prNumber: z.number().int().min(1).max(10000000).optional(),
+  url: z.string().url().max(500).optional(),
+});
+export type TargetRef = z.infer<typeof targetRefSchema>;
+
+export const permissionsSchema = z.object({
+  allowNetworkRead: z.boolean().default(true),
+  allowAiInference: z.boolean().default(true),
+  allowRepoRead: z.boolean().default(false),
+  allowRepoWrite: z.boolean().default(false),
+  allowDestructive: z.boolean().default(false),
+  allowMerge: z.boolean().default(false),
+  allowDeploy: z.boolean().default(false),
+  requireApprovalForWrites: z.boolean().default(true),
+});
+export type AutomationPermissions = z.infer<typeof permissionsSchema>;
+
+export const notificationsSchema = z.object({
+  onSuccess: z.boolean().default(true),
+  onFailure: z.boolean().default(true),
+  onCondition: z.boolean().default(true),
+  inApp: z.boolean().default(true),
+  inChat: z.boolean().default(true),
+});
+export type AutomationNotifications = z.infer<typeof notificationsSchema>;
+
+export const hooksSchema = z.object({
+  before: z
+    .object({
+      enabled: z.boolean().default(false),
+      checkQuota: z.boolean().default(true),
+      checkKillSwitch: z.boolean().default(true),
+      note: z.string().max(240).optional(),
+    })
+    .optional(),
+  after: z
+    .object({
+      enabled: z.boolean().default(false),
+      notifyOnResult: z.boolean().default(true),
+      verifyOutput: z.boolean().default(true),
+      note: z.string().max(240).optional(),
+    })
+    .optional(),
+});
+export type AutomationHooks = z.infer<typeof hooksSchema>;
+
+export const budgetSchema = z.object({
+  maxRunsPerDay: z.number().int().min(1).max(144).default(24),
+  maxNeuronsPerRun: z.number().int().min(0).max(4000).default(1500),
+  maxRetries: z.number().int().min(0).max(4).default(2),
+  timeoutSeconds: z.number().int().min(10).max(120).default(60),
+  maxRepairLoops: z.number().int().min(0).max(3).default(2),
+  maxHookDepth: z.number().int().min(1).max(3).default(2),
+});
+export type AutomationBudget = z.infer<typeof budgetSchema>;
+
+export const automationCreateSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(500).default(""),
+  instructions: z.string().trim().min(1).max(6000),
+  templateId: z.enum(AUTOMATION_TEMPLATE_IDS).nullable().optional(),
+  status: z.enum(AUTOMATION_STATUSES).default("active"),
+  triggerType: z.enum(AUTOMATION_TRIGGER_TYPES),
+  scheduleConfig: scheduleConfigSchema.default({ frequency: "manual", missedPolicy: "run_once" }),
+  timezone: z.string().trim().min(1).max(80).default("UTC"),
+  eventConditions: eventConditionsSchema.default({}),
+  capabilities: z.array(z.enum(AUTOMATION_CAPABILITIES)).max(12).default(["background_automation"]),
+  requiredTools: z.array(z.enum(AUTOMATION_TOOLS)).max(12).default(["notifications"]),
+  targetRef: targetRefSchema.default({}),
+  permissions: permissionsSchema.default({
+    allowNetworkRead: true,
+    allowAiInference: true,
+    allowRepoRead: false,
+    allowRepoWrite: false,
+    allowDestructive: false,
+    allowMerge: false,
+    allowDeploy: false,
+    requireApprovalForWrites: true,
+  }),
+  notifications: notificationsSchema.default({
+    onSuccess: true,
+    onFailure: true,
+    onCondition: true,
+    inApp: true,
+    inChat: true,
+  }),
+  hooks: hooksSchema.default({}),
+  budget: budgetSchema.default({
+    maxRunsPerDay: 24,
+    maxNeuronsPerRun: 1500,
+    maxRetries: 2,
+    timeoutSeconds: 60,
+    maxRepairLoops: 2,
+    maxHookDepth: 2,
+  }),
+  conversationId: z.string().min(1).max(128).nullable().optional(),
+});
+export type AutomationCreateInput = z.infer<typeof automationCreateSchema>;
+
+export const automationUpdateSchema = automationCreateSchema.partial();
+export type AutomationUpdateInput = z.infer<typeof automationUpdateSchema>;
+
+export interface AutomationTemplate {
+  id: AutomationTemplateId;
+  name: string;
+  category: "Engineering" | "Monitoring" | "Research" | "Operations";
+  summary: string;
+  executionMode: "deterministic" | "hybrid" | "ai_agent";
+  backgroundReady: boolean;
+  runtimeNote: string;
+  defaults: Omit<AutomationCreateInput, "name" | "description"> & {
+    name: string;
+    description: string;
+  };
+}
+
+export const AUTOMATION_TEMPLATES: readonly AutomationTemplate[] = [
+  {
+    id: "website_monitor",
+    name: "Website Monitoring",
+    category: "Monitoring",
+    summary: "Check HTTPS uptime, status code, response latency, and keyword presence with zero AI cost.",
+    executionMode: "deterministic",
+    backgroundReady: true,
+    runtimeNote: "Runs fully server-side with strict SSRF protection and zero Workers AI neurons.",
+    defaults: {
+      name: "Website Uptime Monitor",
+      description: "Monitors a public HTTPS site and alerts on downtime or slow responses.",
+      instructions: "Check the configured HTTPS website URL, verify status 200 and latency threshold, and notify on failure.",
+      templateId: "website_monitor",
+      status: "paused",
+      triggerType: "recurring",
+      scheduleConfig: { frequency: "interval", intervalMinutes: 30, missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { url: "https://example.com", method: "GET", expectedStatus: 200, maxLatencyMs: 4000, notifyOn: "on_failure" },
+      capabilities: ["monitoring", "scheduling", "background_automation"],
+      requiredTools: ["http_monitor", "notifications"],
+      targetRef: { url: "https://example.com" },
+      permissions: {
+        allowNetworkRead: true,
+        allowAiInference: false,
+        allowRepoRead: false,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: false, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 48, maxNeuronsPerRun: 0, maxRetries: 1, timeoutSeconds: 20, maxRepairLoops: 0, maxHookDepth: 1 },
+    },
+  },
+  {
+    id: "api_health_monitor",
+    name: "API Health Monitoring",
+    category: "Monitoring",
+    summary: "Probe JSON API health endpoints, check latency budgets, and verify expected payload fields.",
+    executionMode: "deterministic",
+    backgroundReady: true,
+    runtimeNote: "Runs fully server-side using deterministic fetch checks and zero AI tokens.",
+    defaults: {
+      name: "API Health Check",
+      description: "Validates API HTTP status, latency, and JSON body health field.",
+      instructions: "Probe the configured HTTPS API health endpoint and verify HTTP 200 plus expected JSON status field.",
+      templateId: "api_health_monitor",
+      status: "paused",
+      triggerType: "recurring",
+      scheduleConfig: { frequency: "interval", intervalMinutes: 15, missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { url: "https://example.com", method: "GET", expectedStatus: 200, maxLatencyMs: 3000, notifyOn: "on_failure" },
+      capabilities: ["monitoring", "scheduling", "background_automation"],
+      requiredTools: ["http_monitor", "notifications"],
+      targetRef: { url: "https://example.com" },
+      permissions: {
+        allowNetworkRead: true,
+        allowAiInference: false,
+        allowRepoRead: false,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: false, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 96, maxNeuronsPerRun: 0, maxRetries: 1, timeoutSeconds: 20, maxRepairLoops: 0, maxHookDepth: 1 },
+    },
+  },
+  {
+    id: "scheduled_reminder",
+    name: "Scheduled Reminders",
+    category: "Operations",
+    summary: "Timezone-aware one-time or recurring reminders delivered to your inbox and chat.",
+    executionMode: "deterministic",
+    backgroundReady: true,
+    runtimeNote: "Deterministic server-side reminder delivery with zero AI usage.",
+    defaults: {
+      name: "Daily Standup Reminder",
+      description: "Sends a concise scheduled reminder at the configured local time.",
+      instructions: "Review today's open tasks, active deployments, and pending pull requests.",
+      templateId: "scheduled_reminder",
+      status: "paused",
+      triggerType: "recurring",
+      scheduleConfig: { frequency: "daily", hour: 9, minute: 0, missedPolicy: "run_once" },
+      timezone: "UTC",
+      eventConditions: { notifyOn: "always" },
+      capabilities: ["scheduling", "background_automation"],
+      requiredTools: ["notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: false,
+        allowAiInference: false,
+        allowRepoRead: false,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: {},
+      budget: { maxRunsPerDay: 4, maxNeuronsPerRun: 0, maxRetries: 1, timeoutSeconds: 15, maxRepairLoops: 0, maxHookDepth: 1 },
+    },
+  },
+  {
+    id: "conditional_notification",
+    name: "Conditional Notifications",
+    category: "Operations",
+    summary: "Alert only when real metrics cross thresholds (failures, latency, or webhook conditions).",
+    executionMode: "deterministic",
+    backgroundReady: true,
+    runtimeNote: "Evaluates persisted metrics or authenticated webhook payloads deterministically.",
+    defaults: {
+      name: "Failure Spike Alert",
+      description: "Notifies when consecutive automation failures reach a threshold.",
+      instructions: "Evaluate automation failure count and send a notification when the threshold condition matches.",
+      templateId: "conditional_notification",
+      status: "paused",
+      triggerType: "condition",
+      scheduleConfig: { frequency: "interval", intervalMinutes: 60, missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: {
+        notifyOn: "on_change",
+        metricThreshold: { metric: "consecutive_failures", op: "gte", value: 3 },
+      },
+      capabilities: ["monitoring", "background_automation"],
+      requiredTools: ["notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: false,
+        allowAiInference: false,
+        allowRepoRead: false,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: false, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: {},
+      budget: { maxRunsPerDay: 24, maxNeuronsPerRun: 0, maxRetries: 1, timeoutSeconds: 15, maxRepairLoops: 0, maxHookDepth: 1 },
+    },
+  },
+  {
+    id: "recurring_report",
+    name: "Recurring Reports",
+    category: "Operations",
+    summary: "Generate real daily or weekly operational digests from persisted execution history.",
+    executionMode: "hybrid",
+    backgroundReady: true,
+    runtimeNote: "Aggregates real database metrics deterministically; uses Qwen only if AI summary is enabled.",
+    defaults: {
+      name: "Weekly Operations Digest",
+      description: "Summarizes automation executions, uptime checks, and failures.",
+      instructions: "Compile a concise weekly report of active automations, success/failure counts, and notable alerts.",
+      templateId: "recurring_report",
+      status: "paused",
+      triggerType: "recurring",
+      scheduleConfig: { frequency: "weekly", daysOfWeek: [1], hour: 9, minute: 0, missedPolicy: "run_once" },
+      timezone: "UTC",
+      eventConditions: { notifyOn: "always" },
+      capabilities: ["scheduling", "monitoring", "background_automation"],
+      requiredTools: ["notifications", "qwen_ai"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: false,
+        allowAiInference: true,
+        allowRepoRead: false,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 4, maxNeuronsPerRun: 800, maxRetries: 1, timeoutSeconds: 45, maxRepairLoops: 0, maxHookDepth: 1 },
+    },
+  },
+  {
+    id: "daily_research",
+    name: "Daily Online Research",
+    category: "Research",
+    summary: "Run cited web research via Tavily and synthesize concise briefings using Qwen.",
+    executionMode: "hybrid",
+    backgroundReady: true,
+    runtimeNote: "Requires TAVILY_API_KEY configured on the server; respects free-tier search and AI quotas.",
+    defaults: {
+      name: "Daily Tech Briefing",
+      description: "Searches public web sources and delivers a cited summary.",
+      instructions: "Search the web for latest Cloudflare Workers and Next.js release updates with citations.",
+      templateId: "daily_research",
+      status: "paused",
+      triggerType: "recurring",
+      scheduleConfig: { frequency: "daily", hour: 8, minute: 30, missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { notifyOn: "always" },
+      capabilities: ["research", "scheduling", "background_automation"],
+      requiredTools: ["web_search", "qwen_ai", "notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: true,
+        allowAiInference: true,
+        allowRepoRead: false,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 2, maxNeuronsPerRun: 1600, maxRetries: 1, timeoutSeconds: 60, maxRepairLoops: 0, maxHookDepth: 1 },
+    },
+  },
+  {
+    id: "pr_review",
+    name: "Pull Request Review",
+    category: "Engineering",
+    summary: "Fetch GitHub PR diffs via authorized API token and deliver a structured Qwen code review.",
+    executionMode: "ai_agent",
+    backgroundReady: true,
+    runtimeNote: "Requires server-side GITHUB_TOKEN with read access to the target repo. Merges and writes are gated.",
+    defaults: {
+      name: "GitHub PR Reviewer",
+      description: "Reviews pull request diffs for bugs, security risks, and test gaps.",
+      instructions: "Fetch the pull request metadata and diff, check correctness, security, edge cases, and report actionable review comments.",
+      templateId: "pr_review",
+      status: "paused",
+      triggerType: "webhook",
+      scheduleConfig: { frequency: "manual", missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { eventType: "pull_request", notifyOn: "always" },
+      capabilities: ["github", "coding", "background_automation"],
+      requiredTools: ["github_read", "qwen_ai", "notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: true,
+        allowAiInference: true,
+        allowRepoRead: true,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 12, maxNeuronsPerRun: 2000, maxRetries: 1, timeoutSeconds: 75, maxRepairLoops: 1, maxHookDepth: 2 },
+    },
+  },
+  {
+    id: "code_maintenance",
+    name: "Code Maintenance",
+    category: "Engineering",
+    summary: "Inspect stored Studio project files for dead code, dependency drift, and security smells.",
+    executionMode: "ai_agent",
+    backgroundReady: true,
+    runtimeNote: "Analyzes real persisted Studio project files; shell builds and git pushes require an external runtime.",
+    defaults: {
+      name: "Repository Maintenance Audit",
+      description: "Audits project files for outdated patterns, risks, and cleanup items.",
+      instructions: "Inspect linked project files, flag maintenance issues, outdated dependencies, and propose minimal diffs without modifying production.",
+      templateId: "code_maintenance",
+      status: "paused",
+      triggerType: "recurring",
+      scheduleConfig: { frequency: "weekly", daysOfWeek: [1], hour: 10, minute: 0, missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { notifyOn: "always" },
+      capabilities: ["coding", "scheduling", "background_automation"],
+      requiredTools: ["studio_files", "qwen_ai", "notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: false,
+        allowAiInference: true,
+        allowRepoRead: true,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 4, maxNeuronsPerRun: 2000, maxRetries: 1, timeoutSeconds: 75, maxRepairLoops: 1, maxHookDepth: 2 },
+    },
+  },
+  {
+    id: "bug_fix",
+    name: "Bug Detection & Fixing",
+    category: "Engineering",
+    summary: "Perform root-cause analysis on Studio files or webhook error payloads and propose gated patches.",
+    executionMode: "ai_agent",
+    backgroundReady: false,
+    runtimeNote: "Analysis & patch proposals run server-side; applying edits, tests, or git pushes require approval and a runtime host.",
+    defaults: {
+      name: "Automated Bug Triage",
+      description: "Performs root-cause analysis and proposes minimal repair patches with approval gates.",
+      instructions: "Analyze error details and linked project files, isolate the root cause, and prepare a minimal fix proposal for approval.",
+      templateId: "bug_fix",
+      status: "paused",
+      triggerType: "webhook",
+      scheduleConfig: { frequency: "manual", missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { eventType: "error_report", notifyOn: "always" },
+      capabilities: ["debugging", "coding", "background_automation"],
+      requiredTools: ["studio_files", "qwen_ai", "notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: false,
+        allowAiInference: true,
+        allowRepoRead: true,
+        allowRepoWrite: true,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 12, maxNeuronsPerRun: 2200, maxRetries: 1, timeoutSeconds: 75, maxRepairLoops: 2, maxHookDepth: 2 },
+    },
+  },
+  {
+    id: "auto_coding",
+    name: "Automatic Coding",
+    category: "Engineering",
+    summary: "Generate implementation plans and gated code change proposals for linked Studio projects.",
+    executionMode: "ai_agent",
+    backgroundReady: false,
+    runtimeNote: "Generates real proposals from linked files; shell execution and repo writes require approval and a runtime host (no Cloud Agents).",
+    defaults: {
+      name: "Feature Implementation Draft",
+      description: "Prepares structured code changes and awaits explicit approval before writing.",
+      instructions: "Analyze the linked project structure, draft a minimal implementation plan and file-level patch proposal, and request approval before writes.",
+      templateId: "auto_coding",
+      status: "paused",
+      triggerType: "manual",
+      scheduleConfig: { frequency: "manual", missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { notifyOn: "always" },
+      capabilities: ["coding", "background_automation"],
+      requiredTools: ["studio_files", "qwen_ai", "notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: false,
+        allowAiInference: true,
+        allowRepoRead: true,
+        allowRepoWrite: true,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 8, maxNeuronsPerRun: 2500, maxRetries: 1, timeoutSeconds: 90, maxRepairLoops: 2, maxHookDepth: 2 },
+    },
+  },
+  {
+    id: "auto_testing",
+    name: "Automatic Testing",
+    category: "Engineering",
+    summary: "Design targeted regression checks and report explicit runtime status for test execution.",
+    executionMode: "ai_agent",
+    backgroundReady: false,
+    runtimeNote: "Cloudflare Workers cannot spawn Node/shell test runners. Never simulates passing tests; reports runtime requirement honestly.",
+    defaults: {
+      name: "Regression Test Plan",
+      description: "Reviews changed files and prepares executable test cases; requires external CI/runtime to run.",
+      instructions: "Identify high-risk code paths in the linked project, draft regression test cases, and report exact runtime commands for CI execution.",
+      templateId: "auto_testing",
+      status: "paused",
+      triggerType: "manual",
+      scheduleConfig: { frequency: "manual", missedPolicy: "skip" },
+      timezone: "UTC",
+      eventConditions: { notifyOn: "always" },
+      capabilities: ["testing", "coding", "background_automation"],
+      requiredTools: ["studio_files", "command_exec", "qwen_ai", "notifications"],
+      targetRef: {},
+      permissions: {
+        allowNetworkRead: false,
+        allowAiInference: true,
+        allowRepoRead: true,
+        allowRepoWrite: false,
+        allowDestructive: false,
+        allowMerge: false,
+        allowDeploy: false,
+        requireApprovalForWrites: true,
+      },
+      notifications: { onSuccess: true, onFailure: true, onCondition: true, inApp: true, inChat: true },
+      hooks: { before: { enabled: true, checkQuota: true, checkKillSwitch: true }, after: { enabled: true, notifyOnResult: true, verifyOutput: true } },
+      budget: { maxRunsPerDay: 8, maxNeuronsPerRun: 1800, maxRetries: 1, timeoutSeconds: 60, maxRepairLoops: 1, maxHookDepth: 2 },
+    },
+  },
+];
+
+export function getAutomationTemplate(id: string | null | undefined): AutomationTemplate | undefined {
+  if (!id) return undefined;
+  return AUTOMATION_TEMPLATES.find((t) => t.id === id);
+}
+
+// ============================================================================
+// Pure Timezone-Aware Schedule Calculation (zero external dependencies)
+// ============================================================================
+
+interface LocalParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  weekday: number; // 0 = Sun ... 6 = Sat
+}
+
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function getLocalParts(date: Date, timeZone: string): LocalParts {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const map: Record<string, string> = {};
+  for (const part of fmt.formatToParts(date)) {
+    if (part.type !== "literal") map[part.type] = part.value;
+  }
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    hour: Number(map.hour === "24" ? 0 : map.hour),
+    minute: Number(map.minute),
+    second: Number(map.second),
+    weekday: WEEKDAY_MAP[map.weekday] ?? 0,
+  };
+}
+
+/**
+ * Converts a local calendar timestamp in `timeZone` to the corresponding UTC Date.
+ */
+function zonedPartsToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): Date {
+  const guess = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const actual = getLocalParts(new Date(guess), timeZone);
+  const actualAsUtc = Date.UTC(
+    actual.year,
+    actual.month - 1,
+    actual.day,
+    actual.hour,
+    actual.minute,
+    actual.second,
+    0,
+  );
+  const offsetMs = actualAsUtc - guess;
+  return new Date(guess - offsetMs);
+}
+
+function parseCronField(field: string, min: number, max: number): Set<number> | null {
+  const values = new Set<number>();
+  const parts = field.split(",");
+  for (const raw of parts) {
+    const part = raw.trim();
+    if (!part) return null;
+    if (part === "*") {
+      for (let i = min; i <= max; i++) values.add(i);
+      continue;
+    }
+    const stepMatch = part.match(/^(\*|\d+-\d+)\/(\d+)$/);
+    if (stepMatch) {
+      const step = Number(stepMatch[2]);
+      if (!Number.isInteger(step) || step <= 0) return null;
+      let start = min;
+      let end = max;
+      if (stepMatch[1] !== "*") {
+        const [s, e] = stepMatch[1].split("-").map(Number);
+        if (!Number.isInteger(s) || !Number.isInteger(e) || s < min || e > max || s > e) return null;
+        start = s;
+        end = e;
+      }
+      for (let i = start; i <= end; i += step) values.add(i);
+      continue;
+    }
+    const rangeMatch = part.match(/^(\d+)-(\d+)$/);
+    if (rangeMatch) {
+      const s = Number(rangeMatch[1]);
+      const e = Number(rangeMatch[2]);
+      if (!Number.isInteger(s) || !Number.isInteger(e) || s < min || e > max || s > e) return null;
+      for (let i = s; i <= e; i++) values.add(i);
+      continue;
+    }
+    if (/^\d+$/.test(part)) {
+      const n = Number(part);
+      if (n < min || n > max) return null;
+      values.add(n);
+      continue;
+    }
+    return null;
+  }
+  return values.size > 0 ? values : null;
+}
+
+export function validateCronExpression(cron: string): {
+  valid: boolean;
+  minutes?: Set<number>;
+  hours?: Set<number>;
+  daysOfMonth?: Set<number>;
+  months?: Set<number>;
+  daysOfWeek?: Set<number>;
+} {
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length !== 5) return { valid: false };
+  const minutes = parseCronField(fields[0], 0, 59);
+  const hours = parseCronField(fields[1], 0, 23);
+  const daysOfMonth = parseCronField(fields[2], 1, 31);
+  const months = parseCronField(fields[3], 1, 12);
+  const daysOfWeek = parseCronField(fields[4], 0, 6);
+  if (!minutes || !hours || !daysOfMonth || !months || !daysOfWeek) {
+    return { valid: false };
+  }
+  return { valid: true, minutes, hours, daysOfMonth, months, daysOfWeek };
+}
+
+/**
+ * Computes the next scheduled UTC timestamp for an automation strictly after `from`.
+ * Returns `null` for non-scheduled triggers (manual, webhook) or expired one-time schedules.
+ */
+export function computeNextRunAt(
+  triggerType: AutomationTriggerType,
+  config: ScheduleConfig,
+  rawTimezone = "UTC",
+  from: Date = new Date(),
+): Date | null {
+  if (triggerType === "manual" || triggerType === "webhook") return null;
+  const tz = resolveTimezone(rawTimezone);
+  const freq = config.frequency;
+
+  if (triggerType === "once" || freq === "once") {
+    if (!config.runAt) return null;
+    const target = new Date(config.runAt);
+    if (!Number.isFinite(target.getTime())) return null;
+    if (target.getTime() <= from.getTime()) {
+      return config.missedPolicy === "run_once" ? new Date(from.getTime() + 1000) : null;
+    }
+    return target;
+  }
+
+  if (freq === "manual") return null;
+
+  if (freq === "interval") {
+    const mins = Math.max(5, Math.min(10080, config.intervalMinutes ?? 60));
+    return new Date(from.getTime() + mins * 60_000);
+  }
+
+  if (freq === "daily") {
+    const targetHour = config.hour ?? 9;
+    const targetMinute = config.minute ?? 0;
+    const local = getLocalParts(from, tz);
+    let candidate = zonedPartsToUtc(local.year, local.month, local.day, targetHour, targetMinute, tz);
+    if (candidate.getTime() <= from.getTime()) {
+      const tomorrow = zonedPartsToUtc(local.year, local.month, local.day + 1, targetHour, targetMinute, tz);
+      candidate = tomorrow;
+    }
+    return candidate;
+  }
+
+  if (freq === "weekly") {
+    const targetHour = config.hour ?? 9;
+    const targetMinute = config.minute ?? 0;
+    const allowedDays = new Set(
+      config.daysOfWeek?.length ? config.daysOfWeek : [1],
+    );
+    const local = getLocalParts(from, tz);
+    for (let offset = 0; offset <= 7; offset++) {
+      const candidate = zonedPartsToUtc(
+        local.year,
+        local.month,
+        local.day + offset,
+        targetHour,
+        targetMinute,
+        tz,
+      );
+      if (candidate.getTime() <= from.getTime()) continue;
+      const candLocal = getLocalParts(candidate, tz);
+      if (allowedDays.has(candLocal.weekday)) return candidate;
+    }
+    return null;
+  }
+
+  if (freq === "cron" && config.cron) {
+    const parsed = validateCronExpression(config.cron);
+    if (!parsed.valid) return null;
+    const cursor = new Date(from.getTime());
+    cursor.setUTCSeconds(0, 0);
+    cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+    // Bound search to 366 days * 24 * 60 minutes using smart skips.
+    const limit = from.getTime() + 366 * 86_400_000;
+    while (cursor.getTime() <= limit) {
+      const lp = getLocalParts(cursor, tz);
+      if (!parsed.months!.has(lp.month)) {
+        cursor.setUTCDate(cursor.getUTCDate() + 1);
+        cursor.setUTCHours(0, 0, 0, 0);
+        continue;
+      }
+      if (!parsed.daysOfMonth!.has(lp.day) || !parsed.daysOfWeek!.has(lp.weekday)) {
+        cursor.setUTCDate(cursor.getUTCDate() + 1);
+        cursor.setUTCHours(0, 0, 0, 0);
+        continue;
+      }
+      if (!parsed.hours!.has(lp.hour)) {
+        cursor.setUTCMinutes(cursor.getUTCMinutes() + (60 - lp.minute));
+        continue;
+      }
+      if (!parsed.minutes!.has(lp.minute)) {
+        cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+        continue;
+      }
+      return new Date(cursor.getTime());
+    }
+    return null;
+  }
+
+  return null;
+}
+
+export function formatScheduleLabel(
+  triggerType: AutomationTriggerType,
+  config: ScheduleConfig,
+  timezone = "UTC",
+): string {
+  const tz = resolveTimezone(timezone);
+  if (triggerType === "webhook") return "Webhook event";
+  if (triggerType === "manual" || config.frequency === "manual") return "Manual";
+  if (triggerType === "once" || config.frequency === "once") {
+    if (!config.runAt) return "One-time (time not set)";
+    try {
+      return `Once · ${new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        dateStyle: "medium",
+        timeStyle: "short",
+      }).format(new Date(config.runAt))} (${tz})`;
+    } catch {
+      return `Once · ${config.runAt}`;
+    }
+  }
+  const hh = String(config.hour ?? 9).padStart(2, "0");
+  const mm = String(config.minute ?? 0).padStart(2, "0");
+  if (config.frequency === "interval") {
+    const mins = config.intervalMinutes ?? 60;
+    if (mins % 60 === 0) return `Every ${mins / 60}h`;
+    return `Every ${mins}m`;
+  }
+  if (config.frequency === "daily") return `Daily at ${hh}:${mm} (${tz})`;
+  if (config.frequency === "weekly") {
+    const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const days = (config.daysOfWeek?.length ? config.daysOfWeek : [1])
+      .map((d) => names[d] ?? "?")
+      .join(", ");
+    return `Weekly (${days}) at ${hh}:${mm} (${tz})`;
+  }
+  if (config.frequency === "cron") return `Cron \`${config.cron ?? ""}\` (${tz})`;
+  return "Scheduled";
+}
+
+// ============================================================================
+// Natural-Language Automation Parser (Deterministic First, Zero AI Cost)
+// ============================================================================
+
+export interface ParsedAutomationDraft {
+  draft: AutomationCreateInput;
+  confidence: "high" | "medium" | "low";
+  ambiguousFields: string[];
+  sensitivePermissions: string[];
+  needsConfirmation: boolean;
+  summary: string;
+}
+
+const CREATE_AUTOMATION_INTENT_RE =
+  /\b(?:automate|create\s+(?:an?\s+)?automation|set\s*up\s+(?:an?\s+)?(?:automation|monitor|reminder|alert|check|report|digest)|schedule\s+(?:an?\s+)?(?:task|check|report|reminder|research|review|audit|run)|remind\s+me|monitor\s+(?:my\s+)?(?:website|site|url|api|endpoint)|check\s+(?:my\s+)?(?:website|site|url|api|endpoint)\s+every|every\s+(?:\d+\s*(?:min(?:ute)?s?|hrs?|hours?)|day|morning|evening|night|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.{0,80}\b(?:check|monitor|notify|alert|remind|research|report|summarize|review|audit|scan|test|fix))\b/i;
+
+export function isAutomationCreationPrompt(prompt: string): boolean {
+  const clean = prompt.trim();
+  if (clean.length < 10 || clean.length > 1500) return false;
+  // Avoid hijacking meta questions like "how do I create an automation?"
+  if (/^(?:how|what|why|when|can\s+you\s+explain|explain|help\s+me\s+understand)\b/i.test(clean)) {
+    return false;
+  }
+  return CREATE_AUTOMATION_INTENT_RE.test(clean);
+}
+
+const DAY_NAME_MAP: Record<string, number> = {
+  sunday: 0,
+  sun: 0,
+  monday: 1,
+  mon: 1,
+  tuesday: 2,
+  tue: 2,
+  wednesday: 3,
+  wed: 3,
+  thursday: 4,
+  thu: 4,
+  friday: 5,
+  fri: 5,
+  saturday: 6,
+  sat: 6,
+};
+
+function parseTimeOfDay(text: string): { hour: number; minute: number } | null {
+  const m12 = text.match(/\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+  if (m12) {
+    let hour = Number(m12[1]);
+    const minute = m12[2] ? Number(m12[2]) : 0;
+    const period = m12[3].toLowerCase();
+    if (hour >= 1 && hour <= 12 && minute >= 0 && minute <= 59) {
+      if (period === "pm" && hour !== 12) hour += 12;
+      if (period === "am" && hour === 12) hour = 0;
+      return { hour, minute };
+    }
+  }
+  const m24 = text.match(/\bat\s+(\d{1,2}):(\d{2})\b/i);
+  if (m24) {
+    const hour = Number(m24[1]);
+    const minute = Number(m24[2]);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return { hour, minute };
+    }
+  }
+  if (/\bmorning\b/i.test(text)) return { hour: 9, minute: 0 };
+  if (/\bafternoon\b/i.test(text)) return { hour: 14, minute: 0 };
+  if (/\bevening\b/i.test(text)) return { hour: 18, minute: 0 };
+  if (/\bnight\b/i.test(text)) return { hour: 21, minute: 0 };
+  return null;
+}
+
+export function parseAutomationPrompt(
+  prompt: string,
+  defaultTimezone = "UTC",
+): ParsedAutomationDraft {
+  const text = prompt.trim();
+  const tz = resolveTimezone(defaultTimezone);
+  const ambiguousFields: string[] = [];
+  const sensitivePermissions: string[] = [];
+
+  const urlMatch = text.match(/https?:\/\/[^\s<>"')]+/i);
+  const extractedUrl = urlMatch?.[0]?.replace(/[.,;!?]+$/, "");
+  const repoMatch = text.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/);
+  const prMatch = text.match(/\b(?:pr|pull\s+request)\s*#?(\d{1,7})\b/i);
+  const cronMatch = text.match(/\bcron[:\s]+([*0-9,\-/]+\s+[*0-9,\-/]+\s+[*0-9,\-/]+\s+[*0-9,\-/]+\s+[*0-9,\-/]+)/i);
+
+  // Detect template/handler
+  let templateId: AutomationTemplateId = "scheduled_reminder";
+  if (/\b(?:api\s+health|health\s+endpoint|\/health|api\s+status|monitor\s+(?:my\s+)?api|check\s+(?:my\s+)?api)\b/i.test(text)) {
+    templateId = "api_health_monitor";
+  } else if (/\b(?:website|site|uptime|goes?\s+down|downtime|monitor\s+https?:\/\/|check\s+https?:\/\/)\b/i.test(text) || (extractedUrl && /\b(?:check|monitor|ping|watch|uptime|down)\b/i.test(text))) {
+    templateId = "website_monitor";
+  } else if (/\b(?:pull\s+request|pr\s+review|review\s+(?:my\s+)?pr|review\s+pull)\b/i.test(text)) {
+    templateId = "pr_review";
+  } else if (/\b(?:fix\s+bugs?|bug\s+detection|bug\s+triage|auto[\s-]?fix)\b/i.test(text)) {
+    templateId = "bug_fix";
+  } else if (/\b(?:auto[\s-]?test|run\s+tests?|regression\s+tests?|automatic\s+testing)\b/i.test(text)) {
+    templateId = "auto_testing";
+  } else if (/\b(?:code\s+maintenance|maintenance\s+audit|dependency\s+check|outdated\s+dependencies)\b/i.test(text)) {
+    templateId = "code_maintenance";
+  } else if (/\b(?:auto[\s-]?coding|implement|write\s+code|edit\s+files?)\b/i.test(text)) {
+    templateId = "auto_coding";
+  } else if (/\b(?:research|news|updates?|briefing|search\s+(?:the\s+)?web)\b/i.test(text)) {
+    templateId = "daily_research";
+  } else if (/\b(?:report|digest|summary\s+of\s+(?:runs|failures|automations))\b/i.test(text)) {
+    templateId = "recurring_report";
+  } else if (/\b(?:alert\s+if|notify\s+(?:me\s+)?(?:if|when)|condition|threshold|failure\s+spike)\b/i.test(text) && !extractedUrl) {
+    templateId = "conditional_notification";
+  }
+
+  const template = getAutomationTemplate(templateId)!;
+  let triggerType: AutomationTriggerType = template.defaults.triggerType;
+  let scheduleConfig: ScheduleConfig = { ...template.defaults.scheduleConfig };
+  let scheduleRecognized = false;
+
+  const everyMin = text.match(/\bevery\s+(\d+)\s*(?:m|min|mins|minute|minutes)\b/i);
+  const everyHour = text.match(/\bevery\s+(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
+  const hourly = /\bhourly|every\s+hour\b/i.test(text);
+  const daily = /\bdaily|every\s+(?:day|morning|afternoon|evening|night)\b/i.test(text);
+  const weeklyMatch = text.match(/\bevery\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/i);
+  const timeOfDay = parseTimeOfDay(text);
+
+  if (cronMatch) {
+    const valid = validateCronExpression(cronMatch[1]);
+    if (valid.valid) {
+      triggerType = "recurring";
+      scheduleConfig = { frequency: "cron", cron: cronMatch[1].trim(), missedPolicy: "skip" };
+      scheduleRecognized = true;
+    } else {
+      ambiguousFields.push("schedule.cron");
+    }
+  } else if (/\bwebhook|on\s+push|on\s+pull\s+request|when\s+an?\s+event\b/i.test(text)) {
+    triggerType = "webhook";
+    scheduleConfig = { frequency: "manual", missedPolicy: "skip" };
+    scheduleRecognized = true;
+  } else if (everyMin) {
+    const mins = Number(everyMin[1]);
+    if (mins >= 5 && mins <= 10080) {
+      triggerType = "recurring";
+      scheduleConfig = { frequency: "interval", intervalMinutes: mins, missedPolicy: "skip" };
+      scheduleRecognized = true;
+    } else {
+      ambiguousFields.push("schedule.intervalMinutes");
+      scheduleConfig = { frequency: "interval", intervalMinutes: Math.max(5, Math.min(10080, mins)), missedPolicy: "skip" };
+    }
+  } else if (everyHour) {
+    const hrs = Number(everyHour[1]);
+    const mins = Math.max(5, Math.min(10080, hrs * 60));
+    triggerType = "recurring";
+    scheduleConfig = { frequency: "interval", intervalMinutes: mins, missedPolicy: "skip" };
+    scheduleRecognized = true;
+  } else if (hourly) {
+    triggerType = "recurring";
+    scheduleConfig = { frequency: "interval", intervalMinutes: 60, missedPolicy: "skip" };
+    scheduleRecognized = true;
+  } else if (weeklyMatch) {
+    const day = DAY_NAME_MAP[weeklyMatch[1].toLowerCase()] ?? 1;
+    triggerType = "recurring";
+    scheduleConfig = {
+      frequency: "weekly",
+      daysOfWeek: [day],
+      hour: timeOfDay?.hour ?? 9,
+      minute: timeOfDay?.minute ?? 0,
+      missedPolicy: "run_once",
+    };
+    scheduleRecognized = Boolean(timeOfDay);
+    if (!timeOfDay) ambiguousFields.push("schedule.time");
+  } else if (daily) {
+    triggerType = "recurring";
+    scheduleConfig = {
+      frequency: "daily",
+      hour: timeOfDay?.hour ?? 9,
+      minute: timeOfDay?.minute ?? 0,
+      missedPolicy: "run_once",
+    };
+    scheduleRecognized = true;
+    if (!timeOfDay) ambiguousFields.push("schedule.time");
+  } else if (timeOfDay) {
+    triggerType = "recurring";
+    scheduleConfig = {
+      frequency: "daily",
+      hour: timeOfDay.hour,
+      minute: timeOfDay.minute,
+      missedPolicy: "run_once",
+    };
+    scheduleRecognized = true;
+  } else if (/\bweekly|every\s+week\b/i.test(text)) {
+    triggerType = "recurring";
+    scheduleConfig = { frequency: "weekly", daysOfWeek: [1], hour: 9, minute: 0, missedPolicy: "run_once" };
+    ambiguousFields.push("schedule.dayAndTime");
+  } else {
+    ambiguousFields.push("schedule");
+  }
+
+  // Missing required monitor URL
+  if ((templateId === "website_monitor" || templateId === "api_health_monitor") && !extractedUrl) {
+    ambiguousFields.push("eventConditions.url");
+  }
+
+  // Sensitive permission detection
+  const permissions: AutomationPermissions = { ...template.defaults.permissions };
+  if (/\b(?:push|commit|write\s+(?:to\s+)?(?:repo|files?)|edit\s+files?|modify\s+files?|auto[\s-]?fix)\b/i.test(text)) {
+    permissions.allowRepoWrite = true;
+    permissions.requireApprovalForWrites = true;
+    sensitivePermissions.push("Repository writes (approval required)");
+  }
+  if (/\b(?:delete|remove|drop|purge|wipe)\b/i.test(text)) {
+    permissions.allowDestructive = true;
+    permissions.requireApprovalForWrites = true;
+    sensitivePermissions.push("Destructive operations (approval required)");
+  }
+  if (/\b(?:merge|auto[\s-]?merge)\b/i.test(text)) {
+    permissions.allowMerge = true;
+    permissions.requireApprovalForWrites = true;
+    sensitivePermissions.push("Pull request merge (approval required)");
+  }
+  if (/\b(?:deploy|release\s+to\s+prod|production\s+deploy)\b/i.test(text)) {
+    permissions.allowDeploy = true;
+    permissions.requireApprovalForWrites = true;
+    sensitivePermissions.push("Production deployment (approval required)");
+  }
+  if (permissions.allowRepoWrite && !sensitivePermissions.length) {
+    sensitivePermissions.push("Repository writes (approval required)");
+  }
+
+  const eventConditions: EventConditions = {
+    ...template.defaults.eventConditions,
+    ...(extractedUrl ? { url: extractedUrl } : {}),
+    notifyOn:
+      /\bonly\s+(?:if|when)\s+(?:it\s+)?(?:fails?|goes?\s+down|errors?|breaks?)|if\s+(?:it\s+)?goes?\s+down\b/i.test(text)
+        ? "on_failure"
+        : template.defaults.eventConditions.notifyOn,
+  };
+
+  const targetRef: TargetRef = {
+    ...(extractedUrl ? { url: extractedUrl } : {}),
+    ...(repoMatch && !extractedUrl?.includes(repoMatch[1]) ? { githubRepo: repoMatch[1] } : {}),
+    ...(prMatch ? { prNumber: Number(prMatch[1]) } : {}),
+  };
+
+  const shortName = (() => {
+    if (templateId === "website_monitor" && extractedUrl) {
+      try {
+        return `Monitor ${new URL(extractedUrl).hostname}`;
+      } catch {
+        return "Website Monitor";
+      }
+    }
+    if (templateId === "api_health_monitor" && extractedUrl) {
+      try {
+        return `API Health · ${new URL(extractedUrl).hostname}`;
+      } catch {
+        return "API Health Monitor";
+      }
+    }
+    if (templateId === "pr_review" && targetRef.githubRepo) {
+      return `PR Review · ${targetRef.githubRepo}`;
+    }
+    if (templateId === "scheduled_reminder") {
+      const cleaned = text
+        .replace(/^(?:please\s+)?remind\s+me\s+/i, "")
+        .replace(/\b(?:every\s+[\w\s:]+|daily|hourly|weekly|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b/gi, "")
+        .replace(/^to\s+/i, "")
+        .trim();
+      return cleaned ? `Remind: ${cleaned.slice(0, 60)}` : "Scheduled Reminder";
+    }
+    return template.name;
+  })();
+
+  const draft: AutomationCreateInput = {
+    ...template.defaults,
+    name: shortName.slice(0, 120),
+    description: template.summary.slice(0, 500),
+    instructions: text.slice(0, 6000),
+    templateId,
+    status: "active",
+    triggerType,
+    scheduleConfig,
+    timezone: tz,
+    eventConditions,
+    targetRef,
+    permissions,
+  };
+
+  const needsConfirmation =
+    ambiguousFields.length > 0 ||
+    sensitivePermissions.length > 0 ||
+    !template.backgroundReady;
+
+  const confidence: ParsedAutomationDraft["confidence"] =
+    !ambiguousFields.length && scheduleRecognized
+      ? "high"
+      : ambiguousFields.length <= 1
+        ? "medium"
+        : "low";
+
+  return {
+    draft,
+    confidence,
+    ambiguousFields,
+    sensitivePermissions,
+    needsConfirmation,
+    summary: `${draft.name} · ${formatScheduleLabel(draft.triggerType, draft.scheduleConfig, draft.timezone)}`,
+  };
+}

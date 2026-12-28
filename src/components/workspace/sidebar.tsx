@@ -12,6 +12,7 @@ import {
   Trash2,
   Check,
   X,
+  Workflow,
   Settings,
   User,
 } from "lucide-react";
@@ -28,6 +29,7 @@ import {
 export const names: Record<View, string> = {
   assistant: "Assistant",
   agent: "Agent",
+  automations: "Automations",
   settings: "Settings",
   profile: "Profile",
 };
@@ -330,6 +332,16 @@ export const Sidebar = memo(function Sidebar({
             >
               <SquarePen size={14} />
               <span>New {mode === "agent" ? "agent task" : "chat"}</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Automations"
+              className={`side-link ${view === "automations" ? "active-soft" : ""}`}
+              onClick={() => navigate("automations")}
+              title="Automations"
+            >
+              <Workflow size={14} />
+              <span>Automations</span>
             </button>
           </div>
 
