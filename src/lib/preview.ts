@@ -1,3 +1,4 @@
+import { compileBrowserModule } from "./engine/browser-compiler.ts";
 import { parse, type DefaultTreeAdapterMap } from "parse5";
 import type { ProjectFile } from "./dev-workspace.ts";
 const escapeText = (s: string) =>
@@ -289,8 +290,8 @@ export function buildLivePreview(
           missing.push(target);
           return "";
         }
-        let code = found.content;
-        if (/\.(?:ts|tsx|jsx)$/i.test(found.path) && options?.transpile) {
+        let code = isModule ? compileBrowserModule(found, fileMap) : found.content;
+        if (!isModule && /\.(?:ts|tsx|jsx)$/i.test(found.path) && options?.transpile) {
           code = options.transpile(code, found.path);
         }
         if ((budget -= code.length) < 0) throw new Error("Preview exceeds 1 MiB budget.");
@@ -302,8 +303,8 @@ export function buildLivePreview(
         .map((c) => ("value" in c ? c.value : ""))
         .join("");
       if (inline.trim()) {
-        let code = inline;
-        if (typeAttr === "text/typescript" && options?.transpile) {
+        let code = isModule ? compileBrowserModule({ path: entry!.path + ".js", content: inline }, fileMap) : inline;
+        if (!isModule && typeAttr === "text/typescript" && options?.transpile) {
           code = options.transpile(code, entry!.path + ".ts");
         }
         if ((budget -= code.length) < 0) throw new Error("Preview exceeds 1 MiB budget.");
@@ -394,7 +395,7 @@ export function buildLivePreview(
 
   const inlineScripts = scriptBlocks
     .map((b) => {
-      const safeCode = b.code.replaceAll("</script", "<\\/script");
+      const safeCode = b.code.replace(/<\/script/gi, "<\\/script");
       // Wrap each script in a safe try/catch for clear runtime error reporting.
       if (b.isModule) {
         return `<script type="module">\n${safeCode}\n</script>`;

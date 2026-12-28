@@ -87,6 +87,8 @@ export interface PreviewArtifact extends ChatArtifactBase {
   framework?: string;
   status: ChatArtifactStatus;
   checkpointId?: string | null;
+  /** Verified build output, separate from editable files. */
+  compiledFiles?: ArtifactSourceFile[];
   error?: string;
 }
 
@@ -127,3 +129,4 @@ export function isValidPreviewUrl(url: string | null | undefined): boolean {
     return false;
   }
 }
+
