@@ -56,7 +56,7 @@ export class ForgeKernel {
   private readonly downloaded = new Set<string>();
   private nextProcessId = 0;
 
-  constructor(private readonly options: {
+  private readonly options: {
     runtime: Port;
     files: Map<string, string>;
     signal: AbortSignal;
@@ -66,7 +66,12 @@ export class ForgeKernel {
     writeLocal: (files: File[]) => WriteResult;
     onPromoted: () => void;
     onProcess?: (event: { id: number; state: "running" | "finished" | "failed"; exitCode?: number | null }) => void;
-  }) { this.active = options.initialGuest; }
+  };
+
+  constructor(options: ForgeKernel["options"]) {
+    this.options = options;
+    this.active = options.initialGuest;
+  }
   get guestActive() { return this.active; }
 
   async ensureGuest() {
