@@ -1,10 +1,12 @@
 import { z } from "zod";
+
 export interface ProblemMeta {
   code?: string;
   scope?: string;
   retryAfterSeconds?: number;
   resetsAt?: string;
 }
+
 export class Problem extends Error {
   status: number;
   code?: string;
@@ -20,12 +22,15 @@ export class Problem extends Error {
     this.resetsAt = meta?.resetsAt;
   }
 }
+
 export const privateHeaders = {
   "Cache-Control": "private, no-store",
   Pragma: "no-cache",
   Expires: "0",
   "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
 };
+
 export function admin(
   id: string,
   list = process.env.ORIVELO_ADMIN_IDS ?? process.env.FORGE_ADMIN_IDS ?? "",
@@ -38,6 +43,7 @@ export function admin(
       .includes(id)
   );
 }
+
 export function normalizeOrigin(raw?: string | null): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
@@ -55,6 +61,12 @@ export function sameOrigin(req: Request, origin: string) {
   if (req.method === "GET" || req.method === "HEAD") return;
   if (!expected) throw new Problem(403, "Untrusted request origin.");
 
+  // Reject explicit cross-site fetch metadata as defense-in-depth.
+  const secFetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site") {
+    throw new Problem(403, "Untrusted request origin.");
+  }
+
   const requestOriginHeader = req.headers.get("origin");
   if (requestOriginHeader !== null) {
     const actual = normalizeOrigin(requestOriginHeader);
@@ -67,6 +79,61 @@ export function sameOrigin(req: Request, origin: string) {
 
   throw new Problem(403, "Untrusted request origin.");
 }
+
+// Bounded isolate-local sliding-window rate limiter to absorb bursts and abuse.
+// Complements Supabase-backed account-wide quotas and never grows unbounded.
+const RATE_BUCKETS = new Map<string, number[]>();
+const MAX_RATE_BUCKETS = 2048;
+
+export function getClientIp(req: Request): string {
+  const cf = req.headers.get("cf-connecting-ip")?.trim();
+  if (cf && cf.length <= 64) return cf;
+  const xff = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  if (xff && xff.length <= 64) return xff;
+  return "unknown";
+}
+
+export function checkRateLimit(
+  bucketKey: string,
+  maxRequests: number,
+  windowMs: number,
+  now = Date.now(),
+): { ok: true } | { ok: false; retryAfterSeconds: number } {
+  const cutoff = now - windowMs;
+  const prev = RATE_BUCKETS.get(bucketKey);
+  const active = prev ? prev.filter((ts) => ts > cutoff) : [];
+  if (active.length >= maxRequests) {
+    const oldest = active[0] ?? now;
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((oldest + windowMs - now) / 1000),
+    );
+    RATE_BUCKETS.set(bucketKey, active);
+    return { ok: false, retryAfterSeconds };
+  }
+  active.push(now);
+  RATE_BUCKETS.set(bucketKey, active);
+
+  // Evict stale entries when approaching memory cap.
+  if (RATE_BUCKETS.size > MAX_RATE_BUCKETS) {
+    for (const [k, list] of RATE_BUCKETS) {
+      if (!list.length || list[list.length - 1] <= cutoff) {
+        RATE_BUCKETS.delete(k);
+      }
+      if (RATE_BUCKETS.size <= Math.floor(MAX_RATE_BUCKETS * 0.75)) break;
+    }
+    if (RATE_BUCKETS.size > MAX_RATE_BUCKETS) {
+      const oldestKey = RATE_BUCKETS.keys().next().value;
+      if (oldestKey !== undefined) RATE_BUCKETS.delete(oldestKey);
+    }
+  }
+  return { ok: true };
+}
+
+export function resetRateLimitsForTests() {
+  RATE_BUCKETS.clear();
+}
+
 export async function bytes(req: Request | Response, max: number) {
   if (!req.body || Number(req.headers.get("content-length")) > max)
     throw new Problem(413, "Request too large or empty.");
@@ -95,16 +162,29 @@ export async function bytes(req: Request | Response, max: number) {
   }
   return result;
 }
+
 export async function body<T>(req: Request, schema: z.ZodType<T>, max = 65536) {
-  if (req.headers.get("content-type")?.split(";")[0] !== "application/json")
+  const contentType = req.headers
+    .get("content-type")
+    ?.split(";")[0]
+    ?.trim()
+    .toLowerCase();
+  if (contentType !== "application/json")
     throw new Problem(415, "Expected JSON.");
   const data = await bytes(req, max);
+  let parsed: unknown;
   try {
-    return schema.parse(JSON.parse(new TextDecoder().decode(data)));
+    parsed = JSON.parse(new TextDecoder().decode(data));
+  } catch {
+    throw new Problem(400, "Invalid JSON payload.");
+  }
+  try {
+    return schema.parse(parsed);
   } catch {
     throw new Problem(400, "Check the submitted fields and size limits.");
   }
 }
+
 export function route(handler: (req: Request) => Promise<unknown>) {
   return async (req: Request) => {
     const rawId = req.headers.get("x-request-id")?.trim();

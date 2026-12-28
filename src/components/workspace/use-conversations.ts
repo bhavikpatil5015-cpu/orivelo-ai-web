@@ -1,4 +1,4 @@
-import { DEFAULT_WORKERS_AI_MODEL, type ModelPreference } from "@/lib/models";
+import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { makeId } from "@/lib/workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { generateText, upload, type Progress } from "@/lib/orivelo-service";
@@ -25,40 +25,6 @@ export function useConversations(
   select: (id: string) => void,
 ) {
   const [streams, setStreams] = useState<Record<string, Progress>>({});
-  const [structured, setStructured] = useState(false);
-  const [autoMode, setAutoMode] = useState(false);
-  const assistantModelKey = `forge:${userId}:model:assistant`;
-  const agentModelKey = `forge:${userId}:model:agent`;
-  const loadPref = (_key: string): ModelPreference => {
-    void _key;
-    return { mode: "manual", modelId: DEFAULT_WORKERS_AI_MODEL };
-  };
-  const [assistantModelPref, setAssistantModelPref] = useState<ModelPreference>(
-    () => loadPref(assistantModelKey),
-  );
-  const [agentModelPref, setAgentModelPref] = useState<ModelPreference>(() =>
-    loadPref(agentModelKey),
-  );
-  const setModelPref = useCallback(
-    (target: Mode, pref: ModelPreference) => {
-      if (target === "agent") {
-        setAgentModelPref(pref);
-        try {
-          localStorage.setItem(agentModelKey, JSON.stringify(pref));
-        } catch {
-          /* Ignore storage errors */
-        }
-      } else {
-        setAssistantModelPref(pref);
-        try {
-          localStorage.setItem(assistantModelKey, JSON.stringify(pref));
-        } catch {
-          /* Ignore storage errors */
-        }
-      }
-    },
-    [assistantModelKey, agentModelKey],
-  );
   const selectedModel = DEFAULT_WORKERS_AI_MODEL;
   const [pending] = useState(() => new Pending());
   const buffersRef = useRef<Map<string, AdaptiveStreamBuffer>>(new Map());
@@ -116,13 +82,19 @@ export function useConversations(
   }, [conversations, pending]);
 
   function edit(change: Partial<Draft>) {
-    setDrafts((previous) =>
-      new Map(previous).set(key, { ...draft, ...change }),
-    );
+    setDrafts((previous) => {
+      const prev = previous.get(key) ?? { text: "", files: [] };
+      const nextDraft = { ...prev, ...change };
+      if (prev.text === nextDraft.text && prev.files === nextDraft.files) {
+        return previous;
+      }
+      return new Map(previous).set(key, nextDraft);
+    });
   }
 
   const discard = useCallback((id: string) => {
     setDrafts((previous) => {
+      if (!previous.has(id)) return previous;
       const next = new Map(previous);
       next.delete(id);
       return next;
@@ -198,7 +170,7 @@ export function useConversations(
           if (status.content) {
             buffer.push(status.content);
           } else if (currentMeta?.content) {
-            buffer.reset?.();
+            buffer.reset();
           }
         };
 
@@ -239,8 +211,8 @@ export function useConversations(
             conversation: id,
             promptId: prompt.id,
             files: fileIds,
-            structured,
-            automatic: autoMode,
+            structured: false,
+            automatic: false,
             model: selectedModel,
           },
           signal,
@@ -249,7 +221,7 @@ export function useConversations(
         );
 
         if (signal.aborted) return;
-        if (!structured && generated.trim()) {
+        if (generated.trim()) {
           await waitForDrain(generated);
           if (signal.aborted) return;
         } else {
@@ -314,17 +286,7 @@ export function useConversations(
         }
       }
     },
-    [
-      current?.mode,
-      mode,
-      update,
-      flash,
-      pending,
-      userId,
-      structured,
-      autoMode,
-      selectedModel,
-    ],
+    [current?.mode, mode, update, flash, pending, userId, selectedModel],
   );
 
   const submitting = useRef(false);
@@ -487,14 +449,7 @@ export function useConversations(
     progress: current ? streams[current.id] : undefined,
     stop,
     retry,
-    structured,
-    setStructured,
-    autoMode,
-    setAutoMode,
     selectedModel,
-    assistantModelPref,
-    agentModelPref,
-    setModelPref,
     draft,
     edit,
     discard,

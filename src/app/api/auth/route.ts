@@ -1,6 +1,13 @@
 import { z } from "zod";
 import { authClient, identity } from "@/server/auth";
-import { body, normalizeOrigin, route, Problem } from "@/server/security";
+import {
+  body,
+  checkRateLimit,
+  getClientIp,
+  normalizeOrigin,
+  route,
+  Problem,
+} from "@/server/security";
 import { privileged } from "@/server/privileged";
 
 const email = z.email().max(254);
@@ -17,8 +24,35 @@ const schema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("reset"), password }),
   z.strictObject({ action: z.enum(["google", "logout", "delete"]) }),
 ]);
+
 export const POST = route(async (req) => {
   const form = await body(req, schema, 4096);
+  const ip = getClientIp(req);
+
+  // Per-IP burst protection before calling Supabase Auth.
+  const limitConfig =
+    form.action === "login"
+      ? { max: 15, windowMs: 60_000 }
+      : form.action === "register" || form.action === "forgot"
+        ? { max: 6, windowMs: 60_000 }
+        : { max: 20, windowMs: 60_000 };
+  const rl = checkRateLimit(
+    `auth:${form.action}:${ip}`,
+    limitConfig.max,
+    limitConfig.windowMs,
+  );
+  if (!rl.ok) {
+    throw new Problem(
+      429,
+      "Too many authentication attempts. Please wait and try again.",
+      {
+        code: "rate_limit",
+        scope: "auth",
+        retryAfterSeconds: rl.retryAfterSeconds,
+      },
+    );
+  }
+
   const { auth } = await authClient();
   const origin = normalizeOrigin(process.env.APP_ORIGIN);
   if (!origin)
@@ -28,12 +62,11 @@ export const POST = route(async (req) => {
     400,
     "Authentication failed. Check your credentials or request a fresh link.",
   );
+
   if (form.action === "google") {
     const { data, error } = await auth.signInWithOAuth({
       provider: "google",
-      options: {
-        redirectTo: callback,
-      },
+      options: { redirectTo: callback },
     });
     if (error || !data?.url)
       throw new Problem(
@@ -53,6 +86,7 @@ export const POST = route(async (req) => {
     if (!isAllowed) throw failed;
     return { url: target.toString() };
   }
+
   if (form.action === "register") {
     const { data, error } = await auth.signUp({
       email: form.email,
@@ -74,6 +108,7 @@ export const POST = route(async (req) => {
         "Open the confirmation link in this browser if it arrives. Email verification is required.",
     };
   }
+
   if (form.action === "login") {
     const { data, error } = await auth.signInWithPassword({
       email: form.email,
@@ -84,6 +119,7 @@ export const POST = route(async (req) => {
     if (error || !data.user?.email_confirmed_at) throw failed;
     return { url: "/workspace" };
   }
+
   if (form.action === "forgot") {
     const { error } = await auth.resetPasswordForEmail(form.email, {
       redirectTo: callback + "?recovery=1",
@@ -98,6 +134,7 @@ export const POST = route(async (req) => {
         "If a recovery email arrives, open it in this browser to reset your password.",
     };
   }
+
   if (form.action === "reset") {
     const { data, error } = await auth.getUser();
     if (error || !data.user?.email_confirmed_at) throw failed;
@@ -105,6 +142,7 @@ export const POST = route(async (req) => {
       throw failed;
     return { url: "/workspace" };
   }
+
   if (form.action === "delete") {
     const { client, id } = await identity(req);
     if (req.headers.get("x-confirm-delete") !== "DELETE") throw failed;
@@ -112,7 +150,6 @@ export const POST = route(async (req) => {
       action: "delete-account",
       confirm: "DELETE",
     });
-    // The account no longer exists. Clear the local cookies as well.
     await client.auth.signOut({ scope: "local" });
   } else {
     const { client } = await identity(req);

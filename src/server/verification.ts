@@ -2,24 +2,32 @@ import { z } from "zod";
 import { Problem } from "./security.ts";
 import { planSchema } from "../lib/planning.ts";
 
-const unsupported =
-  /\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?(?:ran|executed|tested|deployed|edited|created|modified|updated|deleted|installed|browsed|searched|pushed|committed|changed)\b|\b(?:tests?|build|checks?)\s+(?:all\s+)?passed\b|\b(?:files?|website|site|commands?)\s+(?:(?:has|have) been |were |was )?(?:modified|deployed|executed|updated)\b|मैंने.{0,50}(?:कर दिया|चलाया|बदला)|maine.{0,50}(?:kar diya|chalaya)|<\/?(?:think|tool_call)>/iu;
+const unsupportedBase =
+  /\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?(?:ran|executed|tested|deployed|edited|created|modified|updated|deleted|installed|browsed|pushed|committed|changed)\b|\b(?:tests?|build|checks?)\s+(?:all\s+)?passed\b|\b(?:files?|website|site|commands?)\s+(?:(?:has|have) been |were |was )?(?:modified|deployed|executed|updated)\b|मैंने.{0,50}(?:कर दिया|चलाया|बदला)|maine.{0,50}(?:kar diya|chalaya)|<\/?(?:think|tool_call)>/iu;
+
+const unsupportedWithSearch =
+  /\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?searched\b/iu;
 
 export function verify(
   text: string,
   structured = false,
   plan?: z.infer<typeof planSchema>,
+  options?: { allowSearchMentions?: boolean },
 ) {
   const reject = () =>
     new Problem(
       502,
       "Could not validate the generated response. Retry with a narrower request.",
     );
-  if (!text.trim() || unsupported.test(text)) throw reject();
+  const forbidden = (s: string) =>
+    unsupportedBase.test(s) ||
+    (!options?.allowSearchMentions && unsupportedWithSearch.test(s));
+
+  if (!text.trim() || forbidden(text)) throw reject();
   try {
     if (structured) {
       const value = JSON.parse(text);
-      if (unsupported.test(JSON.stringify(value))) throw reject();
+      if (forbidden(JSON.stringify(value))) throw reject();
       if (plan) {
         const parsed = planSchema.parse(value);
         if (
@@ -40,11 +48,10 @@ export function verify(
       const terms = r.toLowerCase().match(/[\p{L}\p{M}\d]{3,}/gu) ?? [];
       return terms.length && !terms.some((t) => text.toLowerCase().includes(t));
     }) ?? [];
-  const output = text;
   return gaps.length && !structured
-    ? output +
-        "\n\nCoverage uncertain for " +
+    ? text +
+        "\n\n*Coverage note: review " +
         gaps.length +
-        " requirement(s). Review the original request."
-    : output;
+        " requirement(s) against the original request.*"
+    : text;
 }

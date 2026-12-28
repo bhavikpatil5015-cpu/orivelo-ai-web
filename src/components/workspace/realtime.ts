@@ -3,15 +3,8 @@ import { useEffect, useState } from "react";
 import { browserClient } from "@/lib/supabase-browser";
 import { api } from "@/lib/cloud";
 
-type Topic = "workspace" | "team" | "runs" | "lab" | "operations" | "files";
-const topics: Topic[] = [
-  "workspace",
-  "team",
-  "runs",
-  "lab",
-  "operations",
-  "files",
-];
+type Topic = "workspace" | "runs" | "files";
+const topics: Topic[] = ["workspace", "runs", "files"];
 const eventName = (user: string, topic: Topic) => "orivelo:" + user + ":" + topic;
 
 // Panels listen locally. Only the workspace owns a socket and auth renewal.

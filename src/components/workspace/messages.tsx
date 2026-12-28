@@ -17,6 +17,7 @@ import {
   closeIncompleteMarkdown,
   splitMarkdownBlocks,
 } from "@/lib/stream-markdown";
+import { splitDisplayMath } from "@/lib/math-display";
 import { OriveloLogo } from "@/components/orivelo-logo";
 import type { Progress } from "@/lib/orivelo-service";
 import type { Chat } from "./use-conversations";
@@ -173,6 +174,11 @@ const staticMarkdownComponents = {
   pre: ({ children }: { children?: React.ReactNode }) => (
     <CodeBlock>{children}</CodeBlock>
   ),
+  table: ({ children }: { children?: React.ReactNode }) => (
+    <div className="table-shell">
+      <table>{children}</table>
+    </div>
+  ),
 };
 
 const streamingMarkdownComponents = {
@@ -188,6 +194,11 @@ const streamingMarkdownComponents = {
   pre: ({ children }: { children?: React.ReactNode }) => (
     <CodeBlock streaming>{children}</CodeBlock>
   ),
+  table: ({ children }: { children?: React.ReactNode }) => (
+    <div className="table-shell">
+      <table>{children}</table>
+    </div>
+  ),
 };
 
 const MarkdownBlock = memo(function MarkdownBlock({
@@ -197,17 +208,29 @@ const MarkdownBlock = memo(function MarkdownBlock({
   content: string;
   streaming?: boolean;
 }) {
+  const segments = useMemo(() => splitDisplayMath(content), [content]);
   return (
-    <ReactMarkdown
-      skipHtml
-      disallowedElements={DISALLOWED_ELEMENTS}
-      components={
-        streaming ? streamingMarkdownComponents : staticMarkdownComponents
-      }
-      remarkPlugins={REMARK_PLUGINS}
-    >
-      {content}
-    </ReactMarkdown>
+    <>
+      {segments.map((seg, i) =>
+        seg.kind === "block" ? (
+          <div key={i} className="math-block" role="math" aria-label={seg.value}>
+            {seg.value}
+          </div>
+        ) : (
+          <ReactMarkdown
+            key={i}
+            skipHtml
+            disallowedElements={DISALLOWED_ELEMENTS}
+            components={
+              streaming ? streamingMarkdownComponents : staticMarkdownComponents
+            }
+            remarkPlugins={REMARK_PLUGINS}
+          >
+            {seg.value}
+          </ReactMarkdown>
+        ),
+      )}
+    </>
   );
 });
 

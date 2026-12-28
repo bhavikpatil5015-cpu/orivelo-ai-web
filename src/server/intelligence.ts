@@ -1,4 +1,9 @@
-import { summarizeConversationHistory } from "../lib/conversation-budget.ts";
+import {
+  safeSliceTail,
+  summarizeConversationHistory,
+} from "../lib/conversation-budget.ts";
+import { redactSensitiveText } from "./diagnostics.ts";
+
 export type ToolCallRecord = {
   id: string;
   type: "function";
@@ -18,9 +23,11 @@ export type Turn = {
   tool_call_id?: string;
   tool_calls?: ToolCallRecord[];
 };
+
 import { DEFAULT_WORKERS_AI_MODEL } from "../lib/models.ts";
 import { resolveModel } from "./providers.ts";
 import { runWorkersAiCompletion, type AdaptiveBudgetTask } from "./workers-ai.ts";
+
 export function context(turns: Turn[], budget = 12000, query = "") {
   const cleanTurns = turns.filter(
     (t): t is { role: "user" | "assistant"; content: string } =>
@@ -35,49 +42,51 @@ export function context(turns: Turn[], budget = 12000, query = "") {
     .map(({ role, content }, i, all) => {
       const lower = content.toLowerCase();
       const score =
-        (i >= all.length - 2 ? 100 : 0) +
+        (i >= all.length - 4 ? 100 : 0) +
         terms.filter((t) => lower.includes(t)).length;
       return { role, content, i, score };
     })
     .sort((a, b) => b.score - a.score || b.i - a.i);
-  const selected = [];
+
+  const selected: Array<{ role: "user" | "assistant"; content: string; i: number }> = [];
+  let remaining = Math.max(0, budget);
   for (const t of candidates) {
-    if (budget <= 0 || selected.length >= 16) break;
+    if (remaining <= 0 || selected.length >= 16) break;
     const key = t.role + t.content.trim();
     if (seen.has(key)) continue;
     seen.add(key);
-    const content = t.content.slice(-Math.min(3000, budget));
-    selected.push({ ...t, content });
-    budget -= content.length;
+    const content = safeSliceTail(t.content, Math.min(3000, remaining));
+    if (!content) continue;
+    selected.push({ role: t.role, content, i: t.i });
+    remaining -= content.length;
   }
+
   const ordered = selected
     .sort((a, b) => a.i - b.i)
     .map(({ role, content }) => ({ role, content }));
-  const droppedTurns = cleanTurns.slice(
-    0,
-    Math.max(0, cleanTurns.length - ordered.length),
-  );
-  if (droppedTurns.length > 0 && budget > 256) {
+  const includedIndexes = new Set(selected.map((s) => s.i));
+  const droppedTurns = cleanTurns
+    .slice(-48)
+    .filter((_, i) => !includedIndexes.has(i));
+
+  if (droppedTurns.length > 0 && budget >= 1000) {
     const compacted = summarizeConversationHistory(
       [...droppedTurns, ...ordered],
-      Math.max(400, Math.floor((budget + 2000) / 4)),
+      Math.max(400, Math.floor((Math.max(remaining, 0) + 2400) / 4)),
     );
     if (compacted.summary) {
       return [
-        { role: "user" as const, content: compacted.summary.slice(0, 600) },
+        { role: "user" as const, content: compacted.summary.slice(0, 700) },
         ...ordered,
       ];
     }
   }
   return ordered;
 }
+
 export function sanitizeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
-  return raw
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/sk-[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
-    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
-    .slice(0, 160);
+  return redactSensitiveText(raw, 180);
 }
 
 export async function complete(
@@ -108,7 +117,9 @@ export async function complete(
   void userId;
   const model = resolveModel(requestedModel ?? DEFAULT_WORKERS_AI_MODEL);
   const out = await runWorkersAiCompletion(model, messages, signal, delta, {
-    ...options, structured, freeOnly: true,
+    ...options,
+    structured,
+    freeOnly: true,
   });
   return {
     text: out.text,

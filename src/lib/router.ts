@@ -29,13 +29,17 @@ const SIMPLE_QA_PATTERNS: RegExp[] = [
   /^(what\s+is|what's|who\s+is|why\s+is|when\s+did|define|explain\s+briefly|kya\s+hai|matlab\s+kya)\b/i,
 ];
 
+const EXPLICIT_OFFLINE_RE =
+  /\b(?:offline|without (?:web|search|browsing)|(?:do not|don't|never) (?:browse|search)|no (?:web|search)|research plan|research workflow)\b/i;
+
+const EXPLICIT_SEARCH_RE =
+  /\b(?:search (?:the )?(?:web|online|for)|web search|look up|find sources|latest (?:news|updates|prices?|version|release|score|results?)|current (?:price|weather|news|ceo|president|prime\s+minister|version|score|status|exchange\s+rate)|today'?s (?:news|weather|price|score)|recent (?:news|updates|events|release|developments)|research\s+(?!workflow|plan|notes|paper)|with citations|search karo|aaj ki (?:khabar|news|taza)|live (?:score|news|price|weather))\b|वेब पर खोज|आज की खबर|ताज़ा खबर/i;
+
+const BROWSER_RE =
+  /\b(?:deep research|browse the web|open the website|take a screenshot)\b/i;
+
 export function researchIntent(p: string) {
-  if (
-    /\b(?:offline|without (?:web|search|browsing)|(?:do not|don't|never) (?:browse|search)|no (?:web|search)|research plan|research workflow)\b/i.test(
-      p,
-    )
-  )
-    return;
+  if (EXPLICIT_OFFLINE_RE.test(p)) return;
   const urls = [
     ...new Set(
       (p.match(/https?:\/\/[^\s<>"']+/gi) ?? []).map((u) =>
@@ -44,20 +48,12 @@ export function researchIntent(p: string) {
     ),
   ];
   const browser =
-    /\b(?:deep research|browse the web|open the website|take a screenshot)\b/i.test(
-      p,
-    ) ||
+    BROWSER_RE.test(p) ||
     (!!urls.length &&
       /\b(browse|visit|screenshot|scroll|click|read|open|compare|summari[sz]e|analy[sz]e|extract|inspect|check)\b/i.test(
         p,
       ));
-  if (
-    !browser &&
-    !/\b(?:search (?:the )?(?:web|online|for)|web search|look up|find sources|latest (?:news|updates|prices|version)|current (?:price|weather)|research\s+(?!workflow|plan|notes|paper)|with citations|search karo)\b|वेब पर खोज/i.test(
-      p,
-    )
-  )
-    return;
+  if (!browser && !EXPLICIT_SEARCH_RE.test(p)) return;
   return { urls, browser: browser || urls.length > 0 };
 }
 

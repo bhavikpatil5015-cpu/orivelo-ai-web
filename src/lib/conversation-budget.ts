@@ -1,9 +1,8 @@
 /**
- * Orivelo Conversation Budget & Summarizer — Phase 3.3
+ * Orivelo AI — Conversation Budget & Summarizer
  *
- * Compacts long conversation histories while preserving critical technical decisions
- * (file paths, errors, API endpoints, explicit constraints).
- * Always labels whether token counts are provider-reported or estimated.
+ * Compacts long Assistant and Agent conversation histories while preserving
+ * key goals, decisions, constraints, dates, numbers, URLs, and technical notes.
  */
 
 export interface BudgetMessage {
@@ -21,10 +20,22 @@ export interface ConversationBudgetResult {
 }
 
 const DECISION_PATTERN =
-  /(?:\/api\/[\w/-]+|[\w./-]+\.(?:tsx?|jsx?|mjs|py|sql|css|html|json)|error\b|fix(?:ed)?\b|must\b|never\b|always\b|constraint|migration|rls|checkpoint)/i;
+  /(?:\/api\/[\w/-]+|https?:\/\/\S+|[\w./-]+\.(?:tsx?|jsx?|mjs|py|sql|css|html|json)|error\b|fix(?:ed)?\b|must\b|never\b|always\b|constraint|prefer|goal|require|decided|deadline|budget|target|schedule|compare|summary|plan|rls|migration|20\d{2}-\d{2}-\d{2})/i;
 
 export function estimateTokens(text: string): number {
   return Math.ceil(new TextEncoder().encode(text).length / 4);
+}
+
+export function safeSliceTail(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  // Avoid returning a dangling UTF-16 low surrogate at the boundary.
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    start += 1;
+  }
+  return text.slice(start);
 }
 
 export function summarizeConversationHistory(
@@ -48,7 +59,6 @@ export function summarizeConversationHistory(
   const recent: BudgetMessage[] = [];
   let used = 0;
 
-  // Walk newest -> oldest keeping recent turns within 75% of budget
   const recentCap = Math.floor(budget * 0.75);
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -64,7 +74,7 @@ export function summarizeConversationHistory(
   for (const msg of dropped) {
     const lines = msg.content.split(/\r?\n/);
     for (const line of lines) {
-      const clean = line.trim();
+      const clean = line.replace(/\s+/g, " ").trim();
       if (
         clean.length >= 12 &&
         clean.length <= 160 &&
@@ -72,15 +82,15 @@ export function summarizeConversationHistory(
         !preservedDecisions.includes(clean)
       ) {
         preservedDecisions.push(clean);
-        if (preservedDecisions.length >= 8) break;
+        if (preservedDecisions.length >= 10) break;
       }
     }
-    if (preservedDecisions.length >= 8) break;
+    if (preservedDecisions.length >= 10) break;
   }
 
   const summary =
     dropped.length > 0
-      ? `Earlier context (${dropped.length} message(s) compacted)` +
+      ? `Earlier conversation context (${dropped.length} earlier message(s) compacted)` +
         (preservedDecisions.length
           ? `: ${preservedDecisions.join(" | ")}`
           : ".")

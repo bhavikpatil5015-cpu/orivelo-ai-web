@@ -54,12 +54,17 @@ export async function generateText(
     }),
   });
   if (!response.ok || !response.body) {
+    const retryAfter = response.headers.get("Retry-After");
     let message =
       response.status === 502 || response.status === 504
-        ? `Service temporarily unavailable (HTTP ${response.status}). Please retry.`
-        : response.status === 429
-          ? "Usage limit reached. Try again later."
-          : `Unable to start generation (HTTP ${response.status}).`;
+        ? `AI service temporarily unavailable (HTTP ${response.status}). Please retry.`
+        : response.status === 503
+          ? "AI service is currently unavailable. Please try again shortly."
+          : response.status === 429
+            ? retryAfter
+              ? `Usage limit reached. Please retry in ${retryAfter}s.`
+              : "Usage limit reached. Try again later."
+            : `Unable to start generation (HTTP ${response.status}).`;
     try {
       const raw = await response.text();
       if (raw) {

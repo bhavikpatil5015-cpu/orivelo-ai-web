@@ -2,7 +2,13 @@ import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { checkResearchAccess } from "@/server/research";
 import { verify } from "@/server/verification";
 import { identity } from "@/server/auth";
-import { body, route, Problem, privateHeaders } from "@/server/security";
+import {
+  body,
+  checkRateLimit,
+  route,
+  Problem,
+  privateHeaders,
+} from "@/server/security";
 import { database, checked } from "@/server/database";
 import { readWorkspace } from "@/server/conversations";
 import {
@@ -78,9 +84,24 @@ export const POST = route(async (req) => {
   });
   checkResearchAccess(pipeline.web);
 
-  const workersAiReady = pipeline.web ? false : await isWorkersAiAvailable();
+  const workersAiReady = await isWorkersAiAvailable();
   if (!pipeline.web && !workersAiReady) {
-    throw new Problem(503, "Workers AI binding (AI) unavailable.");
+    throw new Problem(503, "Workers AI binding (AI) unavailable.", {
+      code: "unconfigured",
+    });
+  }
+
+  const rl = checkRateLimit(`run:${id}`, 20, 60_000);
+  if (!rl.ok) {
+    throw new Problem(
+      429,
+      `Too many requests. Please wait ${rl.retryAfterSeconds}s and try again.`,
+      {
+        code: "rate_limit",
+        scope: "burst",
+        retryAfterSeconds: rl.retryAfterSeconds,
+      },
+    );
   }
 
   const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
@@ -169,7 +190,7 @@ export const POST = route(async (req) => {
             signal,
             send,
             Boolean(workersAiReady),
-            async (label, messages, last, step, proposal) => {
+            async (label, messages, last, step, proposal, verifiedResearch) => {
               send({ stage: label, step });
               const base = { user_id: id, task_id: key, step };
               const stageAssignment = routeDecision.workflowStages[step];
@@ -311,6 +332,7 @@ export const POST = route(async (req) => {
                   answer.text,
                   input.structured && last,
                   last ? proposal : undefined,
+                  verifiedResearch ? { allowSearchMentions: true } : undefined,
                 );
               } catch (verifyErr) {
                 if (streamedLength > 0) send({ reset: true });

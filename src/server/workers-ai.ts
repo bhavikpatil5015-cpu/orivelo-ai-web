@@ -809,9 +809,11 @@ function extractUsage(usage: unknown): { input: number | null; output: number | 
 function sanitizeWorkersAiError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   return raw
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/sk-[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
-    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED_JWT]")
+    .replace(/\bsk-[A-Za-z0-9._-]{8,}\b/gi, "[REDACTED_KEY]")
+    .replace(/\btvly-[A-Za-z0-9._-]{8,}\b/gi, "[REDACTED_KEY]")
+    .replace(/\bsb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[REDACTED_KEY]")
     .slice(0, 180);
 }
 

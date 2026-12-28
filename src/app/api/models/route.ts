@@ -12,6 +12,10 @@ export async function GET(req: Request) {
   const active = providers.find((p) => p.configured);
   const freeOnly = isFreeOnlyMode();
   const discovery = await discoverModels(freeOnly, req.signal);
+  const quotaSnapshot = workersAiQuota.snapshot({ freeOnly });
+
+  // Return minimal public model availability without exposing internal
+  // account-wide neuron consumption details to unauthenticated callers.
   return NextResponse.json(
     {
       activeProvider: active?.id ?? "none",
@@ -22,9 +26,8 @@ export async function GET(req: Request) {
       models: discovery.models,
       workersAi: {
         configured: workersAiConfigured,
-        binding: "AI",
         model: DEFAULT_WORKERS_AI_MODEL,
-        quota: workersAiQuota.snapshot({ freeOnly }),
+        exhausted: quotaSnapshot.exhausted,
       },
       providers: providers.map(({ id, label, configured, contextLimit }) => ({
         id,
@@ -35,7 +38,8 @@ export async function GET(req: Request) {
     },
     {
       headers: {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Cache-Control": "public, max-age=15, stale-while-revalidate=30",
+        "X-Content-Type-Options": "nosniff",
       },
     },
   );

@@ -1,5 +1,13 @@
 import type { NextConfig } from "next";
 
+const csp = [
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "form-action 'self'",
+  ...(process.env.NODE_ENV === "production" ? ["upgrade-insecure-requests"] : []),
+].join("; ");
+
 const securityHeaders = [
   { key: "X-Frame-Options", value: "DENY" },
   { key: "X-Content-Type-Options", value: "nosniff" },
@@ -11,8 +19,7 @@ const securityHeaders = [
   },
   {
     key: "Content-Security-Policy",
-    value:
-      "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'",
+    value: csp,
   },
   {
     key: "Permissions-Policy",

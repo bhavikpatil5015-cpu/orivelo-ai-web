@@ -4,11 +4,14 @@ import { useEffect, useState } from "react";
 import { BUILD_META } from "@/lib/build-meta.generated";
 import type { OriveloState } from "@/lib/workspace";
 
-type Health = {
+type HealthData = {
   network: string;
-  api: string;
+  status: string;
+  ai: string;
+  supabase: string;
+  webSearch: string;
+  browserResearch: string;
   latencyMs: number | null;
-  checkedAt: string;
 };
 
 export function DiagnosticsSection({
@@ -19,11 +22,14 @@ export function DiagnosticsSection({
   state: OriveloState;
   syncState: string;
 }) {
-  const [health, setHealth] = useState<Health>({
+  const [health, setHealth] = useState<HealthData>({
     network: "Checking",
-    api: "Checking",
+    status: "Checking",
+    ai: "Checking",
+    supabase: "Checking",
+    webSearch: "Checking",
+    browserResearch: "Checking",
     latencyMs: null,
-    checkedAt: "",
   });
 
   useEffect(() => {
@@ -31,23 +37,45 @@ export function DiagnosticsSection({
     const refresh = async () => {
       if (document.hidden) return;
       const start = performance.now();
-      let apiStatus = "Unavailable";
+      let next: Omit<HealthData, "network" | "latencyMs"> = {
+        status: "unavailable",
+        ai: "unavailable",
+        supabase: "unavailable",
+        webSearch: "unknown",
+        browserResearch: "unknown",
+      };
       try {
-        const res = await fetch("/api/models", { cache: "no-store" });
-        if (res.ok) apiStatus = "Reachable";
+        const res = await fetch("/api/health", { cache: "no-store" });
+        const data = (await res.json()) as {
+          status?: string;
+          checks?: {
+            ai?: string;
+            supabase?: string;
+            webSearch?: string;
+            browserResearch?: string;
+          };
+        };
+        if (data?.status) {
+          next = {
+            status: data.status,
+            ai: data.checks?.ai ?? "unknown",
+            supabase: data.checks?.supabase ?? "unknown",
+            webSearch: data.checks?.webSearch ?? "unknown",
+            browserResearch: data.checks?.browserResearch ?? "unknown",
+          };
+        }
       } catch {
         /* Report unavailable honestly */
       }
       if (!active) return;
       setHealth({
+        ...next,
         network: navigator.onLine ? "Online" : "Offline",
-        api: apiStatus,
         latencyMs: Math.round(performance.now() - start),
-        checkedAt: new Date().toISOString(),
       });
     };
     void refresh();
-    const timer = setInterval(() => void refresh(), 10000);
+    const timer = setInterval(() => void refresh(), 15000);
     window.addEventListener("online", refresh);
     window.addEventListener("offline", refresh);
     return () => {
@@ -60,11 +88,11 @@ export function DiagnosticsSection({
 
   const versionLabel = `v${BUILD_META.version} · ${BUILD_META.shortCommit} · ${BUILD_META.environment}`;
   const overallHealth =
-    health.network === "Offline" || health.api === "Unavailable"
-      ? "Degraded"
-      : syncState === "error"
-        ? "Attention needed"
-        : health.api === "Checking"
+    health.network === "Offline" || health.status === "unavailable"
+      ? "Unavailable"
+      : health.status === "degraded" || syncState === "error"
+        ? "Degraded"
+        : health.status === "Checking"
           ? "Checking"
           : "Healthy";
 
@@ -77,17 +105,20 @@ export function DiagnosticsSection({
     <div className="settings-section">
       <h3>Diagnostics</h3>
       <p className="muted">
-        Lightweight API reachability and workspace sync status. Refreshes every 10 seconds while visible.
+        Live service health from <code>/api/health</code> and workspace sync status. Refreshes every 15 seconds while visible.
       </p>
       {[
         ["Overall health", overallHealth],
         ["Application version", versionLabel],
         ["Network", health.network],
         [
-          "Models API",
-          health.api + (health.latencyMs === null ? "" : ` · ${health.latencyMs} ms`),
+          "Health API latency",
+          health.latencyMs === null ? "Checking" : `${health.latencyMs} ms`,
         ],
-        ["Database sync", syncState],
+        ["Qwen Workers AI", health.ai],
+        ["Supabase auth/DB", `${health.supabase} · sync: ${syncState}`],
+        ["Web search (Tavily)", health.webSearch],
+        ["Browser research", health.browserResearch],
         [
           "Saved workspace",
           `${state.conversations.length} conversation(s) · ${messageCount} message(s)`,
