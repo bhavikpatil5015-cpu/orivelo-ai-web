@@ -33,7 +33,7 @@ function transpilePreviewScript(code: string, path: string): string {
 }
 
 export default function SitePreview({ files }: { files: ProjectFile[] }) {
-  const [width, size] = useState(1280),
+  const [width, size] = useState(() => typeof window !== 'undefined' && window.innerWidth < 640 ? 375 : 1280),
     [version, reload] = useState(0),
     [status, setStatus] = useState("Loading…"),
     [logs, setLogs] = useState<string[]>([]),
@@ -47,7 +47,7 @@ export default function SitePreview({ files }: { files: ProjectFile[] }) {
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedFiles(files);
-    }, 120);
+    }, window.innerWidth < 640 ? 220 : 120);
     return () => clearTimeout(timer);
   }, [files]);
 
@@ -70,8 +70,8 @@ export default function SitePreview({ files }: { files: ProjectFile[] }) {
     if (!activeNonce) return;
     const onMessage = (event: MessageEvent) => {
       if (
-        iframeRef.current &&
-        event.source !== iframeRef.current.contentWindow
+        !iframeRef.current ||
+        event.source !== iframeRef.current.contentWindow || event.origin !== "null"
       ) {
         return;
       }

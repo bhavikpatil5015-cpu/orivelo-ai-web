@@ -919,6 +919,7 @@ async function runSingleWorkersAiHop(params: {
     ...(params.enableTools && params.tools?.length
       ? {
           tools: params.tools,
+          parallel_tool_calls: false,
           tool_choice: params.toolChoice ?? "auto",
         }
       : {}),
@@ -1473,7 +1474,7 @@ export async function runWorkersAiCompletion(
       maxTokens: budget.maxTokens,
       freeOnly,
       structured: Boolean(options?.structured),
-      enableTools: enableTools && hop === 0,
+      enableTools: enableTools && (hop === 0 || emptyReasoningRecoveryUsed),
       tools: options?.tools,
       toolChoice: options?.toolChoice,
       enableThinking: emptyReasoningRecoveryUsed ? false : (options?.enableThinking ?? false),
@@ -1541,7 +1542,9 @@ export async function runWorkersAiCompletion(
         ...messages,
         {
           role: "user",
-          content: options?.actionTurn
+          content: options?.actionTurn && enableTools
+            ? "Call exactly one available function with complete arguments for the next pending action."
+            : options?.actionTurn
             ? "Respond directly WITHOUT any <think> or reasoning text. Emit exactly one concise, complete <orivelo_action> JSON block now."
             : "Respond directly WITHOUT any <think> or reasoning preamble. Provide the concise final answer now.",
         },

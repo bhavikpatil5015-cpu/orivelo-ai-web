@@ -22,12 +22,15 @@ try {
       if (input.action !== "sandbox_model_turn") return route.continue();
       turns++;
       const action = (name, data) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(data) } });
+      assert.equal(input.nativeActions, true);
       const toolCalls = turns === 1 ? [
-        action("write_file", { path: "index.html", content: '<h1>Orivelo fixture</h1><button id="click">Click</button><script>document.getElementById("click").onclick=()=>{document.querySelector("h1").textContent="Working";};</script>' }),
+        action("write_file", { path: "index.html", content: '<h1>Orivelo fixture</h1><a href="checkout.html">Checkout</a><button id="click">Click</button><script>document.getElementById("click").onclick=()=>{document.querySelector("h1").textContent="Working";};</script>' }),
+      ] : turns === 2 ? [
+        action("write_file", { path: "checkout.html", content: "<h1>Review cart</h1>" }),
         action("preview_url", { port: 3000 }),
       ] : [];
       assert.match(route.request().headers().accept ?? "", /text\/event-stream/);
-      const result = { ok: true, text: turns === 1 ? "Building" : "Built the website.", toolCalls };
+      const result = { ok: true, text: turns < 3 ? "Building" : "Built the website.", toolCalls };
       if (turns === 1) {
         await route.fulfill({
           contentType: "text/event-stream",
@@ -58,7 +61,9 @@ try {
     await preview.getByRole("heading", { name: "Orivelo fixture" }).waitFor();
     await preview.getByRole("button", { name: "Click" }).click();
     await preview.getByRole("heading", { name: "Working" }).waitFor();
-    assert.equal(turns, 2);
+    await preview.getByRole("link", { name: "Checkout" }).click();
+    await preview.getByRole("heading", { name: "Review cart" }).waitFor();
+    assert.equal(turns, 3);
     assert.equal(vmDownloads, 0);
     await composer.fill("Unsaved chat draft");
     await page.getByRole("button", { name: "Open in IDE" }).click();

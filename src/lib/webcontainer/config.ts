@@ -75,7 +75,8 @@ export interface WebContainerSupportReport {
 
 export function isWebContainerFeatureEnabled(env?: Record<string, string | undefined>): boolean {
   const source = env ?? (typeof process !== "undefined" ? process.env : {});
-  return source.NEXT_PUBLIC_ORIVELO_WEBCONTAINER_ENABLED === "1";
+  return (env ? source.NEXT_PUBLIC_ORIVELO_WEBCONTAINER_ENABLED :
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_ORIVELO_WEBCONTAINER_ENABLED : undefined) === "1";
 }
 
 export function isWebContainerCommercialApproved(env?: Record<string, string | undefined>): boolean {
