@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { ArrowUp, Paperclip, Plus, Square, X } from "lucide-react";
 import type { Chat } from "./use-conversations";
 import { MAX_PROMPT_CHARS, type Mode } from "@/lib/workspace";
@@ -48,10 +48,12 @@ export function Composer({
   chat,
   view,
   onModeChange,
+  inputRef,
 }: {
   chat: Chat;
   view: Mode;
   onModeChange?: (mode: Mode) => void;
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
 }) {
   const {
     draft: { text: draft, files },
@@ -63,14 +65,15 @@ export function Composer({
   const setDraft = (text: string) => edit({ text });
   const setFiles = (nextFiles: File[]) => edit({ files: nextFiles });
   const fileRef = useRef<HTMLInputElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const localTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const textareaRef = inputRef ?? localTextareaRef;
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = Math.min(el.scrollHeight, 168) + "px";
-  }, [draft]);
+  }, [draft, textareaRef]);
 
   function handleFileSelection(selected: File[]) {
     if (!selected.length) return;
