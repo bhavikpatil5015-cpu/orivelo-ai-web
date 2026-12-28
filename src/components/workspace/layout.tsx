@@ -269,6 +269,7 @@ export function Workspace({
                 current={current}
                 chat={chat}
                 userId={userId}
+                displayName={state.name}
                 onModeChange={handleModeChange}
                 onOpenAutomations={() => navigate("automations")}
               />
@@ -277,6 +278,7 @@ export function Workspace({
                 current={current}
                 chat={chat}
                 userId={userId}
+                displayName={state.name}
                 onModeChange={handleModeChange}
                 onOpenAutomations={() => navigate("automations")}
               />
