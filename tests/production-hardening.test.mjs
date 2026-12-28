@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { z } from "zod";
 import {
   body,
+  checkDistributedRateLimit,
   checkRateLimit,
   hashRateLimitKey,
   resetRateLimitsForTests,
@@ -106,6 +107,42 @@ test("hashRateLimitKey returns fixed SHA-256 hex without leaking raw IP or user 
   assert.equal(h1, h2);
   assert.notEqual(h1, h3);
   assert.doesNotMatch(h1, /203\.0\.113/);
+});
+
+test("checkDistributedRateLimit negative-caches missing RPC and short-circuits blocked callers", async () => {
+  resetRateLimitsForTests();
+  const base = 1_700_000_000_000;
+  let calls = 0;
+
+  // Missing RPC (PGRST202) triggers 5-min cooldown so subsequent calls skip DB.
+  const missingRpc = async () => {
+    calls += 1;
+    return { data: null, error: { code: "PGRST202", message: "Could not find the function" } };
+  };
+  assert.deepEqual(
+    await checkDistributedRateLimit("auth:login", "1.2.3.4", 10, 60, { now: base, rpc: missingRpc }),
+    { ok: true, source: "isolate-fallback" },
+  );
+  assert.deepEqual(
+    await checkDistributedRateLimit("auth:login", "1.2.3.4", 10, 60, { now: base + 10_000, rpc: missingRpc }),
+    { ok: true, source: "isolate-fallback" },
+  );
+  assert.equal(calls, 1);
+
+  // Distributed block caches locally so retries hit zero DB calls until expiry.
+  resetRateLimitsForTests();
+  let blockCalls = 0;
+  const blockRpc = async () => {
+    blockCalls += 1;
+    return { data: { ok: false, retry_after: 30 }, error: null };
+  };
+  const first = await checkDistributedRateLimit("run", "user-1", 10, 60, { now: base, rpc: blockRpc });
+  const second = await checkDistributedRateLimit("run", "user-1", 10, 60, { now: base + 5_000, rpc: blockRpc });
+  assert.equal(first.ok, false);
+  assert.equal(second.ok, false);
+  assert.equal(second.source, "distributed");
+  assert.equal(blockCalls, 1);
+  resetRateLimitsForTests();
 });
 
 test("custom math/LaTeX renderer is removed cleanly", () => {

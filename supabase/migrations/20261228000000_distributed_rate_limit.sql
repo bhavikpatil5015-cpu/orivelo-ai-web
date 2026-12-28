@@ -40,13 +40,15 @@ begin
     return jsonb_build_object('ok', false, 'retry_after', v_window_sec, 'hits', 0);
   end if;
 
-  -- Opportunistically prune a small batch of expired windows.
-  delete from public.edge_rate_limits
-  where ctid in (
-    select ctid from public.edge_rate_limits
-    where expires_at < v_now
-    limit 64
-  );
+  -- Opportunistically prune expired windows (~5% of calls) to minimize write overhead.
+  if random() < 0.05 then
+    delete from public.edge_rate_limits
+    where ctid in (
+      select ctid from public.edge_rate_limits
+      where expires_at < v_now
+      limit 64
+    );
+  end if;
 
   insert into public.edge_rate_limits (bucket_hash, window_start, hits, expires_at)
   values (p_bucket, v_bucket_start, 1, v_expires)

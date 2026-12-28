@@ -130,8 +130,17 @@ export function checkRateLimit(
   return { ok: true };
 }
 
+const DISTRIBUTED_BLOCKS = new Map<string, number>();
+const MAX_DISTRIBUTED_BLOCKS = 1024;
+const RPC_MISSING_COOLDOWN_MS = 5 * 60_000;
+const RPC_TRANSIENT_COOLDOWN_MS = 15_000;
+const RPC_TIMEOUT_MS = 2_500;
+let rpcUnavailableUntil = 0;
+
 export function resetRateLimitsForTests() {
   RATE_BUCKETS.clear();
+  DISTRIBUTED_BLOCKS.clear();
+  rpcUnavailableUntil = 0;
 }
 
 export async function hashRateLimitKey(raw: string): Promise<string> {
@@ -142,24 +151,65 @@ export async function hashRateLimitKey(raw: string): Promise<string> {
     .join("");
 }
 
+function recordDistributedBlock(localKey: string, retryAfterSeconds: number, now: number) {
+  DISTRIBUTED_BLOCKS.set(localKey, now + retryAfterSeconds * 1000);
+  if (DISTRIBUTED_BLOCKS.size > MAX_DISTRIBUTED_BLOCKS) {
+    for (const [k, until] of DISTRIBUTED_BLOCKS) {
+      if (until <= now) DISTRIBUTED_BLOCKS.delete(k);
+      if (DISTRIBUTED_BLOCKS.size <= Math.floor(MAX_DISTRIBUTED_BLOCKS * 0.75)) break;
+    }
+    if (DISTRIBUTED_BLOCKS.size > MAX_DISTRIBUTED_BLOCKS) {
+      const oldest = DISTRIBUTED_BLOCKS.keys().next().value;
+      if (oldest !== undefined) DISTRIBUTED_BLOCKS.delete(oldest);
+    }
+  }
+}
+
 /**
  * Distributed rate limiter backed by Supabase `public.forge_check_rate_limit`
  * (service_role only) so limits hold across ALL Cloudflare Worker isolates.
- * Always enforces the isolate-local limiter first to absorb abusive bursts
- * with zero DB cost, and falls back gracefully if the migration is not yet
- * applied or the DB is momentarily unreachable.
+ * - Rejects known distributed blocks locally in <1 ms (zero DB cost).
+ * - Enforces the isolate-local limiter before calling Supabase.
+ * - Applies a bounded timeout (2.5s) and negative-caches missing-RPC/outage
+ *   responses so pending migrations or DB slowness never stall API latency.
  */
 export async function checkDistributedRateLimit(
   scope: string,
   rawKey: string,
   maxRequests: number,
   windowSeconds: number,
+  deps?: {
+    now?: number;
+    rpc?: (
+      bucketHash: string,
+      maxHits: number,
+      windowSeconds: number,
+    ) => Promise<{
+      data: unknown;
+      error: { code?: string; message?: string } | null;
+    }>;
+  },
 ): Promise<
   | { ok: true; source: "distributed" | "isolate-fallback" }
   | { ok: false; retryAfterSeconds: number; source: "distributed" | "isolate" }
 > {
+  const now = deps?.now ?? Date.now();
   const localKey = `${scope}:${rawKey}`;
-  const local = checkRateLimit(localKey, maxRequests, windowSeconds * 1000);
+
+  // Short-circuit callers already blocked by the distributed limiter.
+  const blockedUntil = DISTRIBUTED_BLOCKS.get(localKey);
+  if (blockedUntil !== undefined) {
+    if (blockedUntil > now) {
+      return {
+        ok: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((blockedUntil - now) / 1000)),
+        source: "distributed",
+      };
+    }
+    DISTRIBUTED_BLOCKS.delete(localKey);
+  }
+
+  const local = checkRateLimit(localKey, maxRequests, windowSeconds * 1000, now);
   if (!local.ok) {
     return {
       ok: false,
@@ -167,34 +217,56 @@ export async function checkDistributedRateLimit(
       source: "isolate",
     };
   }
-  if (!process.env.SUPABASE_SECRET_KEY) {
+  if (!deps?.rpc && !process.env.SUPABASE_SECRET_KEY) {
     return { ok: true, source: "isolate-fallback" };
   }
+  if (rpcUnavailableUntil > now) {
+    return { ok: true, source: "isolate-fallback" };
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const bucketHash = await hashRateLimitKey(localKey);
-    const { database } = await import("./database.ts");
-    const { data, error } = await database().rpc("forge_check_rate_limit", {
-      p_bucket: bucketHash,
-      p_max_hits: maxRequests,
-      p_window_seconds: windowSeconds,
+    const callRpc = async () => {
+      if (deps?.rpc) return deps.rpc(bucketHash, maxRequests, windowSeconds);
+      const { database } = await import("./database.ts");
+      return database().rpc("forge_check_rate_limit", {
+        p_bucket: bucketHash,
+        p_max_hits: maxRequests,
+        p_window_seconds: windowSeconds,
+      });
+    };
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("rate_limit_timeout")), RPC_TIMEOUT_MS);
     });
-    if (error || !data || typeof data !== "object") {
+    const { data, error } = await Promise.race([callRpc(), timeout]);
+    if (error) {
+      const missingRpc =
+        error.code === "PGRST202" ||
+        error.code === "42883" ||
+        /function.*does not exist|could not find the function/i.test(error.message ?? "");
+      rpcUnavailableUntil =
+        now + (missingRpc ? RPC_MISSING_COOLDOWN_MS : RPC_TRANSIENT_COOLDOWN_MS);
+      return { ok: true, source: "isolate-fallback" };
+    }
+    if (!data || typeof data !== "object") {
       return { ok: true, source: "isolate-fallback" };
     }
     const res = data as { ok?: unknown; retry_after?: unknown };
     if (res.ok === false) {
-      return {
-        ok: false,
-        retryAfterSeconds:
-          typeof res.retry_after === "number" && res.retry_after > 0
-            ? Math.ceil(res.retry_after)
-            : windowSeconds,
-        source: "distributed",
-      };
+      const retryAfterSeconds =
+        typeof res.retry_after === "number" && res.retry_after > 0
+          ? Math.ceil(res.retry_after)
+          : windowSeconds;
+      recordDistributedBlock(localKey, retryAfterSeconds, now);
+      return { ok: false, retryAfterSeconds, source: "distributed" };
     }
     return { ok: true, source: "distributed" };
   } catch {
+    rpcUnavailableUntil = now + RPC_TRANSIENT_COOLDOWN_MS;
     return { ok: true, source: "isolate-fallback" };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
