@@ -52,6 +52,16 @@ test("context is bounded and ignores system turns", () => {
     [{ role: "user", content: "345" }],
   );
 });
+test("long multilingual context retains recent turns and summarizes omitted user text", () => {
+  const turns = Array.from({ length: 80 }, (_, i) => ({
+    role: i % 2 ? "assistant" : "user",
+    content: i === 0 ? "माझे उत्तर मराठीत द्या" : `turn ${i}: ${"विस्तार ".repeat(30)}`,
+  }));
+  const selected = context(turns, 5000, "turn 78");
+  assert.ok(selected.some((turn) => turn.content.includes("turn 78")));
+  assert.ok(selected.some((turn) => turn.content.includes("माझे उत्तर मराठीत द्या")));
+  assert.ok(selected.reduce((n, turn) => n + turn.content.length, 0) <= 5000);
+});
 function input(kind, extra = {}) {
   return job.parse({
     kind,

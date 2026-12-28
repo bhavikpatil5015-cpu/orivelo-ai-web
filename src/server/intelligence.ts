@@ -63,25 +63,27 @@ export function context(turns: Turn[], budget = 12000, query = "") {
     .slice(0, 24);
   const seen = new Set<string>();
   const candidates = cleanTurns
-    .slice(-48)
     .map(({ role, content }, i, all) => {
       const lower = content.toLowerCase();
       const score =
-        (i >= all.length - 4 ? 100 : 0) +
+        (i >= all.length - 6 ? 100 : 0) +
         terms.filter((t) => lower.includes(t)).length;
       return { role, content, i, score };
     })
     .sort((a, b) => b.score - a.score || b.i - a.i);
 
   const selected: Array<{ role: "user" | "assistant"; content: string; i: number }> = [];
-  let remaining = Math.max(0, budget);
+  // Reserve room for a compact record of omitted turns. The caller budgets
+  // history separately from the current request, attachments and system text.
+  const summaryAllowance = budget >= 1000 ? Math.min(1000, Math.floor(budget * 0.08)) : 0;
+  let remaining = Math.max(0, budget - summaryAllowance);
   for (const t of candidates) {
-    if (remaining <= 0 || selected.length >= 16) break;
+    if (remaining <= 0) break;
     if (selected.length > 0 && remaining < Math.min(24, t.content.length)) break;
     const key = t.role + t.content.trim();
     if (seen.has(key)) continue;
     seen.add(key);
-    const content = sliceTurnContent(t.role, t.content, Math.min(3000, remaining));
+    const content = sliceTurnContent(t.role, t.content, Math.min(t.i >= cleanTurns.length - 6 ? 8000 : 4000, remaining));
     if (!content) continue;
     selected.push({ role: t.role, content, i: t.i });
     remaining -= content.length;
@@ -92,14 +94,13 @@ export function context(turns: Turn[], budget = 12000, query = "") {
     .map(({ role, content }) => ({ role, content }));
   const includedIndexes = new Set(selected.map((s) => s.i));
   const droppedTurns = cleanTurns
-    .slice(-48)
     .filter((_, i) => !includedIndexes.has(i));
 
   if (droppedTurns.length > 0 && budget >= 1000) {
     const compacted = summarizeDroppedTurns(droppedTurns);
     if (compacted.summary) {
       return [
-        { role: "user" as const, content: compacted.summary.slice(0, 700) },
+        { role: "user" as const, content: Array.from(compacted.summary).slice(0, summaryAllowance).join("") },
         ...ordered,
       ];
     }

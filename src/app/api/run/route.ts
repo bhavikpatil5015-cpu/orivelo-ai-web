@@ -94,7 +94,10 @@ export const POST = route(async (req) => {
   let history: Turn[] = [];
   if (state.shareContext !== false) {
     projectLabel = chat.project ?? "";
-    history = context(chat.messages.slice(0, index), 8000, input.prompt);
+    // Leave room in the free Workers AI input window for the current prompt,
+    // system instructions, and the maximum attachment excerpts.
+    const historyBudget = Math.max(4000, 20000 - input.prompt.length - (input.files.length ? 10000 : 0));
+    history = context(chat.messages.slice(0, index), historyBudget, input.prompt);
   }
 
   let historyChars = 0;

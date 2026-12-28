@@ -46,7 +46,8 @@ export function summarizeDroppedTurns(
     return { summary: null, preservedDecisions: [] };
   }
   const preservedDecisions: string[] = [];
-  for (const msg of dropped) {
+  // Recent decisions are more likely to supersede older preferences.
+  for (const msg of [...dropped].reverse()) {
     const lines = msg.content.split(/\r?\n/);
     for (const line of lines) {
       const clean = line.replace(/\s+/g, " ").trim();
@@ -61,6 +62,14 @@ export function summarizeDroppedTurns(
       }
     }
     if (preservedDecisions.length >= maxDecisions) break;
+  }
+  // Keep the user's own wording for multilingual goals and preferences that
+  // an English keyword list cannot recognize.
+  const userTurns = dropped.filter((msg) => msg.role === "user");
+  for (const userTurn of [userTurns.at(-1), userTurns[0]]) {
+    if (!userTurn) continue;
+    const excerpt = Array.from(userTurn.content.trim()).slice(0, 180).join("");
+    if (excerpt && !preservedDecisions.includes(excerpt)) preservedDecisions.unshift(excerpt);
   }
   const summary =
     `Earlier conversation context (${dropped.length} earlier message(s) compacted)` +
