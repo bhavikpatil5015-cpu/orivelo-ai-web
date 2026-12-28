@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { buildLivePreview } from "../src/lib/preview.ts";
 
-export async function runEvolutionBenchmarks(browser) {
+export async function runEvolutionBenchmarks(browser, baseURL) {
   const cases = [
     ["counter", '<button id="action">Add</button><output id="result">0</output>', 'let n=0; action.onclick=()=>result.textContent=++n;', "1"],
     ["calculator", '<input id="a" value="7"><input id="b" value="6"><button id="action">Multiply</button><output id="result"></output>', 'action.onclick=()=>result.textContent=Number(a.value)*Number(b.value);', "42"],
@@ -20,6 +20,8 @@ export async function runEvolutionBenchmarks(browser) {
   try {
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
+    let documentHtml = "";
+    await page.route(baseURL + "/evolution-benchmark", route => route.fulfill({ contentType:"text/html", body:documentHtml }));
     for (const [name, markup, script, expected] of cases) {
       const files = [
         { path:"index.html", content: markup+'<link rel="stylesheet" href="styles.css"><script src="app.js"></script>', updatedAt:0 },
@@ -28,8 +30,9 @@ export async function runEvolutionBenchmarks(browser) {
       ];
       const plan = buildLivePreview(files);
       assert.deepEqual(plan.missing, []);
-      await page.setContent('<iframe sandbox="allow-scripts" title="Project preview"></iframe>');
-      await page.locator("iframe").evaluate((frame, html) => { frame.srcdoc = html; }, plan.html);
+      const escaped = plan.html.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      documentHtml = '<!doctype html><iframe sandbox="allow-scripts" title="Project preview" srcdoc="' + escaped + '"></iframe>';
+      await page.goto(baseURL + "/evolution-benchmark");
       const frame = page.frameLocator("iframe");
       await frame.locator("#action").click();
       assert.equal(await frame.locator("#result").textContent(), expected, name);

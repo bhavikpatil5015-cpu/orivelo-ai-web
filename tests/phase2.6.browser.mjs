@@ -8,7 +8,7 @@ const { baseURL, stop } = await startFixture(3457);
 let browser;
 try {
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
-  await runEvolutionBenchmarks(browser);
+  await runEvolutionBenchmarks(browser, baseURL);
   for (const width of [390, 1440]) {
     const context = await browser.newContext({ baseURL, viewport: { width, height: 844 } });
     const page = await context.newPage();

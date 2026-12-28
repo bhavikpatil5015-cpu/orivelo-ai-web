@@ -48,3 +48,25 @@ test("context uses actual files, prioritizes named files and stays bounded", () 
   assert.match(ctx, /updated/);
   assert.ok(ctx.length <= 100);
 });
+
+test("Agent continues after an early summary until directed navigation exists", async () => {
+  const { runLinuxChatAgent } = await import("../src/lib/linux-chat-agent.ts");
+  const requests = [];
+  const write = (path, content) => ({id:path, type:"function", function:{name:"write_file",arguments:JSON.stringify({path,content})}});
+  const result = await runLinuxChatAgent({
+    userId: "qa-evolution", conversationId: "navigation", sessionId: crypto.randomUUID(),
+    prompt: "Build index.html and checkout.html with a link from index.html to checkout.html",
+    signal: new AbortController().signal, onProgress: () => {},
+    runtimeOverride:{getSnapshot:()=>({state:"uninitialized",metrics:{}})},
+    fetchImpl:async (_, init) => {
+      requests.push(JSON.parse(init.body));
+      const calls = requests.length===1 ? [write("index.html","<h1>Store</h1>")]
+        : requests.length===2 ? [write("checkout.html","<h1>Checkout</h1>")]
+        : requests.length===4 ? [write("index.html",'<h1>Store</h1><a href="checkout.html">Checkout</a>')] : [];
+      return Response.json({ok:true,text:calls.length?"":"Done",toolCalls:calls});
+    },
+  });
+  assert.ok(requests.length >= 5);
+  assert.match(JSON.stringify(requests[3].messages), /navigation|checkout\.html/);
+  assert.ok(result.artifacts.some(a=>a.kind==="preview"&&a.status==="ready"));
+});

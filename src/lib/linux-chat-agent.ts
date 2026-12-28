@@ -1292,7 +1292,7 @@ export async function runLinuxChatAgent(
   if (!syncWarning) clearAgentCheckpoint(options.userId, projectId);
 
   return {
-    text: (wc || guestActive ? summary : `${summary}\n\nStatic preview compiled and local assets checked without starting Linux. ${startupChecked ? "Sandbox startup checked. Interactions unverified." : "JavaScript behavior has not been tested."}`) + (syncWarning ? "\n\n" + syncWarning : ""),
+    text: (wc || guestActive ? summary : `${summary}\n\nStatic preview is available directly in Chat; opening the IDE is optional. Local assets checked without starting Linux. ${startupChecked ? "Sandbox startup checked. Interactions unverified." : "JavaScript behavior has not been tested."}`) + (syncWarning ? "\n\n" + syncWarning : ""),
     projectId,
     previewUrl,
     modelUsed: lastModelUsed,
