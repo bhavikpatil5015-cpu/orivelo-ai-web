@@ -28,6 +28,29 @@ import { DEFAULT_WORKERS_AI_MODEL } from "../lib/models.ts";
 import { resolveModel } from "./providers.ts";
 import { runWorkersAiCompletion, type AdaptiveBudgetTask } from "./workers-ai.ts";
 
+const CONTEXT_STOPWORDS = new Set([
+  "the", "and", "for", "that", "this", "with", "from", "have", "what", "when",
+  "where", "which", "who", "how", "why", "can", "could", "would", "should",
+  "you", "your", "are", "was", "were", "will", "not", "but", "about", "into",
+  "more", "some", "just", "like", "also", "then", "than", "them", "they",
+  "there", "here", "please", "tell", "give", "make", "hai", "hain", "kya",
+  "aur", "mein", "kar", "karo", "ke", "ka", "ki", "nahi", "ye", "yeh", "woh",
+  "bhi", "se", "par", "ko",
+]);
+
+function sliceTurnContent(role: "user" | "assistant", text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (role === "user" && maxChars >= 200) {
+    const headLen = Math.floor(maxChars * 0.65);
+    const tailLen = maxChars - headLen - 3;
+    let headEnd = headLen;
+    const prevCode = text.charCodeAt(headEnd - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) headEnd -= 1;
+    return `${text.slice(0, headEnd)}\n…\n${safeSliceTail(text, Math.max(0, tailLen))}`;
+  }
+  return safeSliceTail(text, maxChars);
+}
+
 export function context(turns: Turn[], budget = 12000, query = "") {
   const cleanTurns = turns.filter(
     (t): t is { role: "user" | "assistant"; content: string } =>
@@ -35,7 +58,9 @@ export function context(turns: Turn[], budget = 12000, query = "") {
   );
   const terms = [
     ...new Set(query.toLowerCase().match(/[\p{L}\p{M}\d]{3,}/gu)),
-  ].slice(0, 24);
+  ]
+    .filter((w) => !CONTEXT_STOPWORDS.has(w))
+    .slice(0, 24);
   const seen = new Set<string>();
   const candidates = cleanTurns
     .slice(-48)
@@ -56,7 +81,7 @@ export function context(turns: Turn[], budget = 12000, query = "") {
     const key = t.role + t.content.trim();
     if (seen.has(key)) continue;
     seen.add(key);
-    const content = safeSliceTail(t.content, Math.min(3000, remaining));
+    const content = sliceTurnContent(t.role, t.content, Math.min(3000, remaining));
     if (!content) continue;
     selected.push({ role: t.role, content, i: t.i });
     remaining -= content.length;
