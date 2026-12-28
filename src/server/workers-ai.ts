@@ -27,6 +27,7 @@ import {
   WORKERS_AI_MODELS,
   isVerifiedFreeModel,
 } from "../lib/models.ts";
+import { safeSliceTail } from "../lib/conversation-budget.ts";
 import { events } from "../lib/sse.ts";
 import { Problem } from "./security.ts";
 import type { ToolCallRecord, ToolDefinition, Turn } from "./intelligence.ts";
@@ -399,12 +400,29 @@ export class WorkersAiQuotaGuard {
 
 export const workersAiQuota = new WorkersAiQuotaGuard();
 
+// Short-window micro-cache + in-flight coalescing so concurrent requests inside
+// the same Worker isolate don't stampede Supabase `usage_records`.
+let quotaCache: {
+  until: number;
+  dayKey: string;
+  freeOnly: boolean;
+  result: AccountQuotaCheckResult;
+} | null = null;
+let quotaInFlight: Promise<AccountQuotaCheckResult> | null = null;
+const QUOTA_MICRO_CACHE_MS = 2_000;
+
+export function invalidateWorkersAiQuotaCache() {
+  quotaCache = null;
+}
+
 let bindingOverride: WorkersAiBinding | null | undefined = undefined;
 let lastKnownBindingState = false;
 
 export function setWorkersAiBindingForTests(binding: WorkersAiBinding | null | undefined) {
   bindingOverride = binding;
   lastKnownBindingState = Boolean(binding && typeof binding.run === "function");
+  quotaCache = null;
+  quotaInFlight = null;
 }
 
 function isValidBinding(candidate: unknown): candidate is WorkersAiBinding {
@@ -421,6 +439,39 @@ function isValidBinding(candidate: unknown): candidate is WorkersAiBinding {
  * Fails closed (`verified: false`) if the check cannot run reliably.
  */
 export async function checkAccountWideWorkersAiQuota(
+  now = Date.now(),
+  freeOnly = true,
+): Promise<AccountQuotaCheckResult> {
+  const dayKey = utcDayKey(now);
+  if (
+    quotaCache &&
+    quotaCache.freeOnly === freeOnly &&
+    quotaCache.dayKey === dayKey &&
+    quotaCache.until > now
+  ) {
+    return quotaCache.result;
+  }
+  if (quotaInFlight) {
+    return quotaInFlight;
+  }
+  const pending = fetchAccountWideWorkersAiQuota(now, freeOnly).then((res) => {
+    if (res.verified && res.remainingNeurons > 0) {
+      quotaCache = {
+        until: now + QUOTA_MICRO_CACHE_MS,
+        dayKey,
+        freeOnly,
+        result: res,
+      };
+    }
+    return res;
+  });
+  quotaInFlight = pending.finally(() => {
+    if (quotaInFlight === pending) quotaInFlight = null;
+  });
+  return quotaInFlight;
+}
+
+async function fetchAccountWideWorkersAiQuota(
   now = Date.now(),
   freeOnly = true,
 ): Promise<AccountQuotaCheckResult> {
@@ -960,8 +1011,9 @@ async function runSingleWorkersAiHop(params: {
 
     const quota = isWorkersAiQuotaError(err);
     if (quota.dailyExhausted) {
-      workersAiQuota.markExhausted(quota.code);
-      throw new Problem(
+    workersAiQuota.markExhausted(quota.code);
+    invalidateWorkersAiQuotaCache();
+    throw new Problem(
         429,
         `Workers AI daily free allocation exhausted${quota.code ? ` (code ${quota.code})` : ""}. Retry in ${quota.retryAfterSeconds} seconds.`,
         {
@@ -1579,7 +1631,7 @@ export async function runWorkersAiCompletion(
 
     activeMessages = [
       ...activeMessages,
-      { role: "assistant", content: totalText.slice(-8000) },
+      { role: "assistant", content: safeSliceTail(totalText, 8000) },
       {
         role: "user",
         content:

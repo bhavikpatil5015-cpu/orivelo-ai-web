@@ -4,7 +4,7 @@ import { verify } from "@/server/verification";
 import { identity } from "@/server/auth";
 import {
   body,
-  checkRateLimit,
+  checkDistributedRateLimit,
   route,
   Problem,
   privateHeaders,
@@ -91,7 +91,7 @@ export const POST = route(async (req) => {
     });
   }
 
-  const rl = checkRateLimit(`run:${id}`, 20, 60_000);
+  const rl = await checkDistributedRateLimit("run", id, 20, 60);
   if (!rl.ok) {
     throw new Problem(
       429,

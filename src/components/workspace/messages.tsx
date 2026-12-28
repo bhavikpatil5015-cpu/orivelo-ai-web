@@ -17,7 +17,6 @@ import {
   closeIncompleteMarkdown,
   splitMarkdownBlocks,
 } from "@/lib/stream-markdown";
-import { splitDisplayMath } from "@/lib/math-display";
 import { OriveloLogo } from "@/components/orivelo-logo";
 import type { Progress } from "@/lib/orivelo-service";
 import type { Chat } from "./use-conversations";
@@ -208,29 +207,17 @@ const MarkdownBlock = memo(function MarkdownBlock({
   content: string;
   streaming?: boolean;
 }) {
-  const segments = useMemo(() => splitDisplayMath(content), [content]);
   return (
-    <>
-      {segments.map((seg, i) =>
-        seg.kind === "block" ? (
-          <div key={i} className="math-block" role="math" aria-label={seg.value}>
-            {seg.value}
-          </div>
-        ) : (
-          <ReactMarkdown
-            key={i}
-            skipHtml
-            disallowedElements={DISALLOWED_ELEMENTS}
-            components={
-              streaming ? streamingMarkdownComponents : staticMarkdownComponents
-            }
-            remarkPlugins={REMARK_PLUGINS}
-          >
-            {seg.value}
-          </ReactMarkdown>
-        ),
-      )}
-    </>
+    <ReactMarkdown
+      skipHtml
+      disallowedElements={DISALLOWED_ELEMENTS}
+      components={
+        streaming ? streamingMarkdownComponents : staticMarkdownComponents
+      }
+      remarkPlugins={REMARK_PLUGINS}
+    >
+      {content}
+    </ReactMarkdown>
   );
 });
 

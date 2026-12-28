@@ -79,7 +79,13 @@ function AuthContent() {
           ...(fields ? Object.fromEntries(fields) : {}),
         }),
       });
-      const result = await response.json();
+      let result: { url?: string; message?: string; error?: string } = {};
+      try {
+        const raw = await response.text();
+        if (raw) result = JSON.parse(raw);
+      } catch {
+        // Non-JSON gateway error (e.g. HTML 502/504)
+      }
       if (result.url) {
         if (result.url === "/workspace") {
           if (typeof BroadcastChannel !== "undefined") {
@@ -93,7 +99,13 @@ function AuthContent() {
           window.location.assign(result.url);
         }
       } else {
-        const text = result.message || result.error || "Please try again.";
+        const fallback =
+          response.status === 429
+            ? "Too many attempts. Please wait a moment and try again."
+            : response.status >= 500
+              ? `Sign-in service temporarily unavailable (HTTP ${response.status}). Please retry.`
+              : "Please try again.";
+        const text = result.message || result.error || fallback;
         setMessage(text);
         setIsError(!response.ok || Boolean(result.error));
         setOauthBusy(false);

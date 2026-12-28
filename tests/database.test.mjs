@@ -184,6 +184,31 @@ insert into storage.objects values('forge-private','${a}/file');`);
       db.exec("select * from messages"),
       /permission denied/,
     );
+    await assert.rejects(
+      db.exec("select * from edge_rate_limits"),
+      /permission denied/,
+    );
+    await assert.rejects(
+      scalar("select public.forge_check_rate_limit('abcd1234', 2, 60)"),
+      /permission denied/,
+    );
+    await db.exec(`set role authenticated; set test.uid='${a}'`);
+    await assert.rejects(
+      db.exec("select * from edge_rate_limits"),
+      /permission denied/,
+    );
+    await assert.rejects(
+      scalar("select public.forge_check_rate_limit('abcd1234', 2, 60)"),
+      /permission denied/,
+    );
+    await db.exec("set role service_role");
+    const rl1 = await scalar("select public.forge_check_rate_limit('abcd1234', 2, 60)");
+    const rl2 = await scalar("select public.forge_check_rate_limit('abcd1234', 2, 60)");
+    const rl3 = await scalar("select public.forge_check_rate_limit('abcd1234', 2, 60)");
+    assert.equal(rl1.ok, true);
+    assert.equal(rl2.ok, true);
+    assert.equal(rl3.ok, false);
+    assert.ok(rl3.retry_after >= 1);
   } finally {
     await db.close();
   }

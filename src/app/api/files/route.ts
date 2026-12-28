@@ -1,11 +1,30 @@
 import { z } from "zod";
 import { identity } from "@/server/auth";
-import { body, bytes, route, Problem, privateHeaders } from "@/server/security";
+import {
+  body,
+  bytes,
+  checkDistributedRateLimit,
+  route,
+  Problem,
+  privateHeaders,
+} from "@/server/security";
 import { readFile } from "@/server/files";
 import { validateText } from "@/server/file-policy";
 import { privileged } from "@/server/privileged";
 export const POST = route(async (req) => {
   const { client, id } = await identity(req);
+  const rl = await checkDistributedRateLimit("upload", id, 15, 60);
+  if (!rl.ok) {
+    throw new Problem(
+      429,
+      `Too many uploads. Please wait ${rl.retryAfterSeconds}s and try again.`,
+      {
+        code: "rate_limit",
+        scope: "upload",
+        retryAfterSeconds: rl.retryAfterSeconds,
+      },
+    );
+  }
   const data = await bytes(req, 65536);
   let name = "";
   try {

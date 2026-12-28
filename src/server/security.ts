@@ -134,6 +134,70 @@ export function resetRateLimitsForTests() {
   RATE_BUCKETS.clear();
 }
 
+export async function hashRateLimitKey(raw: string): Promise<string> {
+  const bytes = new TextEncoder().encode(raw);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Distributed rate limiter backed by Supabase `public.forge_check_rate_limit`
+ * (service_role only) so limits hold across ALL Cloudflare Worker isolates.
+ * Always enforces the isolate-local limiter first to absorb abusive bursts
+ * with zero DB cost, and falls back gracefully if the migration is not yet
+ * applied or the DB is momentarily unreachable.
+ */
+export async function checkDistributedRateLimit(
+  scope: string,
+  rawKey: string,
+  maxRequests: number,
+  windowSeconds: number,
+): Promise<
+  | { ok: true; source: "distributed" | "isolate-fallback" }
+  | { ok: false; retryAfterSeconds: number; source: "distributed" | "isolate" }
+> {
+  const localKey = `${scope}:${rawKey}`;
+  const local = checkRateLimit(localKey, maxRequests, windowSeconds * 1000);
+  if (!local.ok) {
+    return {
+      ok: false,
+      retryAfterSeconds: local.retryAfterSeconds,
+      source: "isolate",
+    };
+  }
+  if (!process.env.SUPABASE_SECRET_KEY) {
+    return { ok: true, source: "isolate-fallback" };
+  }
+  try {
+    const bucketHash = await hashRateLimitKey(localKey);
+    const { database } = await import("./database.ts");
+    const { data, error } = await database().rpc("forge_check_rate_limit", {
+      p_bucket: bucketHash,
+      p_max_hits: maxRequests,
+      p_window_seconds: windowSeconds,
+    });
+    if (error || !data || typeof data !== "object") {
+      return { ok: true, source: "isolate-fallback" };
+    }
+    const res = data as { ok?: unknown; retry_after?: unknown };
+    if (res.ok === false) {
+      return {
+        ok: false,
+        retryAfterSeconds:
+          typeof res.retry_after === "number" && res.retry_after > 0
+            ? Math.ceil(res.retry_after)
+            : windowSeconds,
+        source: "distributed",
+      };
+    }
+    return { ok: true, source: "distributed" };
+  } catch {
+    return { ok: true, source: "isolate-fallback" };
+  }
+}
+
 export async function bytes(req: Request | Response, max: number) {
   if (!req.body || Number(req.headers.get("content-length")) > max)
     throw new Problem(413, "Request too large or empty.");

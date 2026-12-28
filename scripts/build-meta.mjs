@@ -14,25 +14,43 @@ const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 const commit =
   process.env.ORIVELO_COMMIT_SHA ||
   process.env.CF_PAGES_COMMIT_SHA ||
+  process.env.WORKERS_CI_COMMIT_SHA ||
   process.env.GITHUB_SHA ||
   readGit("git rev-parse HEAD") ||
   "unknown";
 const shortCommit = commit !== "unknown" ? commit.slice(0, 7) : "unknown";
+const gitBranch = readGit("git rev-parse --abbrev-ref HEAD");
 const branch =
   process.env.ORIVELO_BRANCH ||
   process.env.CF_PAGES_BRANCH ||
+  process.env.WORKERS_CI_BRANCH ||
   process.env.GITHUB_REF_NAME ||
-  readGit("git rev-parse --abbrev-ref HEAD") ||
-  "unknown";
+  (gitBranch && gitBranch !== "HEAD" ? gitBranch : "main");
 const dirty = (() => {
   const s = readGit("git status --porcelain");
   return s.length > 0;
 })();
+const isCloudflareBuild = Boolean(
+  process.env.WORKERS_CI ||
+    process.env.WORKERS_CI_COMMIT_SHA ||
+    process.env.CF_PAGES ||
+    process.env.CF_PAGES_COMMIT_SHA ||
+    process.env.CF_ACCOUNT_ID,
+);
+const isProductionLifecycle =
+  process.env.npm_lifecycle_event === "prebuild" ||
+  process.env.npm_lifecycle_event === "build" ||
+  process.env.npm_lifecycle_event === "deploy" ||
+  process.env.npm_lifecycle_event === "upload";
 const env =
   process.env.ORIVELO_ENV ||
   process.env.CF_ENV ||
-  process.env.NODE_ENV ||
-  "development";
+  (isCloudflareBuild ||
+  isProductionLifecycle ||
+  process.env.NODE_ENV === "production" ||
+  (process.env.GITHUB_ACTIONS === "true" && branch === "main")
+    ? "production"
+    : process.env.NODE_ENV || "development");
 const builtAt = new Date().toISOString();
 
 const outPath = "src/lib/build-meta.generated.ts";

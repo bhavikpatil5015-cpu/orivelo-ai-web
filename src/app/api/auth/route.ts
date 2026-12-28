@@ -2,7 +2,7 @@ import { z } from "zod";
 import { authClient, identity } from "@/server/auth";
 import {
   body,
-  checkRateLimit,
+  checkDistributedRateLimit,
   getClientIp,
   normalizeOrigin,
   route,
@@ -36,10 +36,11 @@ export const POST = route(async (req) => {
       : form.action === "register" || form.action === "forgot"
         ? { max: 6, windowMs: 60_000 }
         : { max: 20, windowMs: 60_000 };
-  const rl = checkRateLimit(
-    `auth:${form.action}:${ip}`,
+  const rl = await checkDistributedRateLimit(
+    `auth:${form.action}`,
+    ip,
     limitConfig.max,
-    limitConfig.windowMs,
+    Math.ceil(limitConfig.windowMs / 1000),
   );
   if (!rl.ok) {
     throw new Problem(

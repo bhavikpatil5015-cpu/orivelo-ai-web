@@ -5,13 +5,13 @@ import { z } from "zod";
 import {
   body,
   checkRateLimit,
+  hashRateLimitKey,
   resetRateLimitsForTests,
   sameOrigin,
 } from "../src/server/security.ts";
 import { redactSensitiveText } from "../src/server/diagnostics.ts";
 import { verify } from "../src/server/verification.ts";
 import { researchIntent } from "../src/lib/router.ts";
-import { formatLatexExpr, splitDisplayMath } from "../src/lib/math-display.ts";
 import {
   safeSliceTail,
   summarizeConversationHistory,
@@ -98,25 +98,20 @@ test("researchIntent detects natural current-info queries and respects offline d
   assert.equal(researchIntent("Write a hello world function in Python"), undefined);
 });
 
-test("math formatter handles display and inline LaTeX without touching fenced code blocks", () => {
-  assert.equal(formatLatexExpr("\\frac{a+b}{c} \\leq \\infty"), "(a+b) / c ≤ ∞");
-  const md = [
-    "Inline: \\(\\alpha + \\beta = \\pi\\)",
-    "$$",
-    "E = mc^2",
-    "$$",
-    "```js",
-    "const s = '$$not math$$';",
-    "```",
-  ].join("\n");
-  const segs = splitDisplayMath(md);
-  assert.equal(segs.length, 3);
-  assert.equal(segs[0].kind, "text");
-  assert.match(segs[0].value, /α \+ β = π/);
-  assert.equal(segs[1].kind, "block");
-  assert.equal(segs[1].value, "E = mc²");
-  assert.equal(segs[2].kind, "text");
-  assert.match(segs[2].value, /\$\$not math\$\$/);
+test("hashRateLimitKey returns fixed SHA-256 hex without leaking raw IP or user ID", async () => {
+  const h1 = await hashRateLimitKey("auth:login:203.0.113.42");
+  const h2 = await hashRateLimitKey("auth:login:203.0.113.42");
+  const h3 = await hashRateLimitKey("auth:login:203.0.113.43");
+  assert.equal(h1.length, 64);
+  assert.equal(h1, h2);
+  assert.notEqual(h1, h3);
+  assert.doesNotMatch(h1, /203\.0\.113/);
+});
+
+test("custom math/LaTeX renderer is removed cleanly", () => {
+  assert.equal(fs.existsSync("src/lib/math-display.ts"), false);
+  const messages = fs.readFileSync("src/components/workspace/messages.tsx", "utf8");
+  assert.doesNotMatch(messages, /splitDisplayMath|math-block/);
 });
 
 test("conversation summarizer preserves goals/dates and safeSliceTail avoids split surrogates", () => {
