@@ -94,6 +94,8 @@ export interface WorkersAiRunOptions {
   taskCategory?: AdaptiveBudgetTask;
   enableThinking?: boolean;
   reasoningEffort?: "low" | "medium" | "xhigh";
+  /** Optional bounded JPEG data URL for verified multimodal Qwen 3.8 27B requests. */
+  imageDataUrl?: string;
   maxTokens?: number;
   allowContinuation?: boolean;
   maxContinuations?: number;
@@ -989,10 +991,30 @@ async function runSingleWorkersAiHop(params: {
   enableThinking: boolean;
   actionTurn?: boolean;
   reasoningEffort?: "low" | "medium" | "xhigh";
+  imageDataUrl?: string;
 }): Promise<SingleHopResult> {
   params.signal.throwIfAborted();
+  const safeImageUrl =
+    params.imageDataUrl &&
+    params.imageDataUrl.length <= 190_000 &&
+    /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(params.imageDataUrl)
+      ? params.imageDataUrl
+      : undefined;
+  const formattedMessages = safeImageUrl
+    ? params.messages.map((m, idx) =>
+        idx === params.messages.length - 1 && m.role === "user"
+          ? {
+              ...m,
+              content: [
+                { type: "text", text: m.content },
+                { type: "image_url", image_url: { url: safeImageUrl } },
+              ],
+            }
+          : m,
+      )
+    : params.messages;
   const estimatedNeurons = estimateWorkersAiNeurons(
-    params.estInputTokens,
+    params.estInputTokens + (safeImageUrl ? 768 : 0),
     params.maxTokens,
   );
   const reservation = workersAiQuota.reserve(estimatedNeurons, {
@@ -1012,7 +1034,7 @@ async function runSingleWorkersAiHop(params: {
   }
 
   const payload: Record<string, unknown> = {
-    messages: params.messages,
+    messages: formattedMessages,
     stream: !params.actionTurn,
     max_completion_tokens: params.maxTokens,
     chat_template_kwargs: {
@@ -1586,6 +1608,7 @@ export async function runWorkersAiCompletion(
       enableThinking: emptyReasoningRecoveryUsed ? false : (options?.enableThinking ?? false),
       actionTurn: options?.actionTurn,
       reasoningEffort: options?.reasoningEffort,
+      imageDataUrl: hop === 0 ? options?.imageDataUrl : undefined,
     });
 
     lastFinishReason = hopResult.finishReason;

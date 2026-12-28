@@ -37,8 +37,17 @@ import { formatObservationForQwen } from "./browser-observer.ts";
 import {
   closeBrowserSession,
   createOrRestoreBrowserSession,
+  disconnectBrowserSession,
   type ManagedBrowserSession,
 } from "./browser-session.ts";
+import {
+  claimBrowserTaskLease,
+  consumeBrowserApproval,
+  loadBrowserTask,
+  resetBrowserStoreForTests,
+  saveBrowserTask,
+  type PersistedBrowserTask,
+} from "./browser-store.ts";
 import { stripPromptNoise, validateBrowserUrl } from "./browser-security.ts";
 import { complete, type Turn } from "./intelligence.ts";
 import { Problem } from "./security.ts";
@@ -63,11 +72,13 @@ export interface BrowserTaskRecord {
   evidence: BrowserSourceEvidence[];
   seenSignatures: string[];
   pendingApproval?: BrowserPendingApproval;
+  consumedApprovalIds: string[];
   intervention?: BrowserIntervention;
   latestScreenshot?: string;
   summary?: string;
   pauseRequested: boolean;
   cancelRequested: boolean;
+  idempotencyKey?: string;
   createdAt: number;
   updatedAt: number;
   durationMs: number;
@@ -75,6 +86,71 @@ export interface BrowserTaskRecord {
 }
 
 const TASKS = new Map<string, BrowserTaskRecord>();
+
+function toPersisted(task: BrowserTaskRecord): PersistedBrowserTask {
+  return {
+    taskId: task.taskId,
+    userId: task.userId,
+    conversationId: task.conversationId,
+    sessionId: task.sessionId,
+    cfSessionId: task.cfSessionId,
+    goal: task.goal,
+    plan: task.plan,
+    status: task.status,
+    step: task.step,
+    maxSteps: task.maxSteps,
+    currentUrl: task.currentUrl,
+    currentTitle: task.currentTitle,
+    checkpoints: task.checkpoints,
+    evidence: task.evidence,
+    seenSignatures: task.seenSignatures,
+    pendingApproval: task.pendingApproval,
+    consumedApprovalIds: task.consumedApprovalIds,
+    intervention: task.intervention,
+    summary: task.summary,
+    pauseRequested: task.pauseRequested,
+    cancelRequested: task.cancelRequested,
+    idempotencyKey: task.idempotencyKey,
+    durationMs: task.durationMs,
+    createdAt: new Date(task.createdAt).toISOString(),
+    updatedAt: new Date(task.updatedAt).toISOString(),
+  };
+}
+
+function fromPersisted(p: PersistedBrowserTask): BrowserTaskRecord {
+  return {
+    taskId: p.taskId,
+    userId: p.userId,
+    conversationId: p.conversationId,
+    sessionId: p.sessionId,
+    cfSessionId: p.cfSessionId,
+    goal: p.goal,
+    plan: p.plan,
+    status: p.status,
+    step: p.step,
+    maxSteps: p.maxSteps,
+    currentUrl: p.currentUrl,
+    currentTitle: p.currentTitle,
+    checkpoints: p.checkpoints,
+    evidence: p.evidence,
+    seenSignatures: p.seenSignatures,
+    pendingApproval: p.pendingApproval,
+    consumedApprovalIds: p.consumedApprovalIds,
+    intervention: p.intervention,
+    summary: p.summary,
+    pauseRequested: p.pauseRequested,
+    cancelRequested: p.cancelRequested,
+    idempotencyKey: p.idempotencyKey,
+    durationMs: p.durationMs,
+    createdAt: Date.parse(p.createdAt) || Date.now(),
+    updatedAt: Date.parse(p.updatedAt) || Date.now(),
+  };
+}
+
+async function persistTask(task: BrowserTaskRecord) {
+  TASKS.set(task.taskId, task);
+  await saveBrowserTask(toPersisted(task)).catch(() => {});
+}
 
 function pruneTasks(now = Date.now()) {
   for (const [id, rec] of TASKS) {
@@ -91,6 +167,7 @@ function pruneTasks(now = Date.now()) {
 
 export function resetBrowserTasksForTests() {
   TASKS.clear();
+  resetBrowserStoreForTests();
 }
 
 export function getOwnedBrowserTask(
@@ -104,6 +181,19 @@ export function getOwnedBrowserTask(
     throw new Problem(403, "Access denied to another user's browser task.");
   }
   return task;
+}
+
+export async function getOwnedBrowserTaskAsync(
+  userId: string,
+  taskId: string,
+): Promise<BrowserTaskRecord | null> {
+  const local = getOwnedBrowserTask(userId, taskId);
+  if (local) return local;
+  const persisted = await loadBrowserTask(userId, taskId);
+  if (!persisted) return null;
+  const hydrated = fromPersisted(persisted);
+  TASKS.set(hydrated.taskId, hydrated);
+  return hydrated;
 }
 
 export function serializeTaskPublic(task: BrowserTaskRecord) {
@@ -144,21 +234,94 @@ export function requestPauseBrowserTask(userId: string, taskId: string) {
     task.pauseRequested = true;
     task.status = "paused";
     task.updatedAt = Date.now();
+    void persistTask(task);
+  }
+  return serializeTaskPublic(task);
+}
+
+export async function requestPauseBrowserTaskAsync(userId: string, taskId: string) {
+  const task = await getOwnedBrowserTaskAsync(userId, taskId);
+  if (!task) throw new Problem(404, "Browser task not found.");
+  if (task.status === "running") {
+    task.pauseRequested = true;
+    task.status = "paused";
+    task.updatedAt = Date.now();
+    await persistTask(task);
   }
   return serializeTaskPublic(task);
 }
 
 export async function requestCancelBrowserTask(userId: string, taskId: string) {
-  const task = getOwnedBrowserTask(userId, taskId);
+  const task = await getOwnedBrowserTaskAsync(userId, taskId);
   if (!task) throw new Problem(404, "Browser task not found.");
   task.cancelRequested = true;
   task.status = "cancelled";
+  task.pendingApproval = undefined;
   task.updatedAt = Date.now();
   task.abortController?.abort();
+  await persistTask(task);
   if (task.sessionId) {
     await closeBrowserSession(userId, task.sessionId).catch(() => {});
   }
   return serializeTaskPublic(task);
+}
+
+/**
+ * Atomically consumes a pending sensitive-action approval (single-use) and
+ * resumes the task across isolates without replaying the action twice.
+ */
+export async function approveAndResumeBrowserTask(
+  userId: string,
+  taskId: string,
+  approvalId: string,
+  signal: AbortSignal,
+) {
+  const task = await getOwnedBrowserTaskAsync(userId, taskId);
+  if (!task) throw new Problem(404, "Browser task not found.");
+  const consumed = await consumeBrowserApproval(userId, taskId, approvalId);
+  if (!consumed.consumed || !consumed.action) {
+    throw new Problem(
+      409,
+      "This approval has already been used, expired, or does not match the active step.",
+    );
+  }
+  task.consumedApprovalIds = [...task.consumedApprovalIds, approvalId];
+  task.pendingApproval = undefined;
+  await persistTask(task);
+  return runBrowserTask({
+    taskId: task.taskId,
+    resumeTaskId: task.taskId,
+    userId,
+    conversationId: task.conversationId,
+    goal: task.goal,
+    approvedAction: consumed.action,
+    signal,
+    onProgress: () => {},
+  });
+}
+
+export async function resumePausedBrowserTask(
+  userId: string,
+  taskId: string,
+  signal: AbortSignal,
+) {
+  const task = await getOwnedBrowserTaskAsync(userId, taskId);
+  if (!task) throw new Problem(404, "Browser task not found.");
+  if (task.cancelRequested || task.status === "cancelled" || task.status === "completed") {
+    throw new Problem(409, `Cannot resume task in status "${task.status}".`);
+  }
+  if (task.status === "awaiting_approval") {
+    throw new Problem(409, "Explicit approval is required before resuming this action.");
+  }
+  return runBrowserTask({
+    taskId: task.taskId,
+    resumeTaskId: task.taskId,
+    userId,
+    conversationId: task.conversationId,
+    goal: task.goal,
+    signal,
+    onProgress: () => {},
+  });
 }
 
 export function toBrowserCardPayload(task: BrowserTaskRecord): BrowserCardPayload {
@@ -266,10 +429,28 @@ function makeQwenDecider(userId: string): BrowserStepDecider {
       { role: "user", content: userContent },
     ];
 
-    const res = await complete(messages, signal, () => {}, true, userId, undefined, {
-      taskCategory: "reasoning",
-      allowContinuation: false,
-    });
+    const visionCap = getBrowserVisionCapability();
+    const useVision =
+      visionCap.mode === "multimodal" && Boolean(observation?.screenshotBase64);
+    const imageDataUrl = useVision
+      ? `data:image/jpeg;base64,${observation!.screenshotBase64}`
+      : undefined;
+
+    let res: Awaited<ReturnType<typeof complete>>;
+    try {
+      res = await complete(messages, signal, () => {}, true, userId, undefined, {
+        taskCategory: "reasoning",
+        allowContinuation: false,
+        ...(imageDataUrl ? { imageDataUrl } : {}),
+      });
+    } catch (err) {
+      if (!useVision || signal.aborted) throw err;
+      // Seamless text-only DOM + accessibility fallback if Workers AI rejects image payload.
+      res = await complete(messages, signal, () => {}, true, userId, undefined, {
+        taskCategory: "reasoning",
+        allowContinuation: false,
+      });
+    }
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(res.text);
@@ -327,7 +508,7 @@ export async function runBrowserTask(
 
   let task: BrowserTaskRecord;
   if (opts.resumeTaskId) {
-    const existing = getOwnedBrowserTask(opts.userId, opts.resumeTaskId);
+    const existing = await getOwnedBrowserTaskAsync(opts.userId, opts.resumeTaskId);
     if (!existing) throw new Problem(404, "Browser task checkpoint not found.");
     task = existing;
     task.status = "running";
@@ -349,8 +530,10 @@ export async function runBrowserTask(
       checkpoints: [],
       evidence: [],
       seenSignatures: [],
+      consumedApprovalIds: [],
       pauseRequested: false,
       cancelRequested: false,
+      idempotencyKey: opts.taskId,
       createdAt: startedAt,
       updatedAt: startedAt,
       durationMs: 0,
@@ -358,6 +541,18 @@ export async function runBrowserTask(
     };
     TASKS.set(task.taskId, task);
     pruneTasks();
+  }
+  await persistTask(task);
+
+  const leaseOwner = `run-${crypto.randomUUID().slice(0, 12)}`;
+  const lease = await claimBrowserTaskLease(opts.userId, task.taskId, leaseOwner, 90);
+  if (lease.cancelRequested) {
+    task.status = "cancelled";
+    task.summary = "Browser task was stopped.";
+    return buildResult(task);
+  }
+  if (!lease.acquired && lease.status === "running") {
+    throw new Problem(409, "This browser task is already executing on another worker.");
   }
 
   const emitProgress = (stage: string, actionLabel?: string, obs?: BrowserObservation) => {
@@ -475,6 +670,7 @@ export async function runBrowserTask(
         stateChanged: res.stateChanged,
         timestamp: Date.now(),
       });
+      void persistTask(task);
     };
 
     // Fast path: if an approved action is being resumed, execute it first.
@@ -529,6 +725,14 @@ export async function runBrowserTask(
 
     // Sequential autonomous loop: Observe → Select action → Execute → Verify
     while (task.step < task.maxSteps) {
+      // Check persisted cancel/pause flags so controls work across Worker isolates.
+      if (task.step > 0) {
+        const remote = await loadBrowserTask(opts.userId, task.taskId).catch(() => null);
+        if (remote) {
+          if (remote.cancelRequested) task.cancelRequested = true;
+          if (remote.pauseRequested) task.pauseRequested = true;
+        }
+      }
       if (signal.aborted || task.cancelRequested) {
         task.status = "cancelled";
         task.summary = "Browser task stopped.";
@@ -716,13 +920,16 @@ export async function runBrowserTask(
     task.durationMs = Date.now() - task.createdAt;
     task.updatedAt = Date.now();
     const shouldKeep =
-      Boolean(opts.keepSessionAliveOnPause) &&
+      opts.keepSessionAliveOnPause !== false &&
       (task.status === "paused" ||
         task.status === "awaiting_approval" ||
         task.status === "awaiting_user");
     const shouldClose =
       opts.closeSessionOnFinish !== false && !shouldKeep && Boolean(session);
-    if (shouldClose && session) {
+    await persistTask(task);
+    if (shouldKeep && session) {
+      await disconnectBrowserSession(opts.userId, session.sessionId).catch(() => {});
+    } else if (shouldClose && session) {
       await closeBrowserSession(opts.userId, session.sessionId).catch(() => {});
     }
   }

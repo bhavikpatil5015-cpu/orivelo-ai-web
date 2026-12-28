@@ -219,7 +219,8 @@ test("4-tier browser routing picks cheapest reliable method", () => {
 test("vision capability reports honest adapter readiness", () => {
   const cap = getBrowserVisionCapability();
   assert.equal(cap.modelDeclaresVision, true);
-  assert.equal(cap.adapterSupportsImages, false);
+  assert.equal(cap.adapterSupportsImages, true);
+  assert.equal(cap.enabled, false);
   assert.equal(cap.mode, "dom-accessibility");
 });
 

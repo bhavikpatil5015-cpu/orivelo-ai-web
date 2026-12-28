@@ -158,6 +158,7 @@ export async function complete(
     taskCategory?: AdaptiveBudgetTask;
     enableThinking?: boolean;
     reasoningEffort?: "low" | "medium" | "xhigh";
+    imageDataUrl?: string;
     allowContinuation?: boolean;
     actionTurn?: boolean;
     onUsage?: (usage: {

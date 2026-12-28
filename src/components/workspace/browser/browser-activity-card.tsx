@@ -1,11 +1,12 @@
 "use client";
 
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Globe,
   ShieldAlert,
   Square,
   Pause,
+  Play,
   ChevronRight,
   ExternalLink,
   CheckCircle2,
@@ -224,8 +225,10 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
   rawJson: string;
   userId?: string;
 }) {
-  const [dismissed, setDismissed] = useState(false);
-  const data = useMemo<BrowserCardPayload | null>(() => {
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<string | null>(null);
+  const [liveOverride, setLiveOverride] = useState<Partial<BrowserCardPayload> | null>(null);
+  const baseData = useMemo<BrowserCardPayload | null>(() => {
     try {
       const parsed = JSON.parse(rawJson);
       const res = browserCardPayloadSchema.safeParse(parsed);
@@ -235,6 +238,54 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
     }
   }, [rawJson]);
 
+  const data = useMemo<BrowserCardPayload | null>(
+    () => (baseData ? { ...baseData, ...liveOverride } : null),
+    [baseData, liveOverride],
+  );
+
+  // Sync persisted server status after a mobile reload or network reconnect.
+  useEffect(() => {
+    if (!baseData || !userId) return;
+    if (
+      baseData.status !== "running" &&
+      baseData.status !== "paused" &&
+      baseData.status !== "awaiting_approval"
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const headers: Record<string, string> = { "x-forge-user": userId };
+    void fetch(`/api/browser?taskId=${encodeURIComponent(baseData.taskId)}`, {
+      headers,
+    })
+      .then(async (res) => {
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as {
+          task?: {
+            status?: BrowserCardPayload["status"];
+            step?: number;
+            maxSteps?: number;
+            currentUrl?: string;
+            summary?: string;
+            pendingApproval?: BrowserCardPayload["pendingApproval"];
+          };
+        };
+        if (json.task && !cancelled) {
+          setLiveOverride({
+            status: json.task.status ?? baseData.status,
+            step: json.task.step ?? baseData.step,
+            maxSteps: json.task.maxSteps ?? baseData.maxSteps,
+            currentUrl: json.task.currentUrl ?? baseData.currentUrl,
+            pendingApproval: json.task.pendingApproval,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [baseData, userId]);
+
   if (!data) return null;
   const meta = statusMeta(data.status);
   const safeSite = safeHttpsUrl(data.currentUrl);
@@ -243,12 +294,48 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
       ? `${(data.durationMs / 1000).toFixed(1)}s`
       : null;
 
-  async function handleDeny() {
-    setDismissed(true);
+  async function sendControl(
+    action: "approve" | "deny" | "pause" | "resume" | "cancel",
+    extra?: Record<string, unknown>,
+  ) {
+    if (!data) return;
+    setBusyAction(action);
+    setControlError(null);
     try {
-      await postBrowserControl(userId, { action: "deny", taskId: data!.taskId });
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (userId) headers["x-forge-user"] = userId;
+      const res = await fetch("/api/browser", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action, taskId: data.taskId, ...extra }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        card?: BrowserCardPayload;
+        task?: { status?: BrowserCardPayload["status"]; step?: number };
+      };
+      if (!res.ok) {
+        setControlError(json.error ?? "Action could not be completed.");
+        return;
+      }
+      if (json.card) {
+        setLiveOverride(json.card);
+      } else if (json.task?.status) {
+        setLiveOverride({
+          status: json.task.status,
+          step: json.task.step ?? data.step,
+          pendingApproval:
+            action === "deny" || action === "cancel" || action === "approve"
+              ? undefined
+              : data.pendingApproval,
+        });
+      }
     } catch {
-      // Ignore transient control failure.
+      setControlError("Network error. Retry when connected.");
+    } finally {
+      setBusyAction(null);
     }
   }
 
@@ -280,21 +367,60 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
           <span className="browser-card-step">
             {data.step}/{data.maxSteps} steps{durationSec ? ` · ${durationSec}` : ""}
           </span>
+          {data.status === "paused" && (
+            <>
+              <button
+                type="button"
+                className="browser-card-btn"
+                disabled={busyAction !== null}
+                onClick={() => void sendControl("resume")}
+                aria-label="Resume browser task"
+              >
+                <Play size={10} aria-hidden="true" />
+                <span>Resume</span>
+              </button>
+              <button
+                type="button"
+                className="browser-card-btn"
+                disabled={busyAction !== null}
+                onClick={() => void sendControl("cancel")}
+                aria-label="Cancel browser task"
+              >
+                <Square size={10} aria-hidden="true" />
+                <span>Stop</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
-      {data.pendingApproval && !dismissed && (
+      {data.pendingApproval && data.status === "awaiting_approval" && (
         <div className="browser-card-notice">
           <ShieldAlert size={13} aria-hidden="true" />
           <span>{data.pendingApproval.reason}</span>
           <button
             type="button"
             className="browser-card-btn"
-            onClick={() => void handleDeny()}
+            disabled={busyAction !== null}
+            onClick={() =>
+              void sendControl("approve", { approvalId: data.pendingApproval!.id })
+            }
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            className="browser-card-btn"
+            disabled={busyAction !== null}
+            onClick={() => void sendControl("deny")}
           >
             Cancel
           </button>
         </div>
+      )}
+
+      {controlError && (
+        <div className="browser-card-action">{controlError}</div>
       )}
 
       {data.intervention && (

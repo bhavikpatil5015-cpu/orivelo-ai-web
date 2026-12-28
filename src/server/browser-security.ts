@@ -9,6 +9,7 @@ import {
   fenceUntrustedText,
   validateMonitorUrl,
 } from "./automations/security.ts";
+import { redactSensitiveText } from "./diagnostics.ts";
 import type { BrowserObservation } from "../lib/browser.ts";
 
 const CREDENTIAL_FIELD_RE =
@@ -16,6 +17,10 @@ const CREDENTIAL_FIELD_RE =
 
 const INVISIBLE_UNICODE_RE =
   /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
+// Known wildcard DNS rebinding domains that resolve arbitrary IPs (including 127.0.0.1 / 169.254.169.254).
+const DNS_REBINDING_SUFFIX_RE =
+  /\.(?:nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|vcap\.me|lacolhost\.com|traefik\.me|127\.0\.0\.1\.nip\.io)$/i;
 
 const BLOCKED_PROTOCOLS = new Set([
   "javascript:",
@@ -34,7 +39,8 @@ const BLOCKED_PROTOCOLS = new Set([
 /**
  * Validates any URL a browser session may navigate to or request.
  * Blocks private networks, loopback, link-local, metadata, IPv6 mapped,
- * encoded numeric IPs, credentials in URLs, non-443 ports, and unsafe schemes.
+ * encoded numeric IPs, DNS rebinding wildcard domains, credentials in URLs,
+ * non-443 ports, and unsafe schemes.
  */
 export function validateBrowserUrl(
   raw: string,
@@ -57,14 +63,39 @@ export function validateBrowserUrl(
   if (options.allowHttpSubresource && parsed.protocol === "http:") {
     return { ok: false, reason: "Insecure HTTP navigation is blocked; use HTTPS." };
   }
+  const normalizedHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (DNS_REBINDING_SUFFIX_RE.test(normalizedHost)) {
+    return { ok: false, reason: "Wildcard DNS-rebinding domain is blocked." };
+  }
   const check = validateMonitorUrl(parsed.toString());
   if (!check.ok) return check;
   check.url.hash = "";
   return {
     ok: true,
     url: check.url.toString(),
-    hostname: check.url.hostname.toLowerCase(),
+    hostname: normalizedHost,
   };
+}
+
+/**
+ * Prevents malicious page scripts from POSTing exfiltrated page data to
+ * arbitrary cross-origin endpoints.
+ */
+export function isAllowedRequestMethodForOrigin(
+  method: string,
+  requestUrl: string,
+  pageUrl: string,
+): boolean {
+  const m = method.toUpperCase();
+  if (m === "GET" || m === "HEAD" || m === "OPTIONS") return true;
+  if (m !== "POST") return false;
+  try {
+    const reqOrigin = new URL(requestUrl).origin;
+    const pageOrigin = new URL(pageUrl).origin;
+    return reqOrigin === pageOrigin;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -113,12 +144,14 @@ export function redactFormValue(
 }
 
 export function stripPromptNoise(raw: string, maxChars = 4000): string {
-  return raw
-    .replace(INVISIBLE_UNICODE_RE, "")
-    .replace(/<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>/gi, "[STRIPPED]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
+  return redactSensitiveText(
+    raw
+      .replace(INVISIBLE_UNICODE_RE, "")
+      .replace(/<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>/gi, "[STRIPPED]")
+      .replace(/\s+/g, " ")
+      .trim(),
+    maxChars,
+  );
 }
 
 /**

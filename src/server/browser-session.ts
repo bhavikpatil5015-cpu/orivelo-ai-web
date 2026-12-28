@@ -19,7 +19,18 @@ import {
   BROWSER_MAX_TABS,
   type BrowserTabInfo,
 } from "../lib/browser.ts";
-import { validateBrowserUrl } from "./browser-security.ts";
+import {
+  isAllowedRequestMethodForOrigin,
+  validateBrowserUrl,
+} from "./browser-security.ts";
+import {
+  cleanupExpiredPersistedSessions,
+  getBrowserPersistenceMode,
+  loadBrowserSession,
+  readPersistedBrowserUsage,
+  recordPersistedBrowserUsage,
+  saveBrowserSession,
+} from "./browser-store.ts";
 import { Problem } from "./security.ts";
 
 export interface ManagedTab {
@@ -128,8 +139,11 @@ export async function getBrowserQuotaSnapshot(options?: {
   await cleanupIdleSessions();
   const binding =
     options?.binding !== undefined ? options.binding : await getBrowserBinding();
-  const usedMs = getDailyUsedMs();
-  const snapshot: BrowserUsageSnapshot = {
+  const usedMs = Math.max(
+    getDailyUsedMs(),
+    await readPersistedBrowserUsage(utcDayKey()),
+  );
+  const snapshot: BrowserUsageSnapshot & { persistence: string } = {
     dayKey: utcDayKey(),
     usedMs,
     dailyLimitMs: BROWSER_FREE_DAILY_MS,
@@ -138,6 +152,7 @@ export async function getBrowserQuotaSnapshot(options?: {
     maxConcurrent: BROWSER_FREE_MAX_CONCURRENT,
     bindingAvailable: Boolean(binding),
     enabled: isBrowserEnabled(),
+    persistence: getBrowserPersistenceMode(),
     note: "Cloudflare Workers Free Browser Run limits apply (10 min/day, 3 concurrent browsers). Paid overage is never activated automatically.",
   };
   if (binding && isBrowserEnabled()) {
@@ -212,6 +227,18 @@ export async function configureSafePage(
       if (!["GET", "HEAD", "POST", "OPTIONS"].includes(method)) {
         void req.abort("blockedbyclient").catch(() => {});
         return;
+      }
+
+      // Block cross-origin POST exfiltration from malicious page scripts.
+      if (method === "POST") {
+        const currentPageUrl = safePageUrl(page);
+        if (
+          currentPageUrl !== "about:blank" &&
+          !isAllowedRequestMethodForOrigin(method, url, currentPageUrl)
+        ) {
+          void req.abort("accessdenied").catch(() => {});
+          return;
+        }
       }
 
       // Disallow POST for top-level document navigations to untrusted destinations
@@ -407,9 +434,31 @@ export async function cleanupIdleSessions(maxIdleMs = BROWSER_IDLE_CLOSE_MS) {
   const stale = [...SESSIONS.values()].filter(
     (s) => s.closed || now - s.lastUsedAt > maxIdleMs,
   );
-  await Promise.all(
-    stale.map((s) => closeBrowserSessionInternal(s).catch(() => {})),
-  );
+  await Promise.all([
+    ...stale.map((s) => closeBrowserSessionInternal(s).catch(() => {})),
+    cleanupExpiredPersistedSessions().catch(() => 0),
+  ]);
+}
+
+async function persistSessionSnapshot(
+  session: ManagedBrowserSession,
+  status: "active" | "paused" | "closed",
+) {
+  const nowIso = new Date().toISOString();
+  await saveBrowserSession({
+    sessionId: session.sessionId,
+    userId: session.userId,
+    cfSessionId: session.cfSessionId,
+    status,
+    activeTabId: session.activeTabId,
+    tabs: listSessionTabs(session),
+    totalActions: session.totalActions,
+    keepAliveMs: session.keepAliveMs,
+    expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+    lastUsedAt: new Date(session.lastUsedAt).toISOString(),
+    createdAt: new Date(session.createdAt).toISOString(),
+    updatedAt: nowIso,
+  }).catch(() => {});
 }
 
 async function closeBrowserSessionInternal(session: ManagedBrowserSession) {
@@ -420,7 +469,10 @@ async function closeBrowserSessionInternal(session: ManagedBrowserSession) {
   session.closed = true;
   SESSIONS.delete(session.sessionId);
   const activeMs = Math.max(0, Date.now() - session.createdAt);
-  recordUsageMs(Math.min(activeMs, 5 * 60 * 1000));
+  const cappedMs = Math.min(activeMs, 5 * 60 * 1000);
+  recordUsageMs(cappedMs);
+  await recordPersistedBrowserUsage(utcDayKey(), cappedMs, false).catch(() => {});
+  await persistSessionSnapshot(session, "closed");
   for (const tab of session.tabs.values()) {
     await tab.page.close().catch(() => {});
   }
@@ -428,12 +480,50 @@ async function closeBrowserSessionInternal(session: ManagedBrowserSession) {
   await session.browser.close().catch(() => {});
 }
 
-export async function closeBrowserSession(
+export async function disconnectBrowserSession(
   userId: string,
   sessionId: string,
 ): Promise<boolean> {
   const session = SESSIONS.get(sessionId);
   if (!session) return false;
+  if (session.userId !== userId) {
+    throw new Problem(403, "Cannot disconnect another user's browser session.");
+  }
+  await persistSessionSnapshot(session, "paused");
+  SESSIONS.delete(session.sessionId);
+  try {
+    const disconnectable = session.browser as unknown as {
+      disconnect?: () => Promise<void> | void;
+    };
+    if (typeof disconnectable.disconnect === "function") {
+      await disconnectable.disconnect();
+    }
+  } catch {
+    // Keep persisted cfSessionId for reconnect attempts.
+  }
+  return true;
+}
+
+export async function closeBrowserSession(
+  userId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const session = SESSIONS.get(sessionId);
+  if (!session) {
+    const persisted = await loadBrowserSession(userId, sessionId).catch((err) => {
+      if (err instanceof Problem) throw err;
+      return null;
+    });
+    if (!persisted) return false;
+    await saveBrowserSession({
+      ...persisted,
+      status: "closed",
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+      updatedAt: new Date().toISOString(),
+    }).catch(() => {});
+    return true;
+  }
   if (session.userId !== userId) {
     throw new Problem(403, "Cannot close another user's browser session.");
   }
@@ -480,8 +570,23 @@ export async function createOrRestoreBrowserSession(
     }
   }
 
-  // 2. Enforce free-tier daily budget and concurrency ceiling.
-  if (getDailyUsedMs() >= BROWSER_FREE_DAILY_MS) {
+  // 1b. Look up persisted session metadata to recover `cfSessionId` across isolate restarts.
+  if (options.sessionId && !options.cfSessionId) {
+    const persisted = await loadBrowserSession(userId, options.sessionId).catch((err) => {
+      if (err instanceof Problem) throw err;
+      return null;
+    });
+    if (persisted && persisted.status !== "closed" && persisted.status !== "expired") {
+      options = { ...options, cfSessionId: persisted.cfSessionId };
+    }
+  }
+
+  // 2. Enforce free-tier daily budget (persisted across isolates) and concurrency ceiling.
+  const usedMsToday = Math.max(
+    getDailyUsedMs(),
+    await readPersistedBrowserUsage(utcDayKey()),
+  );
+  if (usedMsToday >= BROWSER_FREE_DAILY_MS) {
     throw new Problem(
       429,
       "Daily free-tier Browser Run budget reached (10 minutes/day). Try lightweight extraction or web search, or retry after 00:00 UTC.",
@@ -583,6 +688,8 @@ export async function createOrRestoreBrowserSession(
   }
 
   SESSIONS.set(session.sessionId, session);
+  await recordPersistedBrowserUsage(utcDayKey(), 0, true).catch(() => {});
+  await persistSessionSnapshot(session, "active");
   return session;
 }
 

@@ -340,6 +340,7 @@ export type BrowserCardPayload = z.infer<typeof browserCardPayloadSchema>;
 export function getBrowserVisionCapability(): {
   modelDeclaresVision: boolean;
   adapterSupportsImages: boolean;
+  enabled: boolean;
   mode: "dom-accessibility" | "multimodal";
 } {
   const qwen = WORKERS_AI_MODELS[0];
@@ -347,14 +348,19 @@ export function getBrowserVisionCapability(): {
     qwen?.capabilities.vision &&
       qwen.capabilities.inputModalities?.includes("image"),
   );
-  // Flip to true only after multimodal content-array payloads are verified live
-  // against the Cloudflare Workers AI binding.
-  const adapterSupportsImages = false;
+  // Adapter now supports validated bounded `image_url` data URIs for Qwen 3.8 27B.
+  // Remains opt-in via ORIVELO_BROWSER_VISION=1 until verified live on Workers AI
+  // so DOM+accessibility stays the reliable, low-neuron default fallback.
+  const adapterSupportsImages = true;
+  const enabled =
+    typeof process !== "undefined" &&
+    process.env?.ORIVELO_BROWSER_VISION === "1";
   return {
     modelDeclaresVision,
     adapterSupportsImages,
+    enabled,
     mode:
-      modelDeclaresVision && adapterSupportsImages
+      modelDeclaresVision && adapterSupportsImages && enabled
         ? "multimodal"
         : "dom-accessibility",
   };
