@@ -406,7 +406,7 @@ export async function executeBrowserAction(
           });
         }
         // Allow brief hydration for JS-rendered SPAs without excessive waiting.
-        await page.waitForNetworkIdle({ idleTime: 300, timeout: 1800 }).catch(() => {});
+        await page.waitForNetworkIdle({ idleTime: 250, timeout: 1400 }).catch(() => {});
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,

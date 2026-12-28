@@ -74,6 +74,7 @@ test("browser store atomic lease claim and single-use approval replay protection
       reason: "Sensitive button click",
       url: "https://example.com/",
       createdAt: Date.now(),
+      expiresAt: Date.now() + 10 * 60_000,
     },
     consumedApprovalIds: [],
     pauseRequested: false,

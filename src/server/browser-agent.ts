@@ -51,6 +51,7 @@ import {
   requestCancelBrowserTaskPersisted,
   requestPauseBrowserTaskPersisted,
   resetBrowserStoreForTests,
+  resumeBrowserTaskPersisted,
   saveBrowserTask,
   type PersistedBrowserTask,
 } from "./browser-store.ts";
@@ -235,12 +236,23 @@ export function getOwnedBrowserTask(
 export async function getOwnedBrowserTaskAsync(
   userId: string,
   taskId: string,
+  options: { forceRefresh?: boolean } = {},
 ): Promise<BrowserTaskRecord | null> {
-  const local = getOwnedBrowserTask(userId, taskId);
-  if (local) return local;
+  if (!options.forceRefresh) {
+    const local = getOwnedBrowserTask(userId, taskId);
+    if (local) return local;
+  }
   const persisted = await loadBrowserTask(userId, taskId);
-  if (!persisted) return null;
+  if (!persisted) {
+    return options.forceRefresh ? getOwnedBrowserTask(userId, taskId) : null;
+  }
+  const local = TASKS.get(taskId);
+  if (local && local.userId !== userId) {
+    throw new Problem(403, "Access denied to another user's browser task.");
+  }
   const hydrated = fromPersisted(persisted);
+  if (local?.latestScreenshot) hydrated.latestScreenshot = local.latestScreenshot;
+  if (local?.abortController) hydrated.abortController = local.abortController;
   TASKS.set(hydrated.taskId, hydrated);
   return hydrated;
 }
@@ -290,13 +302,16 @@ export function requestPauseBrowserTask(userId: string, taskId: string) {
 }
 
 export async function requestPauseBrowserTaskAsync(userId: string, taskId: string) {
-  const task = await getOwnedBrowserTaskAsync(userId, taskId);
+  const task = await getOwnedBrowserTaskAsync(userId, taskId, { forceRefresh: true });
   if (!task) throw new Problem(404, "Browser task not found.");
   const res = await requestPauseBrowserTaskPersisted(userId, taskId);
   task.pauseRequested = res.pauseRequested;
   task.cancelRequested = res.cancelRequested;
   task.status = res.effectiveStatus;
-  if (res.effectiveStatus === "paused") task.outcomeKind = "paused";
+  if (res.effectiveStatus === "paused") {
+    task.outcomeKind = "paused";
+    task.leaseOwner = undefined;
+  }
   if (typeof res.checkpointRevision === "number") {
     task.checkpointRevision = res.checkpointRevision;
   }
@@ -306,7 +321,7 @@ export async function requestPauseBrowserTaskAsync(userId: string, taskId: strin
 }
 
 export async function requestCancelBrowserTask(userId: string, taskId: string) {
-  const task = await getOwnedBrowserTaskAsync(userId, taskId);
+  const task = await getOwnedBrowserTaskAsync(userId, taskId, { forceRefresh: true });
   if (!task) throw new Problem(404, "Browser task not found.");
   const res = await requestCancelBrowserTaskPersisted(userId, taskId);
   task.cancelRequested = res.cancelRequested;
@@ -315,6 +330,7 @@ export async function requestCancelBrowserTask(userId: string, taskId: string) {
     task.outcomeKind = "cancelled";
     task.pendingApproval = undefined;
     task.pauseRequested = false;
+    task.leaseOwner = undefined;
     task.abortController?.abort();
     if (task.sessionId) {
       await closeBrowserSession(userId, task.sessionId).catch(() => {});
@@ -338,7 +354,7 @@ export async function approveAndResumeBrowserTask(
   approvalId: string,
   signal: AbortSignal,
 ) {
-  const task = await getOwnedBrowserTaskAsync(userId, taskId);
+  const task = await getOwnedBrowserTaskAsync(userId, taskId, { forceRefresh: true });
   if (!task) throw new Problem(404, "Browser task not found.");
   const consumed = await consumeBrowserApproval(userId, taskId, approvalId);
   if (!consumed.consumed || !consumed.action) {
@@ -370,7 +386,7 @@ export async function resumePausedBrowserTask(
   taskId: string,
   signal: AbortSignal,
 ) {
-  const task = await getOwnedBrowserTaskAsync(userId, taskId);
+  const task = await getOwnedBrowserTaskAsync(userId, taskId, { forceRefresh: true });
   if (!task) throw new Problem(404, "Browser task not found.");
   if (task.cancelRequested || isTerminalBrowserStatus(task.status)) {
     throw new Problem(409, `Cannot resume task in status "${task.status}".`);
@@ -591,15 +607,28 @@ export async function runBrowserTask(
 
   let task: BrowserTaskRecord;
   if (opts.resumeTaskId) {
-    const existing = await getOwnedBrowserTaskAsync(opts.userId, opts.resumeTaskId);
+    const existing = await getOwnedBrowserTaskAsync(opts.userId, opts.resumeTaskId, { forceRefresh: true });
     if (!existing) throw new Problem(404, "Browser task checkpoint not found.");
     if (existing.cancelRequested || isTerminalBrowserStatus(existing.status)) {
       return buildResult(existing);
     }
-    const lease = await claimBrowserTaskLease(opts.userId, existing.taskId, leaseOwner, 90);
+    const useAtomicResume =
+      existing.status === "paused" ||
+      existing.status === "awaiting_user" ||
+      existing.pauseRequested;
+    const lease = useAtomicResume
+      ? await resumeBrowserTaskPersisted(opts.userId, existing.taskId, leaseOwner, 90).then((r) => ({
+          acquired: r.resumed,
+          cancelRequested: r.cancelRequested,
+          fencingToken: r.fencingToken,
+          checkpointRevision: r.checkpointRevision,
+          conflictReason: r.conflictReason,
+        }))
+      : await claimBrowserTaskLease(opts.userId, existing.taskId, leaseOwner, 90);
     if (lease.cancelRequested) {
       existing.status = "cancelled";
       existing.outcomeKind = "cancelled";
+      existing.leaseOwner = undefined;
       existing.summary = "Browser task was stopped.";
       return buildResult(existing);
     }
@@ -734,17 +763,22 @@ export async function runBrowserTask(
   let consecutiveNoProgress = 0;
   let persistenceLost = false;
   let needsRemotePoll = Boolean(opts.resumeTaskId);
+  let lastDbSyncAt = Date.now();
+  let remoteAlreadyUpdated = false;
 
   const hasVerifiedEvidence = () =>
     task.evidence.length > 0 || task.actionEvidence.some((a) => a.verified);
 
   const persistOrStop = async () => {
     const res = await persistTaskStrict(task);
+    lastDbSyncAt = Date.now();
     if (!res.saved) {
       if (res.cancelRequested) {
         task.cancelRequested = true;
         task.status = "cancelled";
         task.outcomeKind = "cancelled";
+        task.leaseOwner = undefined;
+        remoteAlreadyUpdated = true;
         task.summary = "Browser task stopped.";
         throw new LeaseOrPersistenceError("cancelled", "Browser task cancelled.");
       }
@@ -752,6 +786,8 @@ export async function runBrowserTask(
         task.pauseRequested = true;
         task.status = "paused";
         task.outcomeKind = "paused";
+        task.leaseOwner = undefined;
+        remoteAlreadyUpdated = true;
         task.summary = "Browser task paused at checkpoint.";
         throw new LeaseOrPersistenceError("pause_requested", "Browser task paused.");
       }
@@ -838,8 +874,16 @@ export async function runBrowserTask(
       await persistOrStop();
     };
 
-    // Fast path: if an approved action is being resumed, execute it first.
+    // Fast path: if an approved action is being resumed, record its signature first
+    // so retries/replanning can never duplicate it.
     if (opts.approvedAction) {
+      const approvedSig = browserActionSignature(
+        opts.approvedAction,
+        task.currentUrl ?? "about:blank",
+      );
+      if (!task.seenSignatures.includes(approvedSig)) {
+        task.seenSignatures.push(approvedSig);
+      }
       const label = describeBrowserAction(opts.approvedAction);
       emitProgress(label, label, lastObservation);
       const res = await execAction(session, opts.approvedAction, {
@@ -858,6 +902,19 @@ export async function runBrowserTask(
         return buildResult(task);
       }
       emitProgress(res.message, label, res.observation);
+    }
+
+    // Reconnect optimization: when resuming across Worker isolates with an existing URL
+    // and no in-memory observation, re-observe the live tab before burning a Qwen call.
+    if (opts.resumeTaskId && !lastObservation && task.currentUrl?.startsWith("https://")) {
+      const obsRes = await execAction(
+        session,
+        { type: "observe", includeScreenshot: Boolean(opts.wantsScreenshot) },
+        { signal },
+      );
+      if (obsRes.observation) {
+        lastObservation = obsRes.observation;
+      }
     }
 
     // Fast deterministic initial navigation to avoid burning an extra LLM call
@@ -893,12 +950,22 @@ export async function runBrowserTask(
 
     // Sequential autonomous loop: Observe → Select action → Execute → Verify
     while (task.step < task.maxSteps) {
-      // Only poll remote DB when we haven't just performed an authoritative fenced write.
-      if (needsRemotePoll) {
+      // Verify persisted task state before continuing external actions when resuming
+      // or when the previous LLM/action step took >2.5s.
+      if (needsRemotePoll || Date.now() - lastDbSyncAt > 2500) {
         const remote = await loadBrowserTask(opts.userId, task.taskId).catch(() => null);
+        lastDbSyncAt = Date.now();
         if (remote) {
           if (remote.cancelRequested) task.cancelRequested = true;
           if (remote.pauseRequested) task.pauseRequested = true;
+          if (
+            remote.leaseOwner &&
+            task.leaseOwner &&
+            remote.leaseOwner !== task.leaseOwner
+          ) {
+            persistenceLost = true;
+            throw new LeaseOrPersistenceError("lease_conflict", "Task lease transferred to another worker.");
+          }
         }
         needsRemotePoll = false;
       }
@@ -1156,9 +1223,17 @@ export async function runBrowserTask(
         task.status === "awaiting_user");
     const shouldClose =
       opts.closeSessionOnFinish !== false && !shouldKeep && Boolean(session);
-    // Only persist in finally if we still hold a valid lease (never overwrite a conflicted worker's state).
-    if (!persistenceLost && task.leaseOwner) {
+    // Persist final state while holding a valid lease (releases lease cleanly in DB for paused/terminal states).
+    if (!persistenceLost && !remoteAlreadyUpdated && task.leaseOwner) {
       await persistTaskStrict(task).catch(() => {});
+    }
+    if (
+      isTerminalBrowserStatus(task.status) ||
+      task.status === "paused" ||
+      task.status === "awaiting_approval" ||
+      task.status === "awaiting_user"
+    ) {
+      task.leaseOwner = undefined;
     }
     if (shouldKeep && session) {
       await disconnectBrowserSession(opts.userId, session.sessionId).catch(() => {});

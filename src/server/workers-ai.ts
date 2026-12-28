@@ -1588,6 +1588,7 @@ export async function runWorkersAiCompletion(
       hop,
       taskCategory: options?.taskCategory ?? "unspecified",
       structured: Boolean(options?.structured),
+      hasImage: Boolean(hop === 0 && estImageTokens > 0),
       messageCount: activeMessages.length,
       toolCount: hop === 0 && enableTools ? options!.tools!.length : 0,
       maxTokens: budget.maxTokens,

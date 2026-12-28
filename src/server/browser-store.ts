@@ -659,6 +659,11 @@ export async function saveBrowserTask(
         ? "paused"
         : record.status;
     const isTerminal = isTerminalBrowserStatus(effectiveStatus);
+    const shouldReleaseLease =
+      isTerminal ||
+      effectiveStatus === "paused" ||
+      effectiveStatus === "awaiting_approval" ||
+      effectiveStatus === "awaiting_user";
     const safePending =
       effectiveCancel ||
       isTerminal ||
@@ -693,8 +698,8 @@ export async function saveBrowserTask(
         outcomeKind: effectiveCancel ? "cancelled" : record.outcomeKind,
         checkpointRevision: nextRev,
         leaseFencingToken: nextToken,
-        leaseOwner: isTerminal ? undefined : (cleanOwner || prev?.leaseOwner),
-        leaseExpiresAt: isTerminal
+        leaseOwner: shouldReleaseLease ? undefined : (cleanOwner || prev?.leaseOwner),
+        leaseExpiresAt: shouldReleaseLease
           ? undefined
           : cleanOwner
             ? new Date(Date.now() + leaseSecs * 1000).toISOString()
@@ -737,40 +742,8 @@ export async function saveBrowserTask(
         p_expected_revision: record.checkpointRevision ?? 0,
         p_renew_lease_seconds: options.leaseSeconds ?? 90,
       };
-      let { data, error } = await db.rpc("browser_save_checkpoint_fenced", payload);
-
-      // Compatibility fallback if the Phase 6.2.1 migration has not yet been applied
-      // in production Supabase (falls back to Phase 6.2 `browser_save_checkpoint_safe`).
-      if (error && isMissingSchemaError(error)) {
-        const legacyRes = await db.rpc("browser_save_checkpoint_safe", {
-          p_task_id: payload.p_task_id,
-          p_user_id: payload.p_user_id,
-          p_conversation_id: payload.p_conversation_id,
-          p_session_id: payload.p_session_id,
-          p_cf_session_id: payload.p_cf_session_id,
-          p_goal: payload.p_goal,
-          p_plan: payload.p_plan,
-          p_status: payload.p_status === "partially_completed" ? "completed" : payload.p_status,
-          p_step: payload.p_step,
-          p_max_steps: payload.p_max_steps,
-          p_current_url: payload.p_current_url,
-          p_current_title: payload.p_current_title,
-          p_checkpoints: payload.p_checkpoints,
-          p_evidence: payload.p_evidence,
-          p_seen_signatures: payload.p_seen_signatures,
-          p_pending_approval: payload.p_pending_approval,
-          p_consumed_approval_ids: payload.p_consumed_approval_ids,
-          p_intervention: payload.p_intervention,
-          p_summary: payload.p_summary,
-          p_pause_requested: payload.p_pause_requested,
-          p_cancel_requested: payload.p_cancel_requested,
-          p_idempotency_key: payload.p_idempotency_key,
-          p_duration_ms: payload.p_duration_ms,
-          p_lease_owner: payload.p_lease_owner,
-        });
-        data = legacyRes.data;
-        error = legacyRes.error;
-      }
+      // Strictly use fenced checkpoint RPC — legacy `browser_save_checkpoint_safe` bypass removed.
+      const { data, error } = await db.rpc("browser_save_checkpoint_fenced", payload);
 
       if (error) {
         if (/browser_task_forbidden/i.test(error.message ?? "")) {
@@ -951,22 +924,12 @@ export async function claimBrowserTaskLease(
   if (canUseSupabase(userId)) {
     try {
       const db = await getDb();
-      let { data, error } = await db.rpc("browser_claim_task_lease_v2", {
+      const { data, error } = await db.rpc("browser_claim_task_lease_v2", {
         p_task_id: taskId,
         p_user_id: userId,
         p_lease_owner: cleanOwner,
         p_lease_seconds: leaseSeconds,
       });
-      if (error && isMissingSchemaError(error)) {
-        const legacy = await db.rpc("browser_claim_task_lease", {
-          p_task_id: taskId,
-          p_user_id: userId,
-          p_lease_owner: cleanOwner,
-          p_lease_seconds: leaseSeconds,
-        });
-        data = legacy.data;
-        error = legacy.error;
-      }
       if (error) {
         if (/browser_task_forbidden/i.test(error.message ?? "")) {
           throw new Problem(403, "Access denied to another user's browser task.");
@@ -1039,6 +1002,17 @@ export async function claimBrowserTaskLease(
       fencingToken: mem.leaseFencingToken ?? 0,
       checkpointRevision: mem.checkpointRevision ?? 0,
       conflictReason: "terminal_state",
+    };
+  }
+  if (mem.pauseRequested || mem.status === "paused") {
+    return {
+      acquired: false,
+      status: mem.status,
+      cancelRequested: mem.cancelRequested,
+      pauseRequested: mem.pauseRequested,
+      fencingToken: mem.leaseFencingToken ?? 0,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+      conflictReason: "paused",
     };
   }
   const now = Date.now();
@@ -1116,6 +1090,10 @@ export async function requestPauseBrowserTaskPersisted(
           mem.pauseRequested = Boolean(row.pause_requested);
           mem.cancelRequested = Boolean(row.cancel_requested);
           mem.status = row.effective_status;
+          if (row.applied) {
+            mem.leaseOwner = undefined;
+            mem.leaseExpiresAt = undefined;
+          }
           if (row.checkpoint_revision !== undefined) {
             mem.checkpointRevision = Number(row.checkpoint_revision);
           }
@@ -1158,6 +1136,8 @@ export async function requestPauseBrowserTaskPersisted(
     mem.status = "paused";
     mem.outcomeKind = "paused";
   }
+  mem.leaseOwner = undefined;
+  mem.leaseExpiresAt = undefined;
   mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
   mem.updatedAt = new Date().toISOString();
   return {
@@ -1165,6 +1145,175 @@ export async function requestPauseBrowserTaskPersisted(
     effectiveStatus: mem.status,
     pauseRequested: true,
     cancelRequested: mem.cancelRequested,
+    checkpointRevision: mem.checkpointRevision,
+  };
+}
+
+/**
+ * Atomically resumes a paused or awaiting_user task with a fresh fencing token
+ * and incremented checkpoint revision. Rejects cancelled, terminal, and awaiting_approval tasks.
+ */
+export async function resumeBrowserTaskPersisted(
+  userId: string,
+  taskId: string,
+  leaseOwner: string,
+  leaseSeconds = 90,
+): Promise<{
+  resumed: boolean;
+  status?: BrowserTaskStatus;
+  cancelRequested: boolean;
+  pauseRequested: boolean;
+  fencingToken?: number;
+  checkpointRevision?: number;
+  conflictReason?: string;
+}> {
+  const cleanOwner = leaseOwner.trim();
+  if (!cleanOwner || cleanOwner.length > 128) {
+    return {
+      resumed: false,
+      cancelRequested: false,
+      pauseRequested: false,
+      conflictReason: "lease_invalid",
+    };
+  }
+
+  if (canUseSupabase(userId)) {
+    try {
+      const db = await getDb();
+      const { data, error } = await db.rpc("browser_resume_task", {
+        p_task_id: taskId,
+        p_user_id: userId,
+        p_lease_owner: cleanOwner,
+        p_lease_seconds: leaseSeconds,
+      });
+      if (error) {
+        if (/browser_task_forbidden/i.test(error.message ?? "")) {
+          throw new Problem(403, "Access denied to another user's browser task.");
+        }
+        if (!isMissingSchemaError(error)) {
+          return {
+            resumed: false,
+            cancelRequested: false,
+            pauseRequested: false,
+            conflictReason: "persistence_error",
+          };
+        }
+      } else if (Array.isArray(data) && data[0]) {
+        const row = data[0] as {
+          resumed?: boolean;
+          current_status?: BrowserTaskStatus | null;
+          cancel_requested?: boolean;
+          pause_requested?: boolean;
+          fencing_token?: number | string;
+          checkpoint_revision?: number | string;
+          conflict_reason?: string | null;
+        };
+        if (row.resumed) {
+          const mem = MEM_TASKS.get(taskId);
+          if (mem && mem.userId === userId) {
+            mem.status = "running";
+            mem.outcomeKind = undefined;
+            mem.pauseRequested = false;
+            mem.intervention = undefined;
+            mem.leaseOwner = cleanOwner;
+            mem.leaseExpiresAt = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+            if (row.fencing_token !== undefined) mem.leaseFencingToken = Number(row.fencing_token);
+            if (row.checkpoint_revision !== undefined) mem.checkpointRevision = Number(row.checkpoint_revision);
+          }
+        }
+        return {
+          resumed: Boolean(row.resumed),
+          status: row.current_status ?? undefined,
+          cancelRequested: Boolean(row.cancel_requested),
+          pauseRequested: Boolean(row.pause_requested),
+          fencingToken:
+            row.fencing_token !== undefined ? Number(row.fencing_token) : undefined,
+          checkpointRevision:
+            row.checkpoint_revision !== undefined
+              ? Number(row.checkpoint_revision)
+              : undefined,
+          conflictReason: row.conflict_reason ?? undefined,
+        };
+      }
+    } catch (err) {
+      if (err instanceof Problem) throw err;
+      if (!isMissingSchemaError(err)) {
+        return {
+          resumed: false,
+          cancelRequested: false,
+          pauseRequested: false,
+          conflictReason: "persistence_error",
+        };
+      }
+    }
+  }
+
+  const mem = MEM_TASKS.get(taskId);
+  if (!mem) {
+    return {
+      resumed: false,
+      cancelRequested: false,
+      pauseRequested: false,
+      conflictReason: "task_not_found",
+    };
+  }
+  if (mem.userId !== userId) {
+    throw new Problem(403, "Access denied to another user's browser task.");
+  }
+  if (mem.cancelRequested || isTerminalBrowserStatus(mem.status)) {
+    return {
+      resumed: false,
+      status: mem.status,
+      cancelRequested: mem.cancelRequested,
+      pauseRequested: mem.pauseRequested,
+      fencingToken: mem.leaseFencingToken ?? 0,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+      conflictReason: "terminal_state",
+    };
+  }
+  if (mem.status === "awaiting_approval") {
+    return {
+      resumed: false,
+      status: mem.status,
+      cancelRequested: mem.cancelRequested,
+      pauseRequested: mem.pauseRequested,
+      fencingToken: mem.leaseFencingToken ?? 0,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+      conflictReason: "approval_required",
+    };
+  }
+  const now = Date.now();
+  if (
+    mem.leaseOwner &&
+    mem.leaseOwner !== cleanOwner &&
+    mem.leaseExpiresAt &&
+    Date.parse(mem.leaseExpiresAt) > now
+  ) {
+    return {
+      resumed: false,
+      status: mem.status,
+      cancelRequested: mem.cancelRequested,
+      pauseRequested: mem.pauseRequested,
+      fencingToken: mem.leaseFencingToken ?? 0,
+      checkpointRevision: mem.checkpointRevision ?? 0,
+      conflictReason: "lease_conflict",
+    };
+  }
+  mem.status = "running";
+  mem.outcomeKind = undefined;
+  mem.pauseRequested = false;
+  mem.intervention = undefined;
+  mem.leaseOwner = cleanOwner;
+  mem.leaseExpiresAt = new Date(now + leaseSeconds * 1000).toISOString();
+  mem.leaseFencingToken = (mem.leaseFencingToken ?? 0) + 1;
+  mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
+  mem.updatedAt = new Date(now).toISOString();
+  return {
+    resumed: true,
+    status: "running",
+    cancelRequested: false,
+    pauseRequested: false,
+    fencingToken: mem.leaseFencingToken,
     checkpointRevision: mem.checkpointRevision,
   };
 }
@@ -1349,12 +1498,26 @@ export async function consumeBrowserApproval(
   ) {
     return { consumed: false };
   }
-  if (mem.pendingApproval.expiresAt && mem.pendingApproval.expiresAt < Date.now()) {
+  const exp = mem.pendingApproval.expiresAt;
+  const nowMs = Date.now();
+  const actionObj = mem.pendingApproval.action as unknown as { type?: unknown } | undefined;
+  const validAction =
+    Boolean(actionObj && typeof actionObj === "object" && typeof actionObj.type === "string" && actionObj.type.trim().length > 0);
+  const validExpiry =
+    typeof exp === "number" &&
+    Number.isInteger(exp) &&
+    exp > 0 &&
+    exp >= nowMs &&
+    exp <= nowMs + 86_400_000;
+  if (!validAction || !validExpiry) {
     mem.pendingApproval = undefined;
     mem.status = "paused";
     mem.outcomeKind = "paused";
+    mem.pauseRequested = true;
+    mem.leaseOwner = undefined;
+    mem.leaseExpiresAt = undefined;
     mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
-    mem.updatedAt = new Date().toISOString();
+    mem.updatedAt = new Date(nowMs).toISOString();
     return { consumed: false };
   }
   const action = mem.pendingApproval.action;
