@@ -195,11 +195,32 @@ export async function execute(
   ]
     .filter(Boolean)
     .join(" ");
+  const compactProposal = proposal
+    ? {
+        ...(proposal.requirements.length ? { req: proposal.requirements } : {}),
+        ...(proposal.steps.length
+          ? {
+              steps: proposal.steps.filter((s) => !s.startsWith("Address: ")),
+            }
+          : {}),
+        ...(proposal.verification.length
+          ? { checks: proposal.verification }
+          : {}),
+        ...(proposal.questions.length ? { questions: proposal.questions } : {}),
+        ...(proposal.risks.length ? { risks: proposal.risks } : {}),
+        complexity: proposal.complexity,
+      }
+    : undefined;
+  const plainAssistant =
+    input.kind === "assistant" &&
+    documents.length === 0 &&
+    !proposal;
   let result = "";
   const shared: string[] = [];
   for (const [i, [label, task]] of plan.entries()) {
     signal.throwIfAborted();
     const last = i === plan.length - 1;
+    const isPlainTurn = plainAssistant && shared.length === 0;
     const system = buildOriveloSystemPrompt({
       mode: input.kind,
       prompt: input.prompt,
@@ -209,23 +230,31 @@ export async function execute(
         browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
         supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
       },
-      skillContext: skillContext ? " " + skillContext : "",
+      skillContext: [
+        skillContext,
+        isPlainTurn && preferences ? `Preferences (data): ${preferences}` : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
       structured: input.structured && last,
     });
+    const userContent = isPlainTurn
+      ? input.prompt
+      : JSON.stringify({
+          request: input.prompt,
+          ...(preferences ? { preferences } : {}),
+          ...(documents.length ? { documents } : {}),
+          ...(compactProposal ? { proposal: compactProposal } : {}),
+          previous: shared,
+          role: label,
+          task,
+        });
     const messages: Turn[] = [
       { role: "system", content: system },
       ...history,
       {
         role: "user",
-        content: JSON.stringify({
-          request: input.prompt,
-          preferences,
-          documents,
-          proposal,
-          previous: shared,
-          role: label,
-          task,
-        }),
+        content: userContent,
       },
     ];
     for (let attempt = 0; ; attempt++) {

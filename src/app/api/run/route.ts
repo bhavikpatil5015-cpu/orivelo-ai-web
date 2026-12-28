@@ -34,13 +34,40 @@ import {
   sanitizeRouteEventPayload,
 } from "@/server/route-engine";
 import { isFreeOnlyMode } from "@/server/providers";
-import { isWorkersAiAvailable, recordUsageRecord } from "@/server/workers-ai";
+import {
+  checkAccountWideWorkersAiQuota,
+  isWorkersAiAvailable,
+  recordUsageRecord,
+} from "@/server/workers-ai";
 import { type VerifiedToolStatus } from "@/lib/system-context";
 
 export const POST = route(async (req) => {
   const { id, client } = await identity(req);
   const input = await body(req, job);
-  const { state } = await readWorkspace(client, id);
+  const freeOnly = isFreeOnlyMode();
+  // Overlap independent pre-inference checks (workspace fetch, model catalog,
+  // Workers AI binding check, distributed burst rate limit, and read-only quota
+  // warm) instead of serializing multiple round trips before first token.
+  const [{ state }, activeCatalog, workersAiReady, rl] = await Promise.all([
+    readWorkspace(client, id),
+    getActiveModelCatalog(freeOnly, req.signal),
+    isWorkersAiAvailable(),
+    checkDistributedRateLimit("run", id, 20, 60),
+    freeOnly
+      ? checkAccountWideWorkersAiQuota(Date.now(), freeOnly).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  if (!rl.ok) {
+    throw new Problem(
+      429,
+      `Too many requests. Please wait ${rl.retryAfterSeconds}s and try again.`,
+      {
+        code: "rate_limit",
+        scope: "burst",
+        retryAfterSeconds: rl.retryAfterSeconds,
+      },
+    );
+  }
   const chat = state.conversations.find((c) => c.id === input.conversation);
   const index = chat?.messages.findIndex(
     (m) =>
@@ -59,14 +86,14 @@ export const POST = route(async (req) => {
     history = context(chat.messages.slice(0, index), 8000, input.prompt);
   }
 
-  const freeOnly = isFreeOnlyMode();
-  const activeCatalog = await getActiveModelCatalog(freeOnly, req.signal);
+  let historyChars = 0;
+  for (const turn of history) historyChars += turn.content.length + 24;
   const routePlanInitial = await planServerRoute(
     {
       prompt: input.prompt,
       hasFiles: input.files.length > 0,
       conversationTurns: history.length,
-      estimatedHistoryTokens: Math.ceil(JSON.stringify(history).length / 3.5),
+      estimatedHistoryTokens: Math.ceil(historyChars / 3.5),
       structuredOutput: input.structured,
       freeOnly,
     },
@@ -84,24 +111,10 @@ export const POST = route(async (req) => {
   });
   checkResearchAccess(pipeline.web);
 
-  const workersAiReady = await isWorkersAiAvailable();
   if (!pipeline.web && !workersAiReady) {
     throw new Problem(503, "Workers AI binding (AI) unavailable.", {
       code: "unconfigured",
     });
-  }
-
-  const rl = await checkDistributedRateLimit("run", id, 20, 60);
-  if (!rl.ok) {
-    throw new Problem(
-      429,
-      `Too many requests. Please wait ${rl.retryAfterSeconds}s and try again.`,
-      {
-        code: "rate_limit",
-        scope: "burst",
-        retryAfterSeconds: rl.retryAfterSeconds,
-      },
-    );
   }
 
   const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
@@ -430,6 +443,7 @@ export const POST = route(async (req) => {
   return new Response(stream, {
     headers: {
       ...privateHeaders,
+      "Cache-Control": "private, no-store, no-transform",
       "Content-Type": "text/event-stream; charset=utf-8",
       "X-Accel-Buffering": "no",
     },

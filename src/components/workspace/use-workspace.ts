@@ -186,7 +186,7 @@ export function useWorkspace(userId: string) {
     syncError: syncError || sessionWarning,
     imported,
     importLegacy: store.importLegacy,
-    retry: saving ? store.flush : store.refresh,
+    retry: saving ? () => store.flush(true) : store.refresh,
     state,
     warning: warning || sessionWarning,
     update: store.update,

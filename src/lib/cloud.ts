@@ -307,6 +307,8 @@ export class CloudStore {
   private invalidated = false;
   private importing = false;
   private retryCount = 0;
+  private saveTimer?: ReturnType<typeof setTimeout>;
+  private saveTimerResolve?: () => void;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private onlineHandler?: () => void;
   private offlineReconciled = false;
@@ -344,8 +346,20 @@ export class CloudStore {
       window.addEventListener("online", this.onlineHandler);
     }
   }
+  private wakeSaveTimer() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+    if (this.saveTimerResolve) {
+      const resolve = this.saveTimerResolve;
+      this.saveTimerResolve = undefined;
+      resolve();
+    }
+  }
   dispose = () => {
     this.clearRetry();
+    this.wakeSaveTimer();
     if (typeof window !== "undefined" && this.onlineHandler) {
       window.removeEventListener("online", this.onlineHandler);
       this.onlineHandler = undefined;
@@ -492,7 +506,7 @@ export class CloudStore {
       this.scheduleRetry();
     }
   }
-  update = (edit: Edit) => {
+  update = (edit: Edit, options?: { immediate?: boolean }) => {
     if (!this.loaded) {
       this.localEdits.push(edit);
       const offline =
@@ -509,7 +523,7 @@ export class CloudStore {
     }
     this.edits.push(edit);
     this.publish("", "saving", "");
-    return this.flush();
+    return this.flush(Boolean(options?.immediate));
   };
   importLegacy = async () => {
     if (
@@ -552,16 +566,26 @@ export class CloudStore {
       );
     }
   };
-  flush = (): Promise<void> => {
+  flush = (immediate = false): Promise<void> => {
+    if (immediate) this.wakeSaveTimer();
     if (!this.saving)
-      this.saving = this.save().finally(() => {
+      this.saving = this.save(immediate).finally(() => {
         this.saving = undefined;
         if (this.invalidated && !this.edits.length) void this.refresh();
       });
     return this.saving;
   };
-  private async save() {
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  private async save(immediate = false) {
+    if (!immediate) {
+      await new Promise<void>((resolve) => {
+        this.saveTimerResolve = resolve;
+        this.saveTimer = setTimeout(() => {
+          this.saveTimer = undefined;
+          this.saveTimerResolve = undefined;
+          resolve();
+        }, 100);
+      });
+    }
     let conflicts = 0,
       skipped = false;
     try {

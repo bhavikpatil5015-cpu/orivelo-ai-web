@@ -20,7 +20,10 @@ export function useConversations(
   conversations: Conversation[],
   current: Conversation | undefined,
   mode: Mode,
-  update: (edit: (s: OriveloState) => OriveloState) => Promise<void>,
+  update: (
+    edit: (s: OriveloState) => OriveloState,
+    options?: { immediate?: boolean },
+  ) => Promise<void>,
   userId: string,
   select: (id: string) => void,
 ) {
@@ -121,19 +124,60 @@ export function useConversations(
       const prevBuffer = buffersRef.current.get(id);
       if (prevBuffer) prevBuffer.stop();
       let resolveDrain: (() => void) | null = null;
-      const buffer = new AdaptiveStreamBuffer({
-        reducedMotion: true,
-        onUpdate: (rendered) => {
-          if (!mounted.current || signal.aborted) return;
+      let pendingRafId: number | null = null;
+      let pendingRendered: string | null = null;
+      const cancelPendingFrame = () => {
+        if (pendingRafId !== null) {
+          if (typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(pendingRafId);
+          } else {
+            clearTimeout(pendingRafId as unknown as ReturnType<typeof setTimeout>);
+          }
+          pendingRafId = null;
+        }
+        pendingRendered = null;
+      };
+      const flushRenderedNow = (rendered: string) => {
+        cancelPendingFrame();
+        if (!mounted.current || signal.aborted) return;
+        const meta = streamMetaRef.current.get(id) ?? {
+          stage: "Responding",
+          content: "",
+        };
+        const next = { ...meta, content: rendered };
+        streamMetaRef.current.set(id, next);
+        setStreams((old) => ({ ...old, [id]: next }));
+      };
+      const scheduleRendered = (rendered: string) => {
+        if (!rendered) {
+          flushRenderedNow("");
+          return;
+        }
+        pendingRendered = rendered;
+        if (pendingRafId !== null) return;
+        const commit = () => {
+          pendingRafId = null;
+          const latest = pendingRendered;
+          pendingRendered = null;
+          if (latest === null || !mounted.current || signal.aborted) return;
           const meta = streamMetaRef.current.get(id) ?? {
             stage: "Responding",
             content: "",
           };
-          const next = { ...meta, content: rendered };
+          const next = { ...meta, content: latest };
           streamMetaRef.current.set(id, next);
           setStreams((old) => ({ ...old, [id]: next }));
-        },
-        onComplete: () => {
+        };
+        pendingRafId =
+          typeof requestAnimationFrame === "function"
+            ? requestAnimationFrame(commit)
+            : (setTimeout(commit, 16) as unknown as number);
+      };
+      const buffer = new AdaptiveStreamBuffer({
+        reducedMotion: true,
+        onUpdate: scheduleRendered,
+        onComplete: (finalText) => {
+          flushRenderedNow(finalText);
           resolveDrain?.();
           resolveDrain = null;
         },
@@ -142,6 +186,7 @@ export function useConversations(
       const waitForDrain = (finalText: string) =>
         new Promise<void>((resolve) => {
           if (signal.aborted || !mounted.current) {
+            cancelPendingFrame();
             resolve();
             return;
           }
@@ -164,7 +209,10 @@ export function useConversations(
             currentMeta.site !== nextMeta.site ||
             currentMeta.image !== nextMeta.image ||
             (currentMeta.steps?.length ?? 0) !== (nextMeta.steps?.length ?? 0);
-          if (metaChanged || !status.content) {
+          if (!status.content) {
+            cancelPendingFrame();
+            setStreams((old) => ({ ...old, [id]: nextMeta }));
+          } else if (metaChanged && pendingRafId === null) {
             setStreams((old) => ({ ...old, [id]: nextMeta }));
           }
           if (status.content) {
@@ -187,19 +235,22 @@ export function useConversations(
           );
           fileIds.push(fileId);
           const uploaded = [...fileIds];
-          await update((s) => ({
-            ...s,
-            conversations: s.conversations.map((c) =>
-              c.id === id
-                ? {
-                    ...c,
-                    messages: c.messages.map((m) =>
-                      m.id === prompt.id ? { ...m, fileIds: uploaded } : m,
-                    ),
-                  }
-                : c,
-            ),
-          }));
+          await update(
+            (s) => ({
+              ...s,
+              conversations: s.conversations.map((c) =>
+                c.id === id
+                  ? {
+                      ...c,
+                      messages: c.messages.map((m) =>
+                        m.id === prompt.id ? { ...m, fileIds: uploaded } : m,
+                      ),
+                    }
+                  : c,
+              ),
+            }),
+            { immediate: true },
+          );
         }
 
         const runId = crypto.randomUUID();
@@ -256,6 +307,7 @@ export function useConversations(
           }
         }
       } finally {
+        cancelPendingFrame();
         const activeBuffer = buffersRef.current.get(id);
         if (activeBuffer === buffer) {
           buffer.stop();
@@ -349,8 +401,9 @@ export function useConversations(
       createdAt: Date.now(),
       attachments: draft.files.map((f) => f.name),
     };
-    const saved = update((s) =>
-      addPrompt(s, id, effectiveMode, prompt, !current),
+    const saved = update(
+      (s) => addPrompt(s, id, effectiveMode, prompt, !current),
+      { immediate: true },
     );
     select(id);
     discard(key);
@@ -402,25 +455,28 @@ export function useConversations(
         id: makeId(),
         createdAt: Date.now(),
       };
-      const saved = update((s) => {
-        const latest = s.conversations.find((c) => c.id === current.id);
-        if (
-          JSON.stringify(latest?.messages) !== JSON.stringify(current.messages)
-        )
-          return s;
-        return {
-          ...s,
-          conversations: s.conversations.map((c) =>
-            c.id === current.id
-              ? {
-                  ...c,
-                  messages: [...c.messages.slice(0, index), replacement],
-                  updatedAt: replacement.createdAt,
-                }
-              : c,
-          ),
-        };
-      });
+      const saved = update(
+        (s) => {
+          const latest = s.conversations.find((c) => c.id === current.id);
+          if (
+            JSON.stringify(latest?.messages) !== JSON.stringify(current.messages)
+          )
+            return s;
+          return {
+            ...s,
+            conversations: s.conversations.map((c) =>
+              c.id === current.id
+                ? {
+                    ...c,
+                    messages: [...c.messages.slice(0, index), replacement],
+                    updatedAt: replacement.createdAt,
+                  }
+                : c,
+            ),
+          };
+        },
+        { immediate: true },
+      );
       void generate(current.id, replacement, signal, undefined, [], saved);
     },
     [current, pending, generate, update],

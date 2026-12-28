@@ -869,7 +869,7 @@ function sanitizeWorkersAiError(err: unknown): string {
 }
 
 function removePrefixOverlap(existing: string, continuation: string): string {
-  const tail = existing.slice(-Math.min(120, existing.length));
+  const tail = existing.slice(-Math.min(400, existing.length));
   if (!tail || !continuation) return continuation;
   const maxOverlap = Math.min(tail.length, continuation.length);
   for (let len = maxOverlap; len >= 16; len--) {
