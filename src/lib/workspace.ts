@@ -254,3 +254,19 @@ export class Pending {
       }
   }
 }
+
+
+/** Local, display-only greeting. */
+export function formatWelcomeGreeting(name: string | undefined, hour: number) {
+  const greeting = hour >= 5 && hour < 12
+    ? "Good morning"
+    : hour >= 12 && hour < 17
+      ? "Good afternoon"
+      : hour >= 17 && hour < 24
+        ? "Good evening"
+        : "Hello";
+  const firstName = name?.trim().split(/\s+/u)[0] ?? "";
+  const personal = firstName && !/^(guest|user|anonymous)$/iu.test(firstName) &&
+    !firstName.includes("@") ? Array.from(firstName).slice(0, 32).join("") : "";
+  return personal ? `${greeting}, ${personal}.` : `${greeting}.`;
+}
