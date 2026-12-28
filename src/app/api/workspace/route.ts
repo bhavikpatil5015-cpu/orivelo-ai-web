@@ -1,5 +1,10 @@
 import { identity } from "@/server/auth";
-import { route, body, Problem } from "@/server/security";
+import {
+  route,
+  body,
+  checkDistributedRateLimit,
+  Problem,
+} from "@/server/security";
 import { checked } from "@/server/database";
 import { readWorkspace, saveSchema } from "@/server/conversations";
 import { decode } from "@/lib/storage";
@@ -19,7 +24,19 @@ export const GET = route(async (req) => {
   );
 });
 export const PUT = route(async (req) => {
-  const { client } = await identity(req);
+  const { client, id } = await identity(req);
+  const rl = await checkDistributedRateLimit("workspace-write", id, 60, 60);
+  if (!rl.ok) {
+    throw new Problem(
+      429,
+      `Too many workspace saves. Please wait ${rl.retryAfterSeconds}s and try again.`,
+      {
+        code: "rate_limit",
+        scope: "workspace-write",
+        retryAfterSeconds: rl.retryAfterSeconds,
+      },
+    );
+  }
   const { revision, state, importing } = await body(
     req,
     saveSchema,

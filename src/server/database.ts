@@ -2,17 +2,29 @@ import { serverConfig } from "./supabase-config";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@supabase/supabase-js";
 import { Problem } from "./security";
+let cachedDb: {
+  url: string;
+  key: string;
+  client: SupabaseClient;
+} | null = null;
+
 export function database() {
   const config = serverConfig();
-  if (!config || !process.env.SUPABASE_SECRET_KEY || config.local)
+  const key = process.env.SUPABASE_SECRET_KEY;
+  if (!config || !key || config.local)
     throw new Problem(503, "Privileged backend configuration is unavailable.");
-  return createClient(config.url, process.env.SUPABASE_SECRET_KEY!, {
+  if (cachedDb && cachedDb.url === config.url && cachedDb.key === key) {
+    return cachedDb.client;
+  }
+  const client = createClient(config.url, key, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
       detectSessionInUrl: false,
     },
   });
+  cachedDb = { url: config.url, key, client };
+  return client;
 }
 export function checked<T>({ error, data }: { error: unknown; data: T }) {
   if (error)
