@@ -1,4 +1,8 @@
 export type Role = "user" | "assistant";
+/** Safe prompt limit aligned with Qwen 3.8 27B 24K-token context and DB 64K-char row limit. */
+export const MAX_PROMPT_CHARS = 48_000;
+/** Matches the authoritative live PostgreSQL constraint in `forge_private.save_own`. */
+export const MAX_INSTRUCTIONS_CHARS = 1_200;
 export type Message = {
   id: string;
   role: Role;

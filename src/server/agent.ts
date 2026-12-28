@@ -9,13 +9,14 @@ import {
   type VerifiedToolStatus,
 } from "../lib/system-context.ts";
 import { Problem } from "./security.ts";
+import { MAX_PROMPT_CHARS } from "../lib/workspace.ts";
 import { z } from "zod";
 import type { Turn } from "./intelligence.ts";
 
 export const job = z.object({
   request: z.uuid(),
   kind: z.enum(["assistant", "agent"]),
-  prompt: z.string().trim().min(1).max(12000),
+  prompt: z.string().trim().min(1).max(MAX_PROMPT_CHARS),
   conversation: z.string().min(1).max(128),
   promptId: z.string().min(1).max(128),
   files: z.array(z.uuid()).max(3).default([]),

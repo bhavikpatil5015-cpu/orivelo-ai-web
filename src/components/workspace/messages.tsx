@@ -12,7 +12,7 @@ import {
   ArrowDown,
   ChevronRight,
 } from "lucide-react";
-import { copyResponse, type Message } from "@/lib/workspace";
+import { MAX_PROMPT_CHARS, copyResponse, type Message } from "@/lib/workspace";
 import { tokenizeCode } from "@/lib/code-highlight";
 import {
   closeIncompleteMarkdown,
@@ -341,7 +341,7 @@ const MessageRenderer = memo(function MessageRenderer({
 
   function submitEdit() {
     const clean = editDraft.trim();
-    if (!clean || clean.length > 12000) return;
+    if (!clean || clean.length > MAX_PROMPT_CHARS) return;
     if (clean === m.content.trim()) {
       setEditing(false);
       return;
@@ -417,7 +417,7 @@ const MessageRenderer = memo(function MessageRenderer({
               className="msg-edit-textarea"
               dir="auto"
               aria-label="Edit message"
-              maxLength={12000}
+              maxLength={MAX_PROMPT_CHARS}
               value={editDraft}
               onChange={(e) => {
                 setEditDraft(e.target.value);

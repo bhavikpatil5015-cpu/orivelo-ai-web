@@ -15,20 +15,22 @@ export const dynamic = "force-dynamic";
 export const GET = route(async (req) => {
   const { id, client } = await identity(req);
   const freeOnly = isFreeOnlyMode();
-  const [recentUsage, exactCount, account, workersAiBound] = await Promise.all([
-    client
-      .from("usage_records")
-      .select("input_tokens,output_tokens")
-      .eq("user_id", id)
-      .order("created_at", { ascending: false })
-      .limit(200),
-    client
-      .from("usage_records")
-      .select("task_id", { count: "exact", head: true })
-      .eq("user_id", id),
-    getQuotaStatus(id).catch(() => null),
-    isWorkersAiAvailable(),
-  ]);
+  const [recentUsage, exactCount, account, workersAiBound, accountQuota] =
+    await Promise.all([
+      client
+        .from("usage_records")
+        .select("input_tokens,output_tokens")
+        .eq("user_id", id)
+        .order("created_at", { ascending: false })
+        .limit(200),
+      client
+        .from("usage_records")
+        .select("task_id", { count: "exact", head: true })
+        .eq("user_id", id),
+      getQuotaStatus(id).catch(() => null),
+      isWorkersAiAvailable(),
+      checkAccountWideWorkersAiQuota(Date.now(), freeOnly).catch(() => null),
+    ]);
 
   const rows = !recentUsage.error && Array.isArray(recentUsage.data)
     ? recentUsage.data
@@ -45,9 +47,6 @@ export const GET = route(async (req) => {
       ? exactCount.count
       : rows.length;
 
-  const accountQuota = workersAiBound
-    ? await checkAccountWideWorkersAiQuota(Date.now(), freeOnly)
-    : null;
   const isolateQuota = workersAiQuota.snapshot({ freeOnly });
   const resetsAt = nextUtcMidnightIso();
 

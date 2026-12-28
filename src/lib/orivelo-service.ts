@@ -109,7 +109,10 @@ export async function generateText(
       if (event.image) image = event.image;
     }
     if (event.delta) content += event.delta;
-    if (event.done && content) return content;
+    if (event.done) {
+      if (content) return content;
+      throw Error("AI returned an empty response. Please retry.");
+    }
     if (event.stage || event.delta || event.reset) {
       report({
         stage,

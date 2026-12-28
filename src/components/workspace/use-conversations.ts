@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { generateText, upload, type Progress } from "@/lib/orivelo-service";
 import { AdaptiveStreamBuffer } from "@/lib/stream-buffer";
 import {
+  MAX_PROMPT_CHARS,
   Pending,
   addPrompt,
   deliver,
@@ -356,8 +357,10 @@ export function useConversations(
     ) {
       return;
     }
-    if (content.length > 12000 || draft.files.length > 3)
-      return flash("Use at most 12,000 characters and three attachments.");
+    if (content.length > MAX_PROMPT_CHARS || draft.files.length > 3)
+      return flash(
+        `Use at most ${MAX_PROMPT_CHARS.toLocaleString()} characters and three attachments.`,
+      );
     if (
       draft.files.some(
         (file) =>
@@ -436,7 +439,7 @@ export function useConversations(
       if (index < 0) return;
       const isEdit = typeof editedContent === "string";
       const content = isEdit ? editedContent.trim() : prompt.content;
-      if (!content || content.length > 12000) return;
+      if (!content || content.length > MAX_PROMPT_CHARS) return;
       const signal = pending.begin(current.id);
       if (!signal) return;
       if (!isEdit && index === current.messages.length - 1) {

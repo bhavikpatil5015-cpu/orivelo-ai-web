@@ -1,13 +1,12 @@
 import { useEffect, useRef } from "react";
 import { ArrowUp, Paperclip, Plus, Square, X } from "lucide-react";
 import type { Chat } from "./use-conversations";
-import type { Mode } from "@/lib/workspace";
+import { MAX_PROMPT_CHARS, type Mode } from "@/lib/workspace";
 import { ModelPickerButton } from "./model-picker";
 
 const MAX_FILES = 3;
 const MAX_FILE_BYTES = 65536;
 const FILE_NAME_RE = /^([\p{L}\p{N}_ -]{1,100})\.(txt|csv|md)$/iu;
-const MAX_PROMPT_CHARS = 12000;
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -102,7 +101,7 @@ export function Composer({
     if (rejectedReason) flash(rejectedReason);
   }
 
-  const nearLimit = draft.length >= 10000;
+  const nearLimit = draft.length >= MAX_PROMPT_CHARS - 8000;
   const canSend = Boolean(draft.trim()) && !busy;
 
   return (

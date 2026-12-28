@@ -54,7 +54,17 @@ import { type VerifiedToolStatus } from "@/lib/system-context";
 
 export const POST = route(async (req) => {
   const { id, client } = await identity(req);
-  const input = await body(req, job);
+  // Allow up to 160 KiB JSON so multi-byte UTF-8 prompts up to 48K chars reach
+  // our byte-aware context budget check instead of failing with a raw HTTP 413.
+  const input = await body(req, job, 160 * 1024);
+  const promptBytes = new TextEncoder().encode(input.prompt).length;
+  if (promptBytes > 62_000) {
+    throw new Problem(
+      413,
+      "This message exceeds the safe UTF-8 size limit for the free Qwen context window. Split it into smaller parts and retry.",
+      { code: "prompt_too_large" },
+    );
+  }
   const freeOnly = isFreeOnlyMode();
   // Overlap independent pre-inference checks (workspace fetch, model catalog,
   // Workers AI binding check, distributed burst rate limit, and read-only quota
@@ -97,19 +107,24 @@ export const POST = route(async (req) => {
     // Byte-aware history budget inside the free Workers AI input window
     // (24K est tokens = ~72 KB JSON). Gives English chats up to 48K chars
     // while preventing Indic/CJK/Arabic (3 bytes/char) from hitting HTTP 413.
-    const promptBytes = new TextEncoder().encode(input.prompt).length;
     const attachmentBytesReserve = input.files.length ? 30_000 : 0;
     const availableHistoryBytes = Math.max(
-      4_000,
+      0,
       68_000 - promptBytes - 6_000 - attachmentBytesReserve,
     );
-    const historyBudget = Math.max(4_000, Math.min(48_000, availableHistoryBytes));
-    history = context(
-      chat.messages.slice(0, index),
-      historyBudget,
-      input.prompt,
-      availableHistoryBytes,
+    const historyBudget = Math.max(
+      0,
+      Math.min(48_000, availableHistoryBytes),
     );
+    history =
+      availableHistoryBytes > 0
+        ? context(
+            chat.messages.slice(0, index),
+            historyBudget,
+            input.prompt,
+            availableHistoryBytes,
+          )
+        : [];
   }
 
   let historyChars = 0;
