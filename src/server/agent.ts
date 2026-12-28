@@ -183,7 +183,9 @@ export async function execute(
       ? ([
           [
             "Plan and response",
-            "Analyze the goal, outline sequential steps, process the task thoroughly, verify completeness, and present the final report directly in chat. Text only — never claim external code execution.",
+            verifiedResearch
+              ? "Analyze the goal, synthesize ONLY facts supported by the verified web excerpts (cite inline Markdown links), clearly separate verified facts from gaps or assumptions, and deliver the final answer directly in chat. Text only — never claim external code execution."
+              : "Analyze the goal, outline sequential steps, process the task thoroughly, verify completeness, and present the final report directly in chat. Text only — never claim external code execution.",
           ],
         ] as const)
       : stages(input);
@@ -274,7 +276,14 @@ export async function execute(
       }
     }
     signal.throwIfAborted();
-    shared.push(label + ": " + result.slice(0, 2200));
+    const trimmedResult = result.trim();
+    if (!last && !trimmedResult) {
+      throw new Problem(502, `Agent step "${label}" returned an empty response.`);
+    }
+    const stepSummary = label + ": " + result.slice(0, 2200);
+    if (!shared.some((s) => s.slice(s.indexOf(": ") + 2) === trimmedResult.slice(0, 2200))) {
+      shared.push(stepSummary);
+    }
   }
   return result;
 }
