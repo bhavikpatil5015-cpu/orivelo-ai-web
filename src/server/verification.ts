@@ -3,7 +3,7 @@ import { Problem } from "./security.ts";
 import { planSchema } from "../lib/planning.ts";
 
 const unsupportedBase =
-  /\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?(?:ran|executed|tested|deployed|edited|created|modified|updated|deleted|installed|browsed|pushed|committed|changed)\b|\b(?:tests?|build|checks?)\s+(?:all\s+)?passed\b|\b(?:files?|website|site|commands?)\s+(?:(?:has|have) been |were |was )?(?:modified|deployed|executed|updated)\b|मैंने.{0,50}(?:कर दिया|चलाया|बदला)|maine.{0,50}(?:kar diya|chalaya)|<\/?(?:think|tool_call)>/iu;
+  /\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?(?:ran|executed|deployed|installed|browsed|pushed|committed)\b|\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?(?:tested|edited|created|modified|updated|deleted|changed)\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+)?(?:files?|codebase|repo(?:sitory)?|src\/\S*|server|database|db|migration|production|website|site|app|endpoint|api|route|script|command|build|tests?|branch|commit|pr|pull\s+request|package|dependencies|env)\b|\b(?:tests?|build|checks?)\s+(?:all\s+)?passed\b|\b(?:files?|website|site|commands?)\s+(?:(?:has|have) been |were |was )?(?:modified|deployed|executed|updated)\b|मैंने.{0,50}(?:कर दिया|चलाया|बदला|बदल दी)|maine.{0,50}(?:kar diya|chalaya)|<\/?(?:think|tool_call)>/iu;
 
 const unsupportedWithSearch =
   /\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?searched\b/iu;
@@ -38,8 +38,6 @@ export function verify(
           throw reject();
       } else z.record(z.string(), z.unknown()).parse(value);
     }
-    for (const m of text.matchAll(/```json\s*([\s\S]*?)```/gi))
-      JSON.parse(m[1]);
   } catch {
     throw reject();
   }

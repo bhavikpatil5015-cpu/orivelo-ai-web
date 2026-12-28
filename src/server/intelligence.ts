@@ -1,6 +1,6 @@
 import {
   safeSliceTail,
-  summarizeConversationHistory,
+  summarizeDroppedTurns,
 } from "../lib/conversation-budget.ts";
 import { redactSensitiveText } from "./diagnostics.ts";
 
@@ -52,6 +52,7 @@ export function context(turns: Turn[], budget = 12000, query = "") {
   let remaining = Math.max(0, budget);
   for (const t of candidates) {
     if (remaining <= 0 || selected.length >= 16) break;
+    if (selected.length > 0 && remaining < Math.min(24, t.content.length)) break;
     const key = t.role + t.content.trim();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -70,10 +71,7 @@ export function context(turns: Turn[], budget = 12000, query = "") {
     .filter((_, i) => !includedIndexes.has(i));
 
   if (droppedTurns.length > 0 && budget >= 1000) {
-    const compacted = summarizeConversationHistory(
-      [...droppedTurns, ...ordered],
-      Math.max(400, Math.floor((Math.max(remaining, 0) + 2400) / 4)),
-    );
+    const compacted = summarizeDroppedTurns(droppedTurns);
     if (compacted.summary) {
       return [
         { role: "user" as const, content: compacted.summary.slice(0, 700) },

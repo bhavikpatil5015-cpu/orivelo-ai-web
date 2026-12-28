@@ -14,6 +14,10 @@ import { redactSensitiveText } from "../src/server/diagnostics.ts";
 import { verify } from "../src/server/verification.ts";
 import { researchIntent } from "../src/lib/router.ts";
 import {
+  buildOriveloSystemPrompt,
+  detectUserLanguage,
+} from "../src/lib/system-context.ts";
+import {
   safeSliceTail,
   summarizeConversationHistory,
 } from "../src/lib/conversation-budget.ts";
@@ -174,4 +178,33 @@ test("public /api/models avoids exposing internal account-wide neuron counts and
   assert.doesNotMatch(healthRoute, /SUPABASE_SECRET_KEY|usedNeurons|requestCount/);
   assert.match(healthRoute, /Boolean\(process\.env\.TAVILY_API_KEY\?\.trim\(\)\)/);
   assert.match(healthRoute, /no-store/);
+});
+
+test("Assistant intelligence guards: multilingual override, research precision, honest prose verify", () => {
+  assert.equal(detectUserLanguage("please mere liye ek short email likho"), "hinglish");
+  assert.equal(detectUserLanguage("gujarati ma jawab aapo"), "gujarati");
+  const sys = buildOriveloSystemPrompt({
+    mode: "assistant",
+    prompt: "Explain recursion in Hindi",
+    tools: { tavilyConfigured: true, browserEnabled: false },
+  });
+  assert.match(sys, /explicit language request/i);
+  assert.doesNotMatch(sys, /Reply naturally and concisely in English\./);
+
+  // Precision: avoid false search triggers on academic/nutrition/coding questions
+  assert.equal(researchIntent("Explain research methodology for a psychology essay"), undefined);
+  assert.equal(researchIntent("Find sources of vitamin C in vegetarian foods"), undefined);
+  assert.equal(researchIntent("How do I look up a key in a Python dictionary?"), undefined);
+  // Recall: catch real-time weather/rate/Hinglish queries
+  assert.ok(researchIntent("weather in Mumbai today"));
+  assert.ok(researchIntent("gold rate today in India"));
+  assert.ok(researchIntent("aaj ka mausam mumbai"));
+
+  // verify(): allow honest writing prose & commented JSON examples; block fake execution
+  assert.doesNotThrow(() => verify("I created a concise summary of the points above."));
+  assert.doesNotThrow(() => verify("I updated the tone of your email draft."));
+  assert.doesNotThrow(() => verify('```json\n{"name": "app", // placeholder\n}\n```'));
+  assert.throws(() => verify("I edited src/app.ts and pushed the commit."));
+  assert.throws(() => verify("I ran the build script."));
+  assert.throws(() => verify("मैंने कोड चलाया और फाइल बदल दी।"));
 });

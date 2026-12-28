@@ -38,6 +38,38 @@ export function safeSliceTail(text: string, maxChars: number): string {
   return text.slice(start);
 }
 
+export function summarizeDroppedTurns(
+  dropped: BudgetMessage[],
+  maxDecisions = 10,
+): { summary: string | null; preservedDecisions: string[] } {
+  if (dropped.length === 0) {
+    return { summary: null, preservedDecisions: [] };
+  }
+  const preservedDecisions: string[] = [];
+  for (const msg of dropped) {
+    const lines = msg.content.split(/\r?\n/);
+    for (const line of lines) {
+      const clean = line.replace(/\s+/g, " ").trim();
+      if (
+        clean.length >= 12 &&
+        clean.length <= 160 &&
+        DECISION_PATTERN.test(clean) &&
+        !preservedDecisions.includes(clean)
+      ) {
+        preservedDecisions.push(clean);
+        if (preservedDecisions.length >= maxDecisions) break;
+      }
+    }
+    if (preservedDecisions.length >= maxDecisions) break;
+  }
+  const summary =
+    `Earlier conversation context (${dropped.length} earlier message(s) compacted)` +
+    (preservedDecisions.length
+      ? `: ${preservedDecisions.join(" | ")}`
+      : ".");
+  return { summary, preservedDecisions };
+}
+
 export function summarizeConversationHistory(
   messages: BudgetMessage[],
   maxBudgetTokens = 2400,
@@ -69,32 +101,7 @@ export function summarizeConversationHistory(
   }
 
   const dropped = messages.slice(0, messages.length - recent.length);
-  const preservedDecisions: string[] = [];
-
-  for (const msg of dropped) {
-    const lines = msg.content.split(/\r?\n/);
-    for (const line of lines) {
-      const clean = line.replace(/\s+/g, " ").trim();
-      if (
-        clean.length >= 12 &&
-        clean.length <= 160 &&
-        DECISION_PATTERN.test(clean) &&
-        !preservedDecisions.includes(clean)
-      ) {
-        preservedDecisions.push(clean);
-        if (preservedDecisions.length >= 10) break;
-      }
-    }
-    if (preservedDecisions.length >= 10) break;
-  }
-
-  const summary =
-    dropped.length > 0
-      ? `Earlier conversation context (${dropped.length} earlier message(s) compacted)` +
-        (preservedDecisions.length
-          ? `: ${preservedDecisions.join(" | ")}`
-          : ".")
-      : null;
+  const { summary, preservedDecisions } = summarizeDroppedTurns(dropped);
 
   const estimatedTotal = used + (summary ? estimateTokens(summary) : 0);
   const hasProvider =
