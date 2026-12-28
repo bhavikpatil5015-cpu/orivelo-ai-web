@@ -100,7 +100,7 @@ export interface LivePreviewResult {
 
 function resolveProjectPath(entryPath: string, rawRef: string): string | null {
   const ref = rawRef.split(/[?#]/)[0]?.trim();
-  if (!ref || /^(?:https?:|data:|blob:|mailto:|tel:|javascript:)/i.test(ref)) {
+  if (!ref || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(ref)) {
     return null;
   }
   const baseDir = entryPath.slice(0, entryPath.lastIndexOf("/") + 1);
@@ -108,7 +108,10 @@ function resolveProjectPath(entryPath: string, rawRef: string): string | null {
   const parts: string[] = [];
   for (const part of combined.replace(/\\/g, "/").split("/")) {
     if (!part || part === ".") continue;
-    if (part === "..") parts.pop();
+    if (part === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    }
     else parts.push(part);
   }
   return parts.join("/") || null;
@@ -325,6 +328,12 @@ export function buildLivePreview(
       .map((a) => {
         const name = a.name.toLowerCase();
         let val = a.value;
+        if (tag === "a" && name === "href") {
+          const target = resolveProjectPath(entry!.path, val);
+          if (target && /\.html$/i.test(target)) {
+            if (entry!.path.includes("/")) val = "/" + target + (val.match(/[?#].*$/)?.[0] ?? "");
+          }
+        }
         if (tag === "img" && name === "src") {
           const target = resolveProjectPath(entry!.path, val);
           if (target) {
@@ -375,7 +384,7 @@ export function buildLivePreview(
     while(target&&target.tagName!=="A"){target=target.parentElement;}
     if(!target)return;
     var href=target.getAttribute("href");
-    if(!href||/^(?:#|https?:|data:|mailto:|tel:|javascript:)/i.test(href))return;
+    if(!href||/^(?:#|[a-z][a-z0-9+.-]*:|\/\/)/i.test(href))return;
     if(/\.html(?:[?#]|$)/i.test(href)){
       ev.preventDefault();
       try{parent.postMessage({source:"orivelo-preview",nonce:N,type:"navigate",path:href.split(/[?#]/)[0].replace(/^\.\//,"").replace(/^\//,"")},"*");}catch(_){}
@@ -425,3 +434,4 @@ ${inlineScripts}
     nonce,
   };
 }
+

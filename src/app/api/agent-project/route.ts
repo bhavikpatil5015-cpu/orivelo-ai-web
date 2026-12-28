@@ -13,6 +13,11 @@ const schema = z.object({
   changes: z.record(path, z.string().max(262144).nullable()),
   pending: z.array(path).max(120),
   complete: z.boolean(),
+  events: z.array(z.object({
+    seq: z.number().int().positive(),
+    type: z.enum(["file.committed", "verification.failed", "verification.passed", "model.recovery"]),
+    detail: z.string().max(240), at: z.number().int().nonnegative(),
+  }).strict()).max(64).optional(),
 }).strict();
 
 export const GET = route(async req => {
@@ -47,7 +52,8 @@ export const POST = route(async req => {
   }
   const checkpoint = await client.rpc("project_checkpoint_upsert", {
     p_project_id: data.project, p_session_id: data.session, p_runtime: data.runtime,
-    p_state: { revision, pending: data.pending, complete: data.complete },
+    p_state: { revision, pending: data.pending, complete: data.complete, ...(data.events ? { events: data.events } : {}) },
   });
   return { revision, checkpointSaved: !checkpoint.error };
 });
+
