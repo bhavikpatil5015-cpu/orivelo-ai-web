@@ -17,7 +17,7 @@ import { AgentWorkspace, AssistantWorkspace } from "./chat-workspace";
 
 const Modules = dynamic(() => import("./modules").then((m) => m.Modules), {
   loading: () => (
-    <div className="ide-loading" role="status" aria-busy="true">
+    <div className="muted" style={{ padding: 24, fontSize: 13 }} role="status" aria-busy="true">
       Loading view…
     </div>
   ),

@@ -4584,57 +4584,6 @@ details[open] .chev-closed { display: none; }
   gap: 10px;
 }
 
-.cloud-logs-toolbar {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.cloud-log-entry {
-  border: 1px solid var(--color-rule);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--color-sidebar);
-}
-
-.cloud-log-cmd {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  font-size: 11.5px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: var(--color-ink);
-  border-bottom: 1px solid var(--color-rule);
-}
-
-.cloud-exit {
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--color-rule);
-}
-
-.cloud-exit.err {
-  color: var(--color-danger, #c43b3b);
-}
-
-.cloud-log-out,
-.cloud-log-err {
-  margin: 0;
-  padding: 8px 10px;
-  font-size: 11.5px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-
-.cloud-log-err {
-  color: var(--color-danger, #c43b3b);
-  border-top: 1px solid var(--color-rule);
-}
-
 .ms-done { width:100%; min-height:44px; border:1px solid currentColor; border-radius:12px; background:transparent; color:inherit; font-weight:600; cursor:pointer; }
 .cmp-route-pill { cursor:pointer; }
 

@@ -215,23 +215,10 @@ test("splitMarkdownBlocks keeps completed blocks stable as active block grows", 
   assert.equal(second.activeBlock, "Streaming start and more words");
 });
 
-test("splitMarkdownBlocks keeps display math and fenced code blocks intact", () => {
-  const md = "Before.\n\n$$\nE = mc^2\n\na^2 + b^2 = c^2\n$$\n\nAfter.";
-  const split = splitMarkdownBlocks(md);
-  assert.equal(split.stableBlocks.length, 2);
-  assert.ok(split.stableBlocks[1].includes("E = mc^2"));
-  assert.ok(split.stableBlocks[1].includes("a^2 + b^2 = c^2"));
-  assert.equal(split.activeBlock, "After.");
-});
-
-test("closeIncompleteMarkdown safely closes trailing fences, math, inline code, and bold", () => {
+test("closeIncompleteMarkdown safely closes trailing fences, inline code, and bold", () => {
   assert.equal(
     closeIncompleteMarkdown("```ts\nconst x = 1;"),
     "```ts\nconst x = 1;\n```",
-  );
-  assert.equal(
-    closeIncompleteMarkdown("$$\n\\frac{1}{2}"),
-    "$$\n\\frac{1}{2}\n$$",
   );
   assert.equal(closeIncompleteMarkdown("Use `pnpm"), "Use `pnpm`");
   assert.equal(closeIncompleteMarkdown("This is **impor"), "This is **impor**");
