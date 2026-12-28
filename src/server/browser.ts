@@ -1,4 +1,5 @@
 import type { Page, BrowserWorker } from "@cloudflare/puppeteer";
+import { validateBrowserUrl } from "./browser-security.ts";
 import { Problem } from "./security.ts";
 
 export type Activity = (event: {
@@ -19,18 +20,11 @@ export const hosts = new Set([
   "en.wikipedia.org",
 ]);
 export function publicLink(value: string) {
+  const check = validateBrowserUrl(value);
+  if (!check.ok) return;
   try {
-    const u = new URL(value);
-    if (
-      u.protocol !== "https:" ||
-      u.username ||
-      u.password ||
-      u.port ||
-      u.href.length > 500 ||
-      !/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(u.hostname) ||
-      /\.(local|internal|localhost|home|lan)$/i.test(u.hostname)
-    )
-      return;
+    const u = new URL(check.url);
+    if (u.port || !/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(u.hostname)) return;
     u.hash = "";
     return u.href;
   } catch {

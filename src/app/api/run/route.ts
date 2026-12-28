@@ -151,6 +151,7 @@ export const POST = route(async (req) => {
     classification: routeDecision.classification,
     toolStatus,
     preferredLanguage: state.language,
+    userId: id,
   });
   const autoCommand =
     !input.structured && input.files.length === 0
@@ -511,7 +512,12 @@ export const POST = route(async (req) => {
                   answer.text,
                   input.structured && last,
                   last ? proposal : undefined,
-                  verifiedResearch ? { allowSearchMentions: true } : undefined,
+                  verifiedResearch
+                    ? {
+                        allowSearchMentions: true,
+                        allowBrowserMentions: pipeline.useAutonomousBrowserFlow,
+                      }
+                    : undefined,
                 );
               } catch (verifyErr) {
                 if (streamedLength > 0) send({ reset: true });

@@ -3,6 +3,10 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AutomationChatCard } from "./automations/automation-chat-card";
 import {
+  BrowserActivityCard,
+  BrowserLivePanel,
+} from "./browser/browser-activity-card";
+import {
   Paperclip,
   Copy,
   Check,
@@ -116,7 +120,12 @@ const CodeBlock = memo(function CodeBlock({
 
   const limit = streaming ? STREAM_HIGHLIGHT_LIMIT : STATIC_HIGHLIGHT_LIMIT;
   const highlighted = useMemo(() => {
-    if (language === "orivelo-automation" || !rawCode || rawCode.length > limit) {
+    if (
+      language === "orivelo-automation" ||
+      language === "orivelo-browser" ||
+      !rawCode ||
+      rawCode.length > limit
+    ) {
       return null;
     }
     return tokenizeCode(rawCode);
@@ -142,6 +151,12 @@ const CodeBlock = memo(function CodeBlock({
         userId={autoCtx.userId}
         onOpenAutomations={autoCtx.onOpenAutomations}
       />
+    );
+  }
+
+  if (language === "orivelo-browser" && rawCode.trim()) {
+    return (
+      <BrowserActivityCard rawJson={rawCode.trim()} userId={autoCtx.userId} />
     );
   }
 
@@ -518,9 +533,13 @@ const MessageRenderer = memo(function MessageRenderer({
 const StreamingMessage = memo(function StreamingMessage({
   busy,
   progress,
+  onStop,
+  userId,
 }: {
   busy: boolean;
   progress?: Progress;
+  onStop?: () => void;
+  userId?: string;
 }) {
   const hasContent = Boolean(progress?.content);
   const stageText = humanizeStage(progress?.stage);
@@ -561,22 +580,30 @@ const StreamingMessage = memo(function StreamingMessage({
             </ol>
           </details>
         )}
-        {progress?.site && (
-          <div className="run-log">
-            {progress.site}
-            {progress.image && (
-              <details className="browser-frame">
-                <summary>
-                  Browser capture
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    alt="Rendered page capture"
-                    src={"data:image/jpeg;base64," + progress.image}
-                  />
-                </summary>
-              </details>
-            )}
-          </div>
+        {progress?.browser ? (
+          <BrowserLivePanel
+            state={progress.browser}
+            userId={userId}
+            onStop={onStop}
+          />
+        ) : (
+          progress?.site && (
+            <div className="run-log">
+              {progress.site}
+              {progress.image && (
+                <details className="browser-frame">
+                  <summary>
+                    Browser capture
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      alt="Rendered page capture"
+                      src={"data:image/jpeg;base64," + progress.image}
+                    />
+                  </summary>
+                </details>
+              )}
+            </div>
+          )
         )}
         {hasContent && progress?.content && (
           <div className="markdown stream-markdown" dir="auto">
@@ -749,7 +776,12 @@ export const MessageList = memo(function MessageList({
           />
         ))}
         {(streaming || progress) && (
-          <StreamingMessage busy={Boolean(streaming)} progress={progress} />
+          <StreamingMessage
+            busy={Boolean(streaming)}
+            progress={progress}
+            onStop={actions.onStop}
+            userId={userId}
+          />
         )}
         {showScrollBottom && (
           <div className="scroll-bottom-anchor">

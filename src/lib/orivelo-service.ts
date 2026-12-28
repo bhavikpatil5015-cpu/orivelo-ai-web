@@ -3,6 +3,7 @@ import {
   events,
   type RuntimeSSEEvent,
 } from "./sse.ts";
+import type { BrowserStreamState } from "./browser";
 import type { Job } from "../server/agent";
 
 export type Progress = {
@@ -13,6 +14,7 @@ export type Progress = {
   steps?: string[];
   sessionId?: string;
   seq?: number;
+  browser?: BrowserStreamState;
 };
 
 export interface GenerateOptions {
@@ -93,6 +95,7 @@ export async function generateText(
   let content = "",
     stage = "Starting";
   let site: string | undefined, image: string | undefined;
+  let browser: BrowserStreamState | undefined;
   const steps: string[] = [];
   for await (const line of events(response.body, signal)) {
     if (!line) continue;
@@ -100,6 +103,7 @@ export async function generateText(
       site?: string;
       image?: string;
       reset?: boolean;
+      browser?: BrowserStreamState;
     };
     try {
       event = JSON.parse(line);
@@ -110,6 +114,7 @@ export async function generateText(
     options?.onEvent?.(event);
     if (event.error) throw Error(event.error);
     if (event.reset) content = "";
+    if (event.browser) browser = event.browser;
     if (event.stage) {
       stage = event.stage;
       if (steps.at(-1) !== stage) steps.push(stage);
@@ -124,12 +129,13 @@ export async function generateText(
       if (content) return content;
       throw Error("AI returned an empty response. Please retry.");
     }
-    if (event.stage || event.delta || event.reset) {
+    if (event.stage || event.delta || event.reset || event.browser) {
       report({
         stage,
         content,
         site,
         image,
+        browser,
         steps: steps.slice(-12),
         sessionId: event.sessionId ?? requestId,
         seq: event.seq,

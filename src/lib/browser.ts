@@ -1,0 +1,680 @@
+/**
+ * Orivelo AI — Phase 6.1 Autonomous Browser Shared Contracts
+ *
+ * Zero-dependency browser-safe schemas, action types, 4-tier routing helpers,
+ * sensitive-action approval classifiers, and user-intervention detectors.
+ */
+
+import { z } from "zod";
+import { WORKERS_AI_MODELS } from "./models.ts";
+import { researchIntent } from "./router.ts";
+
+export const BROWSER_MAX_STEPS = 8;
+export const BROWSER_DEFAULT_MAX_STEPS = 6;
+export const BROWSER_MAX_TABS = 4;
+export const BROWSER_MAX_SCREENSHOT_BASE64 = 190_000;
+export const BROWSER_MAX_ELEMENTS = 45;
+export const BROWSER_MAX_VISIBLE_TEXT = 3_600;
+export const BROWSER_FREE_DAILY_MS = 10 * 60 * 1000; // Cloudflare Workers Free: 10 min/day
+export const BROWSER_FREE_MAX_CONCURRENT = 3; // Cloudflare Workers Free: 3 concurrent browsers
+export const BROWSER_KEEP_ALIVE_DEFAULT_MS = 120_000;
+export const BROWSER_IDLE_CLOSE_MS = 90_000;
+
+export type BrowserRoutingMode = "normal" | "search" | "extract" | "browser";
+
+export interface BrowserRouteDecision {
+  mode: BrowserRoutingMode;
+  urls: string[];
+  reason: string;
+  needsScreenshot: boolean;
+  needsInteraction: boolean;
+}
+
+export const BROWSER_KEYS = [
+  "Enter",
+  "Tab",
+  "Escape",
+  "ArrowDown",
+  "ArrowUp",
+  "ArrowLeft",
+  "ArrowRight",
+  "Backspace",
+  "Space",
+  "PageDown",
+  "PageUp",
+  "Home",
+  "End",
+] as const;
+
+export const browserActionSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("navigate"),
+    url: z.string().trim().min(1).max(500),
+  }),
+  z.object({
+    type: z.literal("observe"),
+    includeScreenshot: z.boolean().optional(),
+    includeAccessibility: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("click"),
+    ref: z.string().trim().regex(/^e\d{1,3}$/).optional(),
+    selector: z.string().trim().min(1).max(200).optional(),
+    text: z.string().trim().min(1).max(120).optional(),
+  }),
+  z.object({
+    type: z.literal("type"),
+    ref: z.string().trim().regex(/^e\d{1,3}$/).optional(),
+    selector: z.string().trim().min(1).max(200).optional(),
+    text: z.string().max(500),
+    clear: z.boolean().optional(),
+    submit: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("scroll"),
+    direction: z.enum(["up", "down", "top", "bottom"]).default("down"),
+    amount: z.number().int().min(100).max(2400).optional(),
+  }),
+  z.object({
+    type: z.literal("press_key"),
+    key: z.enum(BROWSER_KEYS),
+  }),
+  z.object({
+    type: z.literal("select_option"),
+    ref: z.string().trim().regex(/^e\d{1,3}$/).optional(),
+    selector: z.string().trim().min(1).max(200).optional(),
+    value: z.string().max(200).optional(),
+    label: z.string().max(200).optional(),
+  }),
+  z.object({
+    type: z.literal("open_tab"),
+    url: z.string().trim().min(1).max(500).optional(),
+  }),
+  z.object({
+    type: z.literal("switch_tab"),
+    tabId: z.string().trim().regex(/^t\d{1,2}$/),
+  }),
+  z.object({
+    type: z.literal("close_tab"),
+    tabId: z.string().trim().regex(/^t\d{1,2}$/).optional(),
+  }),
+  z.object({
+    type: z.literal("go_back"),
+  }),
+  z.object({
+    type: z.literal("go_forward"),
+  }),
+  z.object({
+    type: z.literal("reload"),
+  }),
+  z.object({
+    type: z.literal("wait_for_element"),
+    ref: z.string().trim().regex(/^e\d{1,3}$/).optional(),
+    selector: z.string().trim().min(1).max(200).optional(),
+    text: z.string().trim().min(1).max(120).optional(),
+    timeoutMs: z.number().int().min(500).max(10_000).optional(),
+  }),
+  z.object({
+    type: z.literal("extract"),
+    scope: z.enum(["main", "page", "links", "forms"]).default("main"),
+    maxChars: z.number().int().min(200).max(8_000).optional(),
+  }),
+  z.object({
+    type: z.literal("screenshot"),
+    quality: z.number().int().min(25).max(70).optional(),
+    fullPage: z.boolean().optional(),
+  }),
+]);
+
+export type BrowserAction = z.infer<typeof browserActionSchema>;
+
+export interface BrowserTabInfo {
+  tabId: string;
+  url: string;
+  title: string;
+  active: boolean;
+}
+
+export interface BrowserElementRef {
+  ref: string;
+  tag: string;
+  role: string;
+  name: string;
+  type?: string;
+  href?: string;
+  valuePreview?: string;
+  disabled?: boolean;
+  sensitive?: boolean;
+  inViewport: boolean;
+  options?: Array<{ value: string; label: string }>;
+}
+
+export interface BrowserFormSummary {
+  id?: string;
+  action?: string;
+  method?: string;
+  hasPassword: boolean;
+  hasPaymentField: boolean;
+  fieldRefs: string[];
+}
+
+export type BrowserInterventionKind = "auth_required" | "captcha_detected" | "mfa_required";
+
+export interface BrowserIntervention {
+  kind: BrowserInterventionKind;
+  message: string;
+  url: string;
+}
+
+export interface BrowserPendingApproval {
+  id: string;
+  action: BrowserAction;
+  reason: string;
+  url: string;
+  createdAt: number;
+}
+
+export interface BrowserObservation {
+  url: string;
+  title: string;
+  readyState: string;
+  activeTabId: string;
+  tabs: BrowserTabInfo[];
+  scrollY: number;
+  scrollHeight: number;
+  viewportHeight: number;
+  visibleText: string;
+  interactiveElements: BrowserElementRef[];
+  accessibilityOutline: string[];
+  forms: BrowserFormSummary[];
+  status: "ready" | "auth_required" | "captcha_detected" | "mfa_required" | "error";
+  screenshotBase64?: string;
+  screenshotBytes?: number;
+  observedAt: number;
+}
+
+export type BrowserActionStatus =
+  | "ok"
+  | "stale_element"
+  | "blocked_ssrf"
+  | "approval_required"
+  | "user_intervention_required"
+  | "timeout"
+  | "navigation_failed"
+  | "error";
+
+export interface BrowserActionResult {
+  action: BrowserAction;
+  status: BrowserActionStatus;
+  verified: boolean;
+  message: string;
+  beforeUrl: string;
+  afterUrl: string;
+  stateChanged: boolean;
+  extracted?: string;
+  observation?: BrowserObservation;
+  pendingApproval?: BrowserPendingApproval;
+  intervention?: BrowserIntervention;
+  durationMs: number;
+}
+
+export type BrowserTaskStatus =
+  | "running"
+  | "paused"
+  | "awaiting_approval"
+  | "awaiting_user"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface BrowserCheckpoint {
+  step: number;
+  url: string;
+  title: string;
+  actionType: string;
+  actionLabel: string;
+  verified: boolean;
+  stateChanged: boolean;
+  timestamp: number;
+}
+
+export interface BrowserSourceEvidence {
+  url: string;
+  title: string;
+  excerpt: string;
+  verifiedAt: number;
+}
+
+export interface BrowserStreamState {
+  taskId: string;
+  sessionId?: string;
+  status: BrowserTaskStatus;
+  currentUrl?: string;
+  currentTitle?: string;
+  actionLabel?: string;
+  step: number;
+  maxSteps: number;
+  tabs?: BrowserTabInfo[];
+  steps: Array<{
+    step: number;
+    label: string;
+    url?: string;
+    status: "ok" | "warn" | "error" | "pending";
+  }>;
+  screenshotBase64?: string;
+  pendingApproval?: {
+    id: string;
+    actionType: string;
+    reason: string;
+    url: string;
+  };
+  intervention?: BrowserIntervention;
+  sources?: Array<{ url: string; title: string }>;
+  visionMode: "dom-accessibility" | "multimodal";
+}
+
+export const browserCardPayloadSchema = z.object({
+  taskId: z.string(),
+  sessionId: z.string().optional(),
+  status: z.enum([
+    "running",
+    "paused",
+    "awaiting_approval",
+    "awaiting_user",
+    "completed",
+    "failed",
+    "cancelled",
+  ]),
+  goal: z.string().optional(),
+  currentUrl: z.string().optional(),
+  currentTitle: z.string().optional(),
+  step: z.number().int().min(0),
+  maxSteps: z.number().int().min(1),
+  summary: z.string().optional(),
+  steps: z
+    .array(
+      z.object({
+        step: z.number(),
+        label: z.string(),
+        url: z.string().optional(),
+        status: z.enum(["ok", "warn", "error", "pending"]).default("ok"),
+      }),
+    )
+    .default([]),
+  sources: z
+    .array(
+      z.object({
+        url: z.string(),
+        title: z.string(),
+      }),
+    )
+    .default([]),
+  screenshotBase64: z.string().max(BROWSER_MAX_SCREENSHOT_BASE64).optional(),
+  pendingApproval: z
+    .object({
+      id: z.string(),
+      actionType: z.string(),
+      reason: z.string(),
+      url: z.string(),
+    })
+    .optional(),
+  intervention: z
+    .object({
+      kind: z.enum(["auth_required", "captcha_detected", "mfa_required"]),
+      message: z.string(),
+      url: z.string(),
+    })
+    .optional(),
+  durationMs: z.number().optional(),
+  visionMode: z.enum(["dom-accessibility", "multimodal"]).optional(),
+});
+
+export type BrowserCardPayload = z.infer<typeof browserCardPayloadSchema>;
+
+/**
+ * Verifies model multimodal capability before enabling screenshot-based reasoning.
+ * Currently our Workers AI adapter (`src/server/workers-ai.ts`) accepts text-only
+ * `Turn.content: string`, so browser reasoning uses compact DOM + accessibility
+ * observations by default while still capturing real screenshots for UI preview.
+ */
+export function getBrowserVisionCapability(): {
+  modelDeclaresVision: boolean;
+  adapterSupportsImages: boolean;
+  mode: "dom-accessibility" | "multimodal";
+} {
+  const qwen = WORKERS_AI_MODELS[0];
+  const modelDeclaresVision = Boolean(
+    qwen?.capabilities.vision &&
+      qwen.capabilities.inputModalities?.includes("image"),
+  );
+  // Flip to true only after multimodal content-array payloads are verified live
+  // against the Cloudflare Workers AI binding.
+  const adapterSupportsImages = false;
+  return {
+    modelDeclaresVision,
+    adapterSupportsImages,
+    mode:
+      modelDeclaresVision && adapterSupportsImages
+        ? "multimodal"
+        : "dom-accessibility",
+  };
+}
+
+const INTERACTIVE_ACTION_RE =
+  /\b(?:click|tap|press|fill|type|enter|select|choose|submit|scroll|navigate|go\s+back|go\s+forward|reload|open\s+(?:a\s+)?tab|new\s+tab|switch\s+tab|close\s+tab|screenshot|capture|take\s+a\s+screenshot|dynamic|javascript[\s-]rendered|spa|interactive|form|dropdown|open\s+the\s+website|browse\s+the\s+web|use\s+(?:the\s+)?browser|live\s+browser|check\s+in\s+browser)\b/i;
+
+const SCREENSHOT_RE = /\b(?:screenshot|capture|screen\s*shot|visual\s+preview|show\s+me\s+the\s+page)\b/i;
+
+const EXPLICIT_OFFLINE_RE =
+  /\b(?:offline|without (?:web|search|browsing)|(?:do not|don't|never) (?:browse|search)|no (?:web|search))\b/i;
+
+/**
+ * 4-tier deterministic routing classifier:
+ * 1. `normal`  — zero web/browser cost
+ * 2. `search`  — Tavily web search
+ * 3. `extract` — lightweight SSRF-safe HTTP extraction (fast, no Chromium)
+ * 4. `browser` — full Cloudflare Browser Run session (dynamic JS / interactive / screenshot)
+ */
+export function classifyBrowserRoute(
+  prompt: string,
+  options: { hasFiles?: boolean; browserEnabled?: boolean } = {},
+): BrowserRouteDecision {
+  const text = prompt.trim();
+  if (!text || options.hasFiles || EXPLICIT_OFFLINE_RE.test(text)) {
+    return {
+      mode: "normal",
+      urls: [],
+      reason: "Answered directly without web or browser access.",
+      needsScreenshot: false,
+      needsInteraction: false,
+    };
+  }
+
+  const urls = [
+    ...new Set(
+      (text.match(/https?:\/\/[^\s<>"']+/gi) ?? []).map((u) =>
+        u.replace(/[.,)]+$/, ""),
+      ),
+    ),
+  ];
+  const needsScreenshot = SCREENSHOT_RE.test(text);
+  const needsInteraction = INTERACTIVE_ACTION_RE.test(text);
+  const intent = researchIntent(text);
+
+  if (!intent && !urls.length) {
+    return {
+      mode: "normal",
+      urls: [],
+      reason: "Direct conversational or reasoning task.",
+      needsScreenshot: false,
+      needsInteraction: false,
+    };
+  }
+
+  if (urls.length > 0) {
+    if (needsInteraction || needsScreenshot) {
+      return {
+        mode: "browser",
+        urls,
+        reason: needsScreenshot
+          ? "Visual screenshot capture requires a real Chromium browser."
+          : "Interactive navigation or page action requires a real browser session.",
+        needsScreenshot,
+        needsInteraction,
+      };
+    }
+    return {
+      mode: "extract",
+      urls,
+      reason:
+        "Lightweight HTTP extraction tried first; escalates to Chromium only if JS rendering is needed.",
+      needsScreenshot: false,
+      needsInteraction: false,
+    };
+  }
+
+  if (intent?.browser || needsScreenshot) {
+    return {
+      mode: options.browserEnabled === false ? "search" : "browser",
+      urls: [],
+      reason:
+        options.browserEnabled === false
+          ? "Browser disabled; falling back to web search."
+          : "Multi-step browsing or screenshot task routed to real Browser Run.",
+      needsScreenshot,
+      needsInteraction: true,
+    };
+  }
+
+  return {
+    mode: "search",
+    urls: [],
+    reason: "Web search is faster and cheaper than launching a browser.",
+    needsScreenshot: false,
+    needsInteraction: false,
+  };
+}
+
+const SENSITIVE_TEXT_RE =
+  /\b(?:buy|purchase|checkout|pay|payment|place\s+order|confirm\s+order|transfer|send\s+money|delete|remove\s+account|deactivate|close\s+account|unsubscribe|cancel\s+subscription|submit|send\s+message|post\s+comment|publish|deploy|sign\s+in|log\s+in|login|sign\s+up|register|create\s+account|upload|grant\s+access|authorize)\b/i;
+
+const SENSITIVE_FIELD_RE =
+  /\b(?:password|passwd|pwd|passcode|pin|otp|2fa|mfa|verification\s+code|totp|secret|token|api[_\s-]?key|card[_\s-]?number|ccnum|cvv|cvc|iban|routing|ssn|tax\s*id|billing)\b/i;
+
+const SENSITIVE_URL_RE =
+  /\/(?:checkout|payment|billing|pay|order|purchase|login|signin|sign-in|auth|oauth|logout|delete|remove|settings\/security|admin)(?:\/|$|\?|#)/i;
+
+/**
+ * Determines whether a planned browser action is sensitive or irreversible
+ * and therefore requires explicit user approval before execution.
+ */
+export function classifySensitiveAction(
+  action: BrowserAction,
+  observation?: Pick<BrowserObservation, "url" | "interactiveElements" | "forms">,
+): { sensitive: boolean; reason: string } {
+  const findElement = () => {
+    if (!observation) return undefined;
+    if ("ref" in action && action.ref) {
+      return observation.interactiveElements.find((e) => e.ref === action.ref);
+    }
+    return undefined;
+  };
+
+  if (action.type === "type") {
+    const el = findElement();
+    if (
+      el?.type === "password" ||
+      el?.sensitive ||
+      (el && SENSITIVE_FIELD_RE.test(`${el.name} ${el.type ?? ""}`))
+    ) {
+      return {
+        sensitive: true,
+        reason: "Entering data into a password, payment, or sensitive credential field requires your approval.",
+      };
+    }
+    if (action.submit && observation && SENSITIVE_URL_RE.test(observation.url)) {
+      return {
+        sensitive: true,
+        reason: "Submitting a form on an authentication, billing, or account page requires your approval.",
+      };
+    }
+    if (observation?.forms.some((f) => f.hasPaymentField || f.hasPassword) && action.submit) {
+      return {
+        sensitive: true,
+        reason: "Submitting a form containing password or payment fields requires your approval.",
+      };
+    }
+  }
+
+  if (action.type === "click") {
+    const el = findElement();
+    const label = `${el?.name ?? ""} ${action.text ?? ""} ${action.selector ?? ""}`.trim();
+    if (el?.sensitive || SENSITIVE_TEXT_RE.test(label)) {
+      return {
+        sensitive: true,
+        reason: `Clicking "${label.slice(0, 60) || "control"}" may trigger a sensitive or irreversible action.`,
+      };
+    }
+    if (el?.href && SENSITIVE_URL_RE.test(el.href)) {
+      return {
+        sensitive: true,
+        reason: "Following an authentication, checkout, or account-modification link requires your approval.",
+      };
+    }
+  }
+
+  if (action.type === "press_key" && action.key === "Enter" && observation) {
+    if (
+      SENSITIVE_URL_RE.test(observation.url) ||
+      observation.forms.some((f) => f.hasPassword || f.hasPaymentField)
+    ) {
+      return {
+        sensitive: true,
+        reason: "Pressing Enter may submit a sensitive authentication or payment form.",
+      };
+    }
+  }
+
+  return { sensitive: false, reason: "" };
+}
+
+/**
+ * Detects CAPTCHA, anti-bot gates, MFA prompts, or login walls so the agent
+ * stops and hands control to the user — never attempting bypass or solving.
+ */
+export function detectUserIntervention(
+  obs: Pick<BrowserObservation, "url" | "title" | "visibleText" | "forms">,
+): BrowserIntervention | null {
+  const sample = `${obs.title}\n${obs.visibleText.slice(0, 1800)}`;
+
+  if (
+    /\b(?:recaptcha|hcaptcha|turnstile|verify you are human|are you a robot|i'?m not a robot|checking your browser before accessing|cf-challenge|security check to access|complete the captcha|attention required! \| cloudflare|ddos protection by)\b/i.test(
+      sample,
+    )
+  ) {
+    return {
+      kind: "captcha_detected",
+      message:
+        "This site presented a human-verification or CAPTCHA check. Complete it directly in your browser to continue — Orivelo never bypasses anti-bot gates.",
+      url: obs.url,
+    };
+  }
+
+  if (
+    /\b(?:two-factor|2-step verification|multi-factor|enter (?:the )?(?:6-digit|verification|one-time|otp) code|authenticator app|approve sign-in)\b/i.test(
+      sample,
+    )
+  ) {
+    return {
+      kind: "mfa_required",
+      message:
+        "This site requires multi-factor authentication (MFA/OTP). Please complete verification directly before continuing.",
+      url: obs.url,
+    };
+  }
+
+  const looksLikeLoginUrl = /\/(?:login|signin|sign-in|sso|oauth\/authorize)(?:\/|$|\?)/i.test(
+    obs.url,
+  );
+  const hasPasswordForm = obs.forms.some((f) => f.hasPassword);
+  if (
+    (looksLikeLoginUrl && hasPasswordForm) ||
+    (hasPasswordForm &&
+      /\b(?:sign in to continue|log in to continue|please log in|authentication required|session expired)\b/i.test(
+        sample,
+      ))
+  ) {
+    return {
+      kind: "auth_required",
+      message:
+        "This page requires signing in. For your security, enter credentials directly yourself instead of sharing them in chat.",
+      url: obs.url,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Deterministic signature used for duplicate-action detection and loop prevention.
+ */
+export function browserActionSignature(action: BrowserAction, url: string): string {
+  const normUrl = url.split("#")[0];
+  switch (action.type) {
+    case "navigate":
+      return `navigate:${action.url.split("#")[0]}`;
+    case "click":
+      return `click:${normUrl}:${action.ref ?? action.selector ?? action.text?.toLowerCase() ?? ""}`;
+    case "type":
+      return `type:${normUrl}:${action.ref ?? action.selector ?? ""}:${action.text.length}:${action.submit ? 1 : 0}`;
+    case "scroll":
+      return `scroll:${normUrl}:${action.direction}:${action.amount ?? 0}`;
+    case "press_key":
+      return `key:${normUrl}:${action.key}`;
+    case "select_option":
+      return `select:${normUrl}:${action.ref ?? action.selector ?? ""}:${action.value ?? action.label ?? ""}`;
+    case "open_tab":
+      return `open_tab:${action.url ?? ""}`;
+    case "switch_tab":
+      return `switch_tab:${action.tabId}`;
+    case "close_tab":
+      return `close_tab:${action.tabId ?? "active"}`;
+    case "extract":
+      return `extract:${normUrl}:${action.scope}`;
+    case "screenshot":
+      return `screenshot:${normUrl}:${action.fullPage ? 1 : 0}`;
+    case "wait_for_element":
+      return `wait:${normUrl}:${action.ref ?? action.selector ?? action.text ?? ""}`;
+    default:
+      return `${action.type}:${normUrl}`;
+  }
+}
+
+export function describeBrowserAction(action: BrowserAction): string {
+  switch (action.type) {
+    case "navigate":
+      return `Navigating to ${safeHostLabel(action.url)}`;
+    case "observe":
+      return "Inspecting page state";
+    case "click":
+      return action.text
+        ? `Clicking "${action.text.slice(0, 48)}"`
+        : `Clicking element ${action.ref ?? action.selector ?? ""}`.trim();
+    case "type":
+      return action.submit
+        ? `Entering text into ${action.ref ?? action.selector ?? "field"} and submitting`
+        : `Entering text into ${action.ref ?? action.selector ?? "field"}`;
+    case "scroll":
+      return `Scrolling ${action.direction}`;
+    case "press_key":
+      return `Pressing ${action.key}`;
+    case "select_option":
+      return `Selecting option "${(action.label ?? action.value ?? "").slice(0, 40)}"`;
+    case "open_tab":
+      return action.url ? `Opening tab: ${safeHostLabel(action.url)}` : "Opening new tab";
+    case "switch_tab":
+      return `Switching to tab ${action.tabId}`;
+    case "close_tab":
+      return `Closing tab ${action.tabId ?? ""}`.trim();
+    case "go_back":
+      return "Going back";
+    case "go_forward":
+      return "Going forward";
+    case "reload":
+      return "Reloading page";
+    case "wait_for_element":
+      return `Waiting for ${action.text ?? action.ref ?? action.selector ?? "element"}`;
+    case "extract":
+      return `Extracting ${action.scope} content`;
+    case "screenshot":
+      return "Capturing screenshot";
+  }
+}
+
+export function safeHostLabel(raw: string): string {
+  try {
+    return new URL(raw).hostname;
+  } catch {
+    return raw.slice(0, 60);
+  }
+}

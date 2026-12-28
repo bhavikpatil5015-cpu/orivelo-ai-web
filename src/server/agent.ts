@@ -1,5 +1,10 @@
 import { researchPlan, research } from "./research.ts";
-import type { Activity } from "./browser.ts";
+import { extractWebpage } from "./browser-extract.ts";
+import { runBrowserTask } from "./browser-agent.ts";
+import {
+  classifyBrowserRoute,
+  type BrowserStreamState,
+} from "../lib/browser.ts";
 import { understand, preparePlan } from "../lib/planning.ts";
 import { routeInternalCapabilities } from "../lib/internal-router.ts";
 import { isAutomationPrompt } from "../lib/automations.ts";
@@ -39,6 +44,7 @@ export function orchestrate(
     classification?: PromptClassification;
     toolStatus?: VerifiedToolStatus;
     preferredLanguage?: string;
+    userId?: string;
   },
 ) {
   const decision = understand(
@@ -55,7 +61,30 @@ export function orchestrate(
       structuredOutput: input.structured,
     });
   const isAutoPrompt = isAutomationPrompt(input.prompt);
-  const web = isAutoPrompt ? undefined : researchPlan(input);
+  const browserEnabled =
+    options?.toolStatus?.browserEnabled ??
+    process.env.ORIVELO_BROWSER_FREE === "1";
+  const browserRoute = isAutoPrompt
+    ? {
+        mode: "normal" as const,
+        urls: [] as string[],
+        reason: "Automation prompt",
+        needsScreenshot: false,
+        needsInteraction: false,
+      }
+    : classifyBrowserRoute(input.prompt, {
+        hasFiles: input.files.length > 0,
+        browserEnabled,
+      });
+  // Only invoke legacy researchPlan for Tavily search or when no autonomous
+  // extract/browser URL flow handles it, keeping existing tests intact.
+  const useAutonomousBrowserFlow =
+    !isAutoPrompt &&
+    !input.structured &&
+    (browserRoute.mode === "extract" ||
+      (browserRoute.mode === "browser" && browserEnabled));
+  const web =
+    isAutoPrompt || useAutonomousBrowserFlow ? undefined : researchPlan(input);
   if (input.automatic) {
     input.kind = classification.pipeline;
   }
@@ -67,6 +96,8 @@ export function orchestrate(
   });
   return {
     web,
+    browserRoute,
+    useAutonomousBrowserFlow,
     classification,
     internalPlan,
     async run(
@@ -74,7 +105,12 @@ export function orchestrate(
       docs: string[],
       preferences: string,
       signal: AbortSignal,
-      send: Activity,
+      send: (event: {
+        stage: string;
+        site?: string;
+        image?: string;
+        browser?: BrowserStreamState;
+      }) => void,
       boundedFreeTurn: boolean,
       step: Parameters<typeof execute>[5],
       searchQuota?: {
@@ -84,6 +120,101 @@ export function orchestrate(
     ) {
       let webMarkdown: string | undefined;
       let webSources: string[] = [];
+      let browserEvidenceUsed = false;
+
+      // Phase 6.1: 4-tier URL extraction & autonomous cloud browser execution
+      if (useAutonomousBrowserFlow) {
+        if (
+          /[@`\n]|(?:password|secret|token|api[ _-]?key|bearer|cookie|credential|private key|sk-|eyJ\w+\.|tvly-|sb_secret_)/i.test(
+            input.prompt,
+          )
+        ) {
+          throw new Problem(
+            400,
+            "For your security, do not share credentials, API keys, or passwords in browser prompts.",
+          );
+        }
+
+        const userId =
+          options?.userId ??
+          (() => {
+            try {
+              const parsed = JSON.parse(scope);
+              return Array.isArray(parsed) && typeof parsed[0] === "string"
+                ? parsed[0]
+                : scope;
+            } catch {
+              return scope;
+            }
+          })();
+
+        // Tier 3: Try fast, cheap SSRF-safe HTTP extraction before launching Chromium.
+        if (browserRoute.mode === "extract" && browserRoute.urls.length > 0) {
+          const extractedResults: Array<{
+            source: number;
+            title: string;
+            url: string;
+            excerpt: string;
+          }> = [];
+          let escalatedToBrowser = false;
+          for (const [idx, targetUrl] of browserRoute.urls.slice(0, 2).entries()) {
+            send({ stage: `Extracting webpage (${idx + 1}/${Math.min(2, browserRoute.urls.length)})`, site: targetUrl });
+            const page = await extractWebpage(targetUrl, { signal });
+            if (page.needsBrowser && browserEnabled) {
+              escalatedToBrowser = true;
+              send({
+                stage: "Dynamic JS detected — launching cloud browser",
+                site: page.finalUrl,
+              });
+              break;
+            }
+            extractedResults.push({
+              source: idx + 1,
+              title: page.title || page.finalUrl,
+              url: page.finalUrl,
+              excerpt: page.text.slice(0, 3200),
+            });
+          }
+          if (!escalatedToBrowser && extractedResults.length > 0) {
+            browserEvidenceUsed = true;
+            webSources = [JSON.stringify(extractedResults)];
+            webMarkdown = extractedResults
+              .map(
+                (r) =>
+                  `[${r.source} · ${r.title}](<${r.url}>)\n\n> ${r.excerpt.slice(0, 800)}`,
+              )
+              .join("\n\n");
+          } else if (escalatedToBrowser && browserEnabled) {
+            const browserRun = await runBrowserTask({
+              taskId: input.request,
+              userId,
+              conversationId: input.conversation,
+              goal: input.prompt,
+              startUrls: browserRoute.urls.slice(0, 2),
+              wantsScreenshot: false,
+              signal,
+              onProgress: (ev) => send(ev),
+            });
+            return browserRun.markdown;
+          }
+        }
+
+        // Tier 4: Real Cloudflare Browser Run interactive session
+        if (!browserEvidenceUsed && browserRoute.mode === "browser") {
+          const browserRun = await runBrowserTask({
+            taskId: input.request,
+            userId,
+            conversationId: input.conversation,
+            goal: input.prompt,
+            startUrls: browserRoute.urls.slice(0, 2),
+            wantsScreenshot: browserRoute.needsScreenshot,
+            signal,
+            onProgress: (ev) => send(ev),
+          });
+          return browserRun.markdown;
+        }
+      }
+
       if (web) {
         let cleanEvidence: Array<{ url: string; title?: string; passage: string }> = [];
         const res = await research(
@@ -117,9 +248,9 @@ export function orchestrate(
             ]
           : [res];
       }
-      if (structuredPlanning && !web) {
+      if (structuredPlanning && !web && !browserEvidenceUsed) {
         send({ stage: "Understanding requirements and preparing plan" });
-      } else if (internalPlan.statuses.length > 0 && !web) {
+      } else if (internalPlan.statuses.length > 0 && !web && !browserEvidenceUsed) {
         send({ stage: internalPlan.statuses[0] });
       }
       const proposal = structuredPlanning ? preparePlan(decision.request) : undefined;

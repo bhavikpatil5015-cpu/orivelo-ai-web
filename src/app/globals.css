@@ -2882,6 +2882,173 @@ details.run-log[open] .run-log-chevron {
 }
 .browser-frame[open] img { width: 100%; cursor: zoom-out; }
 
+/* Phase 6.1 Autonomous Browser — Monochrome inline chat card */
+.browser-card {
+  margin: 8px 0;
+  border: 1px solid var(--color-rule);
+  border-radius: 12px;
+  background: var(--color-paper-2, var(--color-paper));
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+.browser-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.browser-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.browser-card-badge {
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: -0.01em;
+}
+.browser-card-badge.is-muted { color: var(--color-muted); }
+.browser-card-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--color-muted);
+  text-decoration: none;
+  font-size: 12px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.browser-card-host:hover { color: var(--color-ink); text-decoration: underline; }
+.browser-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.browser-card-step {
+  font-size: 11.5px;
+  color: var(--color-muted);
+  font-variant-numeric: tabular-nums;
+}
+.browser-card-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--color-rule-strong, var(--color-rule));
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.browser-card-btn:hover:not(:disabled) {
+  background: var(--color-paper-3);
+}
+.browser-card-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.browser-card-bar {
+  margin-top: 8px;
+  height: 2px;
+  width: 100%;
+  border-radius: 2px;
+  background: var(--color-rule);
+  overflow: hidden;
+}
+.browser-card-bar-fill {
+  height: 100%;
+  background: var(--color-ink);
+  transition: width 180ms ease;
+}
+.browser-card-action {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+.browser-card-notice {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-rule);
+  border-radius: 8px;
+  background: var(--color-paper-3);
+  font-size: 12px;
+}
+.browser-card-preview { margin-top: 8px; font-size: 12px; color: var(--color-muted); }
+.browser-card-preview summary { display: flex; flex-direction: column; gap: 4px; cursor: pointer; }
+.browser-card-sources {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.browser-card-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--color-rule);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--color-ink);
+  text-decoration: none;
+  max-width: 100%;
+}
+.browser-card-source-link span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+.browser-card-source-link:hover { background: var(--color-paper-3); }
+.browser-card-details {
+  margin-top: 8px;
+  border-top: 1px solid var(--color-rule);
+  padding-top: 6px;
+}
+.browser-card-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--color-muted);
+  list-style: none;
+}
+.browser-card-summary::-webkit-details-marker { display: none; }
+.browser-card-chevron { transition: transform 140ms ease; }
+details.browser-card-details[open] .browser-card-chevron { transform: rotate(90deg); }
+.browser-card-steps {
+  margin: 6px 0 0;
+  padding-inline-start: 18px;
+  font-size: 12px;
+  color: var(--color-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.browser-card-steps li.is-error { color: var(--color-ink); font-weight: 500; }
+.browser-card-step-host { margin-inline-start: 6px; opacity: 0.75; }
+.browser-card-spin { animation: browser-spin 1s linear infinite; }
+@keyframes browser-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .browser-card-spin { animation: none; }
+  .browser-card-bar-fill { transition: none; }
+}
+
 .ms-done { width:100%; min-height:44px; border:1px solid currentColor; border-radius:12px; background:transparent; color:inherit; font-weight:600; cursor:pointer; }
 .cmp-route-pill { cursor:pointer; }
 

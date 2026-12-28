@@ -209,6 +209,8 @@ export function useConversations(
             currentMeta.stage !== nextMeta.stage ||
             currentMeta.site !== nextMeta.site ||
             currentMeta.image !== nextMeta.image ||
+            currentMeta.browser?.step !== nextMeta.browser?.step ||
+            currentMeta.browser?.status !== nextMeta.browser?.status ||
             (currentMeta.steps?.length ?? 0) !== (nextMeta.steps?.length ?? 0);
           if (!status.content) {
             cancelPendingFrame();
