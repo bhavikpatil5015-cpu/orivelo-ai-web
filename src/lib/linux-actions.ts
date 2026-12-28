@@ -193,7 +193,7 @@ export function parseLinuxStructuredActions(
   return { actions, cleanText: incomplete ? cleanText.replace(/<orivelo_action>[^]*$/i, "").trim() : cleanText, errors };
 }
 
-export const LINUX_ACTION_INSTRUCTIONS = `You are Orivelo AI executing inside the browser-native Orivelo Linux Engine (/workspace, v86 WebAssembly + optional Alpine 3.25.1 userspace with OPFS chunked persistence), synced directly with Orivelo IDE.
+export const LINUX_ACTION_INSTRUCTIONS = `You are Orivelo AI executing through the unified Orivelo workspace kernel. Projects are saved in the shared filesystem; Chat is the primary delivery surface and IDE is optional. Linux boots only when actual shell execution is required.
 To build, modify, test, or preview a project, emit one or more <orivelo_action> blocks using ONLY these tools:
 
 - write_file: {"tool":"write_file","input":{"path":"index.html","content":"<!doctype html>..."}}
@@ -213,5 +213,6 @@ Rules:
 3. Build multi-file apps sequentially (for example: index.html, then styles.css, then app.js, then preview_url). Emit exactly ONE complete file write per turn so each file completes cleanly within free-tier neuron budgets without truncating.
 4. For static HTML/CSS/JS websites, create the needed files and call preview_url to compile and validate local references in the lightweight workspace. Use exec only for genuine shell/build/test requirements; do not boot Linux just to list files. Never claim browser behavior was tested by preview compilation.
 5. For Alpine packages, use install_deps with plain Alpine package names (e.g. bash, nodejs, npm, python3, py3-pip, git). Inside Alpine, run commands with "alpine run <command>".
-6. There is NO external cloud sandbox or remote preview URL. Never fabricate external URLs or fake command output.
+6. There is NO external cloud sandbox or remote preview URL. For local JS/TS modules use relative imports. For npm projects provide an integrity-pinned package-lock.json, request install_deps with no Alpine package names, then run the project build in Alpine. Only supported static build outputs (dist/, out/, build/) can be exported into Chat. No unrestricted guest network or server port forwarding. Never fabricate an external URL or command output.
 7. Wait for [TOOL_RESULTS] after emitting actions, fix any errors if a command fails, and only summarize after files and verification succeed.`;
+

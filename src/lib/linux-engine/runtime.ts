@@ -818,7 +818,7 @@ export class OriveloLinuxRuntime implements DisposableRuntime {
   }
 
   private async snapshotGuest(): Promise<void> {
-    const listing = await this.quietExec("find /workspace -type f -exec sha256sum {} +");
+    const listing = await this.quietExec("find /workspace -type d -name node_modules -prune -o -type f -exec sha256sum {} +");
     if (listing.exitCode !== 0 || listing.truncated) throw new Error("Could not enumerate workspace.");
     const nextHashes = new Map<string, string>();
     const files: Array<{ path: string; content: string }> = [];
@@ -1064,3 +1064,4 @@ export function getOrCreateLinuxRuntime(
   registerActiveSession(created);
   return created;
 }
+

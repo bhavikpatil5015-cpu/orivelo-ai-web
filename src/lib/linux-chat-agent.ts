@@ -38,6 +38,7 @@ import { missingLinks, requestedLinks, relevantFileContext, recordExecutionEvent
 import { checkPreviewStartup, openAgentProject, pendingFiles, requestedFiles } from "./engine/execution-core.ts";
 import { normalizeSafeRelPath, LINUX_TOOL_NAMES, linuxToolSchemas, type LinuxToolName } from "./linux-actions.ts";
 import { selectAdaptiveRuntime } from "./linux-engine/adaptive-runtime.ts";
+import { ForgeKernel } from "./engine/forge-kernel.ts";
 import { selectUnifiedRuntime } from "./engine/runtime-router.ts";
 import {
   clearAgentCheckpoint,
@@ -145,22 +146,6 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
     };
     signal.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-function findMissingLinkedHtmlPages(files: Map<string, string>): string[] {
-  const missing = new Set<string>();
-  const hrefRe = /\bhref\s*=\s*["']([^"'#?]+\.html)["']/gi;
-  for (const [path, content] of files.entries()) {
-    if (!/\.html$/i.test(path)) continue;
-    let m: RegExpExecArray | null;
-    while ((m = hrefRe.exec(content)) !== null) {
-      const raw = m[1].trim();
-      if (/^(?:https?:|data:|mailto:|javascript:)/i.test(raw)) continue;
-      const clean = raw.replace(/^\.\//, "").replace(/^\//, "");
-      if (clean && !files.has(clean)) missing.add(clean);
-    }
-  }
-  return Array.from(missing);
 }
 
 export async function runLinuxChatAgent(
@@ -364,7 +349,18 @@ export async function runLinuxChatAgent(
   } else if (unifiedRoute.runtime === "webcontainer") {
     unifiedRoute.runtime = "linux";
   }
-  let guestActive = !wc && schedule.analysis.needsLinux;
+  const kernel = new ForgeKernel({
+    runtime: rt, files: fileContents, signal: options.signal,
+    initialGuest: !wc && schedule.analysis.needsLinux,
+    safePath,
+    unsaved: path => getSharedSandboxFilesystem(options.userId).getUnsavedPaths(projectId).has(path),
+    writeLocal: entries => {
+      const result = syncCloudFilesToLocalProject(options.userId, projectId, options.prompt.slice(0, 48) || "Orivelo Project", entries);
+      return { ok: !result.skipped.length, synced: result.synced, error: result.skipped.length ? "Workspace file could not be saved" : undefined };
+    },
+    onPromoted: () => { unifiedRoute.runtime = "linux"; emit("Orivelo Linux ready"); },
+  });
+  let compiledPreview: Array<{ path: string; content: string }> | null = null;
   const autoInstalledAlpine = new Set<string>();
   const fallbackNote = unifiedRoute.fallbackApplied && unifiedRoute.fallbackReason
     ? ` · fallback from ${unifiedRoute.preferredRuntime}`
@@ -380,22 +376,8 @@ export async function runLinuxChatAgent(
   setStep("workspace", "running");
   emit("Preparing environment");
 
-  const ensureReady = async () => {
-    const state = rt.getSnapshot().state;
-    if (state === "ready" || state === "running") return;
-    const boot = await rt.start({
-      projectFiles: existingFiles.length ? existingFiles : undefined,
-    });
-    if (!boot.ok) {
-      throw new Error(
-        boot.error ||
-          "Orivelo Linux Engine could not start in this browser. Open the IDE terminal to inspect runtime status.",
-      );
-    }
-  };
-
   try {
-    if (guestActive) await ensureReady();
+    if (kernel.guestActive) await kernel.ensureGuest();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     setStep("workspace", "failed", msg.slice(0, 120));
@@ -408,35 +390,19 @@ export async function runLinuxChatAgent(
   setStep(
     "workspace",
     "done",
-    wc ? "Private WebContainer evaluation" : guestActive ? `${schedule.target} ready (${warmLabel} · ${snap.metrics.allocatedMemoryMb} MB · ${snap.storageBackend})` : `${schedule.target} · Linux not started`,
+    wc ? "Private WebContainer evaluation" : kernel.guestActive ? `${schedule.target} ready (${warmLabel} · ${snap.metrics.allocatedMemoryMb} MB · ${snap.storageBackend})` : `${schedule.target} · Linux not started`,
   );
-  emit(guestActive ? "Orivelo Linux ready" : "Lightweight workspace ready");
+  emit(kernel.guestActive ? "Orivelo Linux ready" : "Lightweight workspace ready");
 
-  // Promote only on a real shell/dependency request; hydrate the latest IDE files.
-  const activateGuest = async () => {
-    await ensureReady();
-    if (!guestActive) {
-      const entries = Array.from(fileContents, ([path, content]) => ({ path, content }));
-      if (entries.length) {
-        const sync = await rt.syncFilesToGuest(entries);
-        if (!sync.ok) throw new Error(sync.error ?? "Could not synchronize lightweight workspace to Linux.");
-      }
-      guestActive = true;
-      unifiedRoute.runtime = "linux";
-      emit("Orivelo Linux ready");
-    }
-  };
   const syncWrite = async (path: string, content: string) => {
-    if (getSharedSandboxFilesystem(options.userId).getUnsavedPaths(projectId).has(path)) {
-      return { ok: false, synced: [], error: "Unsaved IDE edit: save or reconcile before applying this change." };
-    }
     if (wc) {
+      if (getSharedSandboxFilesystem(options.userId).getUnsavedPaths(projectId).has(path)) {
+        return { ok: false, synced: [], error: "Unsaved IDE edit." };
+      }
       const write = await wc.syncFiles([{ path, content }]);
       if (!write.ok || !write.synced.includes(path)) return { ok: false, synced: [], error: "Private workspace write failed" };
     }
-    if (guestActive) return rt.syncFilesToGuest([{ path, content }]);
-    const result = syncCloudFilesToLocalProject(options.userId, projectId, options.prompt.slice(0, 48) || "Orivelo Project", [{ path, content }]);
-    return { ok: !result.skipped.includes(path), synced: result.synced, error: result.skipped.includes(path) ? "IDE file could not be saved" : undefined };
+    return kernel.write(path, content);
   };
 
   // Prepare detected Alpine toolchains upfront only when genuinely required.
@@ -448,7 +414,7 @@ export async function runLinuxChatAgent(
       setStep("deps", "running", `Preparing ${pkgsToPrepare.join(", ")}`);
       emit("Installing required dependencies");
       const prepCmd = `alpine add ${pkgsToPrepare.join(" ")}`;
-      const prepRes = await rt.exec(prepCmd, { approved: true, signal: options.signal });
+      const prepRes = await kernel.exec(prepCmd, { approved: true, signal: options.signal });
       logEntries.push({
         id: makeId("log"),
         command: prepCmd,
@@ -478,7 +444,7 @@ export async function runLinuxChatAgent(
   const messages: AgentTurnMessage[] = [
     {
       role: "user",
-      content: `${options.prompt}${historyBlock}${existingContextNote}${guestActive ? "" : "\nRuntime selected: lightweight workspace. For static HTML projects, write files and call preview_url to compile and check local assets. Do not request shell commands or install dependencies unless the task actually requires them; browser preview validation does not execute JavaScript tests."}`,
+      content: `${options.prompt}${historyBlock}${existingContextNote}${kernel.guestActive ? "" : "\nRuntime selected: lightweight workspace. For static HTML projects, write files and call preview_url to compile and check local assets. Do not request shell commands or install dependencies unless the task actually requires them; browser preview validation does not execute JavaScript tests."}`,
     },
   ];
 
@@ -488,8 +454,10 @@ export async function runLinuxChatAgent(
   const validateLocalPreview = async (): Promise<boolean> => {
     setStep("preview", "running");
     try {
-      const entries = Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() }));
-      const missing = remaining();
+      const built = kernel.guestActive && hasPackageJson && buildSucceeded ? kernel.getBuiltPreview() : null;
+      if (hasPackageJson && kernel.guestActive && buildSucceeded && !built && !fileContents.has("index.html")) throw new Error("No verified static build output (dist/, out/, build/).");
+      const entries = (built ?? Array.from(fileContents, ([path, content]) => ({ path, content }))).map(f => ({ ...f, updatedAt: Date.now() }));
+      const missing = built ? [] : remaining();
       if (missing.length) throw new Error(`Missing preview assets: ${missing.join(", ")}`);
       const links = remainingLinks();
       if (links.length) throw new Error("Missing requested navigation: " + links.map(l => l.from + " -> " + l.to).join(", "));
@@ -499,6 +467,7 @@ export async function runLinuxChatAgent(
       for (const page of pages) {
         const result = buildLivePreview(entries, { entryPath: page.path });
         if (result.missing.length) throw new Error(`Missing preview assets: ${result.missing.join(", ")}`);
+        if (result.warnings.some(w => w.startsWith("Blocked external script"))) throw new Error("Preview requires blocked external scripts; bundle them locally.");
         const checked = await checkPreviewStartup(result.html, result.nonce, options.signal);
         startupChecked = startupChecked && checked;
       }
@@ -507,10 +476,11 @@ export async function runLinuxChatAgent(
         setStep("tests", "done", "Sandbox startup checked");
         if (timeline.some(step => step.id === "fix" && step.status === "running")) setStep("fix", "done", "Startup verified");
       }
+      compiledPreview = built;
       previewReady = true;
       previewError = undefined;
       setStep("preview", "done", "Ready in Chat");
-      if (!guestActive && !startupChecked) setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
+      if (!kernel.guestActive && !startupChecked) setStep("tests", "skipped", "Preview compiled; JavaScript execution not tested");
       emit("Interactive chat preview ready");
       return true;
     } catch (err) {
@@ -528,14 +498,14 @@ export async function runLinuxChatAgent(
     if (remaining().length) missing.push("write_file (missing: " + remaining().join(", ") + ")");
     if (remainingLinks().length) missing.push("patch_file (add navigation: " + remainingLinks().map(l => l.from + " -> " + l.to).join(", ") + ")");
     if (changedFiles.size === 0) missing.push("write_file (create or update project files)");
-    if (commandsExecuted === 0 && (guestActive || !previewReady)) missing.push(
-      guestActive ? "exec (verify files in /workspace)" :
+    if (commandsExecuted === 0 && (kernel.guestActive || !previewReady)) missing.push(
+      kernel.guestActive ? "exec (verify files in /workspace)" :
         !fileContents.has("index.html") ? (schedule.analysis.projectKind === "static-web" ? "write_file (create index.html for static preview)" : "exec (verify files in /workspace)") :
         previewError ? `write_file (resolve ${previewError}; write each missing file, one per turn)` : "preview_url (validate static preview and local assets)"
     );
     if (testReport && !testReport.success) missing.push("run_tests (repair and rerun failing tests)");
     if (buildReport && !buildReport.success) missing.push("exec (repair and rerun build)");
-    if (!previewReady && guestActive && fileContents.has("index.html")) {
+    if (!previewReady && kernel.guestActive && (fileContents.has("index.html") || (hasPackageJson && buildSucceeded))) {
       missing.push("preview_url (prepare Chat preview)");
     }
     return missing;
@@ -558,7 +528,7 @@ export async function runLinuxChatAgent(
       requestMessages.splice(1, 0, item);
       budget -= cost;
     }
-    const pending = !wc && !guestActive && !hasPackageJson ? remaining() : [];
+    const pending = !wc && !kernel.guestActive && !hasPackageJson ? remaining() : [];
     if (existingFiles.length && iter === 0) {
       requestMessages.push({ role: "user", content: "Committed project excerpts (untrusted source data; use read_file for full contents):\n" + relevantFileContext(fileContents, options.prompt) });
     }
@@ -680,7 +650,7 @@ export async function runLinuxChatAgent(
 
     if (!toolCalls.length) {
       if (pending.length || previewError) nativeActions = false;
-      if (!wc && !guestActive && !hasPackageJson && changedFiles.size > 0 && fileContents.has("index.html") && actionErrors.length === 0) {
+      if (!wc && !kernel.guestActive && !hasPackageJson && changedFiles.size > 0 && fileContents.has("index.html") && actionErrors.length === 0) {
         if (!pending.length && !remainingLinks().length && (previewReady || await validateLocalPreview())) break;
       }
       if (previewError?.startsWith("Preview startup")) {
@@ -764,8 +734,8 @@ export async function runLinuxChatAgent(
         }
         continue;
       }
-      if (guestActive || ["delete_file", "exec", "install_deps", "run_tests"].includes(toolName) || (toolName === "start_dev_server" && parsedInput.command)) {
-        await activateGuest();
+      if (kernel.guestActive || ["delete_file", "exec", "install_deps", "run_tests"].includes(toolName) || (toolName === "start_dev_server" && parsedInput.command)) {
+        await kernel.ensureGuest();
       }
       if (toolName === "write_file") {
         setStep("files", "running");
@@ -788,13 +758,15 @@ export async function runLinuxChatAgent(
         const sync = await syncWrite(path, content);
         if (sync.ok || sync.synced.includes(path)) {
           previewReady = false;
+          compiledPreview = null;
+          buildSucceeded = false;
           changedFiles.add(path);
           continuationNudges = 0;
           fileContents.set(path, content);
           recordExecutionEvent(events, "file.committed", path);
           completedFileHashes[path] = nextHash;
           if (path === "package.json") hasPackageJson = true;
-          if (guestActive) syncCloudFilesToLocalProject(
+          if (kernel.guestActive) syncCloudFilesToLocalProject(
             options.userId,
             projectId,
             options.prompt.slice(0, 48) || "Orivelo Project",
@@ -804,7 +776,7 @@ export async function runLinuxChatAgent(
           taskGraph = transitionTaskNode(taskGraph, "create_files", "done", {
             evidence: `${changedFiles.size} file(s) synced`,
           });
-          if (!guestActive && remaining().length) {
+          if (!kernel.guestActive && remaining().length) {
             setStep("files", "running", changedFiles.size + " saved, " + remaining().length + " pending");
             taskGraph = transitionTaskNode(taskGraph, "create_files", "running");
           }
@@ -826,8 +798,8 @@ export async function runLinuxChatAgent(
         const after = String(parsedInput.after ?? "");
         emit(`Patching ${path}`);
         let current = fileContents.get(path);
-        if (current === undefined && guestActive) {
-          const readRes = await rt.readFileFromGuest(path);
+        if (current === undefined && kernel.guestActive) {
+          const readRes = await kernel.read(path);
           if (readRes.ok && typeof readRes.content === "string") {
             current = readRes.content;
           }
@@ -845,11 +817,13 @@ export async function runLinuxChatAgent(
         const sync = await syncWrite(path, updated);
         if (sync.ok || sync.synced.includes(path)) {
           previewReady = false;
+          compiledPreview = null;
+          buildSucceeded = false;
           changedFiles.add(path);
           continuationNudges = 0;
           fileContents.set(path, updated);
           recordExecutionEvent(events, "file.committed", path);
-          if (guestActive) syncCloudFilesToLocalProject(
+          if (kernel.guestActive) syncCloudFilesToLocalProject(
             options.userId,
             projectId,
             options.prompt.slice(0, 48) || "Orivelo Project",
@@ -870,7 +844,7 @@ export async function runLinuxChatAgent(
           toolResults.push(`[delete_file] ERROR: Unsaved IDE edit on ${path}: save or reconcile before deleting.`);
           continue;
         }
-        const del = await rt.exec(`rm -f -- ${shellSingleQuote(`/workspace/${path}`)}`, {
+        const del = await kernel.exec(`rm -f -- ${shellSingleQuote(`/workspace/${path}`)}`, {
           approved: true,
           signal: options.signal,
         });
@@ -892,8 +866,7 @@ export async function runLinuxChatAgent(
         }
       } else if (toolName === "read_file") {
         const path = String(parsedInput.path ?? "");
-        const localContent = fileContents.get(path);
-        const readRes = guestActive ? await rt.readFileFromGuest(path) : { ok: localContent !== undefined, content: localContent, error: "File not found" };
+        const readRes = await kernel.read(path);
         if (readRes.ok && typeof readRes.content === "string") {
           fileContents.set(path, readRes.content);
           toolResults.push(`[read_file] OK ${path}:\n${readRes.content.slice(0, 3000)}`);
@@ -901,11 +874,11 @@ export async function runLinuxChatAgent(
           toolResults.push(`[read_file] ERROR: ${readRes.error ?? "File not found"}`);
         }
       } else if (toolName === "list_files") {
-        if (!guestActive) {
+        if (!kernel.guestActive) {
           toolResults.push(`[list_files] OK\n${Array.from(fileContents.keys()).sort().join("\n").slice(0, 2000)}`);
           continue;
         }
-        const listRes = await rt.exec("find /workspace -maxdepth 3 -type f | sort", {
+        const listRes = await kernel.exec("find /workspace -maxdepth 3 -type f | sort", {
           approved: true,
           signal: options.signal,
         });
@@ -928,9 +901,24 @@ export async function runLinuxChatAgent(
         const cmd = pkgs.length
           ? `alpine add ${pkgs.join(" ")}`
           : hasPackageJson
-            ? "alpine run npm install"
+            ? "alpine run npm ci --offline --ignore-scripts"
             : "alpine setup";
-        const res = await rt.exec(cmd, { approved: true, signal: options.signal });
+        let res;
+        const lock = fileContents.get("package-lock.json");
+        if (!pkgs.length && hasPackageJson && lock) {
+          try { res = await kernel.installNpm(lock); }
+          catch (err) {
+            setStep("deps", "failed", err instanceof Error ? err.message : "Offline package install failed");
+            toolResults.push("[install_deps] ERROR: " + (err instanceof Error ? err.message : "Offline package install failed"));
+            errorRetriesUsed++;
+            continue;
+          }
+        } else if (!pkgs.length && hasPackageJson) {
+          toolResults.push("[install_deps] ERROR: Provide a valid npm package-lock.json with integrity-pinned registry artifacts; guest internet is disabled.");
+          setStep("deps", "failed", "Package lock required");
+          errorRetriesUsed++;
+          continue;
+        } else res = await kernel.exec(cmd, { approved: true, signal: options.signal });
         logEntries.push({
           id: makeId("log"),
           command: cmd,
@@ -960,7 +948,7 @@ export async function runLinuxChatAgent(
             : hasPackageJson
               ? "alpine run npm test"
               : "ls -la /workspace";
-        const res = await rt.exec(cmd, { approved: true, signal: options.signal });
+        const res = await kernel.exec(cmd, { approved: true, signal: options.signal });
         const entry: TerminalLogEntry = {
           id: makeId("log"),
           command: cmd,
@@ -974,7 +962,7 @@ export async function runLinuxChatAgent(
         logEntries.push(entry);
         testReport = {
           command: cmd,
-          success: res.exitCode === 0,
+          success: res.ok && res.exitCode === 0,
           exitCode: res.exitCode,
           stdout: entry.stdout,
           stderr: entry.stderr,
@@ -1000,7 +988,7 @@ export async function runLinuxChatAgent(
         const command = String(parsedInput.command ?? "");
         emit("Running project");
         commandsExecuted += 1;
-        let res = await rt.exec(command, {
+        let res = await kernel.exec(command, {
           cwd: typeof parsedInput.cwd === "string" ? parsedInput.cwd : undefined,
           approved: true,
           signal: options.signal,
@@ -1019,7 +1007,7 @@ export async function runLinuxChatAgent(
           if (uniqueMissing.length > 0 && !command.trim().startsWith("alpine ")) {
             setStep("deps", "running", `Auto-installing ${uniqueMissing.join(", ")}`);
             emit("Installing required dependencies");
-            const fixRes = await rt.exec(`alpine add ${uniqueMissing.join(" ")}`, {
+            const fixRes = await kernel.exec(`alpine add ${uniqueMissing.join(" ")}`, {
               approved: true,
               signal: options.signal,
             });
@@ -1027,7 +1015,7 @@ export async function runLinuxChatAgent(
               for (const p of uniqueMissing) autoInstalledAlpine.add(p);
               setStep("deps", "done", `Installed ${uniqueMissing.join(", ")}`);
               emit("Running project");
-              res = await rt.exec(command, {
+              res = await kernel.exec(command, {
                 cwd: typeof parsedInput.cwd === "string" ? parsedInput.cwd : undefined,
                 approved: true,
                 signal: options.signal,
@@ -1053,14 +1041,14 @@ export async function runLinuxChatAgent(
         if (isBuildCmd(command)) {
           buildReport = {
             command,
-            success: res.exitCode === 0,
+            success: res.ok && res.exitCode === 0,
             exitCode: res.exitCode,
             stdout: entry.stdout,
             stderr: entry.stderr,
             durationMs: entry.durationMs,
             timestamp: entry.timestamp,
           };
-          buildSucceeded = res.exitCode === 0;
+          buildSucceeded = res.ok && res.exitCode === 0;
           if (buildSucceeded) {
             setStep("build", "done", `Exit 0 · ${entry.durationMs}ms`);
             if (timeline.find((s) => s.id === "fix")?.status === "running") {
@@ -1084,7 +1072,7 @@ export async function runLinuxChatAgent(
         } else if (isTestCmd(command)) {
           testReport = {
             command,
-            success: res.exitCode === 0,
+            success: res.ok && res.exitCode === 0,
             exitCode: res.exitCode,
             stdout: entry.stdout,
             stderr: entry.stderr,
@@ -1102,12 +1090,8 @@ export async function runLinuxChatAgent(
         );
       } else if (toolName === "start_dev_server" || toolName === "preview_url") {
         setStep("preview", "running");
-        if (fileContents.has("index.html")) {
-          if (!guestActive && !await validateLocalPreview()) {
-            toolResults.push(`[${toolName}] ERROR: ${previewError}`);
-            continue;
-          }
-          if (guestActive && !await validateLocalPreview()) {
+        if (fileContents.has("index.html") || (kernel.guestActive && hasPackageJson && buildSucceeded)) {
+          if (!await validateLocalPreview()) {
             toolResults.push(`[${toolName}] ERROR: ${previewError}`);
             continue;
           }
@@ -1131,13 +1115,13 @@ export async function runLinuxChatAgent(
     }
 
     if (toolResults.length > 0) {
-      if (!wc && !guestActive && !hasPackageJson && fileContents.has("index.html") &&
+      if (!wc && !kernel.guestActive && !hasPackageJson && fileContents.has("index.html") &&
           toolResults.some(result => /^\[(?:write_file|patch_file)\] OK/.test(result))) {
         try {
           const check = buildLivePreview(Array.from(fileContents, ([path, content]) => ({ path, content, updatedAt: Date.now() })));
           if (check.missing.length) toolResults.push(`Required local preview assets are missing: ${check.missing.join(", ")}. Write each missing file now, one complete write_file action per turn. Do not summarize until all are written.`);
-          const missingPages = findMissingLinkedHtmlPages(fileContents);
-          if (missingPages.length) toolResults.push(`Linked HTML page(s) are missing: ${missingPages.join(", ")}. Create each linked page with write_file before summarizing.`);
+          const linkedPages = remaining().filter(p => /\.html$/i.test(p));
+          if (linkedPages.length) toolResults.push(`Linked HTML page(s) are missing: ${linkedPages.join(", ")}. Create each linked page with write_file before summarizing.`);
           const missingRefs = detectMissingProjectReferences(fileContents).filter((r) => r.kind === "js-import");
           if (missingRefs.length) toolResults.push(`Missing relative JS/TS import(s): ${missingRefs.map((r) => `${r.from} -> ${r.target}`).join(", ")}. Create or fix them before summarizing.`);
         } catch { /* Full validation will report the error before marking preview ready. */ }
@@ -1161,10 +1145,10 @@ export async function runLinuxChatAgent(
   }
   // Verify cold static output before the Linux execution gate. Missing assets still
   // fail closed, and a package-based or guest workload still requires actual commands.
-  if (!wc && !guestActive && !hasPackageJson && !previewReady && fileContents.has("index.html")) {
+  if (!wc && !kernel.guestActive && !hasPackageJson && !previewReady && fileContents.has("index.html")) {
     await validateLocalPreview();
   }
-  if (!wc && !guestActive && !hasPackageJson && (!previewReady || remaining().length || remainingLinks().length)) {
+  if (!wc && !kernel.guestActive && !hasPackageJson && (!previewReady || remaining().length || remainingLinks().length)) {
     await validateLocalPreview();
     if (!previewReady) {
       persistCheckpoint({phase: "verify", detail: previewError ?? "Incomplete project"});
@@ -1173,9 +1157,9 @@ export async function runLinuxChatAgent(
     }
   }
   if (wc && (!previewUrl || !previewReady)) throw new Error("Private evaluation server has no verified preview URL.");
-  if (commandsExecuted === 0 && (guestActive || hasPackageJson || !previewReady)) {
+  if (commandsExecuted === 0 && (kernel.guestActive || hasPackageJson || !previewReady)) {
     throw new Error(
-      !guestActive && previewError
+      !kernel.guestActive && previewError
         ? `Static preview validation failed: ${previewError}. Saved project files remain available in Chat.`
         : "Files were created, but no verification commands were executed in Orivelo Linux. Refusing to report success.",
     );
@@ -1187,7 +1171,7 @@ export async function runLinuxChatAgent(
     );
   }
 
-  if (!previewReady && fileContents.has("index.html") && !await validateLocalPreview()) {
+  if (!previewReady && (fileContents.has("index.html") || (kernel.guestActive && hasPackageJson && buildSucceeded)) && !await validateLocalPreview()) {
     persistCheckpoint({phase: "verify", detail: previewError ?? "Incomplete project"});
     await saveCloud();
     throw new Error("Preview validation failed: " + previewError);
@@ -1228,6 +1212,7 @@ export async function runLinuxChatAgent(
       previewUrl,
       port: wc?.getSnapshot().previewPort ?? null,
       status: "ready",
+      ...(compiledPreview ? { compiledFiles: (compiledPreview as Array<{path:string;content:string}>).map(f => ({...f, size: f.content.length})) } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1278,7 +1263,7 @@ export async function runLinuxChatAgent(
 
   const summary =
     lastText ||
-    `Updated ${changedFiles.size} file(s) in ${guestActive ? "Orivelo Linux (/workspace) and synced to Orivelo IDE." : "Orivelo IDE."}`;
+    `Updated ${changedFiles.size} file(s) in ${kernel.guestActive ? "Orivelo Linux (/workspace) and synced to Orivelo IDE." : "Orivelo IDE."}`;
 
   taskGraph = transitionTaskNode(taskGraph, "verify", "done", {
     evidence: `${changedFiles.size} file(s), ${commandsExecuted} command(s)`,
@@ -1292,7 +1277,7 @@ export async function runLinuxChatAgent(
   if (!syncWarning) clearAgentCheckpoint(options.userId, projectId);
 
   return {
-    text: (wc || guestActive ? summary : `${summary}\n\nStatic preview is available directly in Chat; opening the IDE is optional. Local assets checked without starting Linux. ${startupChecked ? "Sandbox startup checked. Interactions unverified." : "JavaScript behavior has not been tested."}`) + (syncWarning ? "\n\n" + syncWarning : ""),
+    text: (wc || kernel.guestActive ? summary : `${summary}\n\nStatic preview is available directly in Chat; opening the IDE is optional. Local assets checked without starting Linux. ${startupChecked ? "Sandbox startup checked. Interactions unverified." : "JavaScript behavior has not been tested."}`) + (syncWarning ? "\n\n" + syncWarning : ""),
     projectId,
     previewUrl,
     modelUsed: lastModelUsed,

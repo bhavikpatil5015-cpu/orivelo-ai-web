@@ -146,6 +146,7 @@ export function ChatArtifactsPanel({
 }) {
   const previewArt = artifacts.find((a): a is PreviewArtifact => a.kind === "preview");
   const filesArt = artifacts.find((a): a is SourceFilesArtifact => a.kind === "files");
+  const previewFiles = previewArt?.compiledFiles ?? filesArt?.files;
   const terminalArt = artifacts.find((a): a is TerminalArtifact => a.kind === "terminal");
   const buildArt = artifacts.find((a): a is BuildArtifact => a.kind === "build");
   const testsArt = artifacts.find((a): a is TestsArtifact => a.kind === "tests");
@@ -154,7 +155,7 @@ export function ChatArtifactsPanel({
     previewArt &&
       (isValidPreviewUrl(previewArt.previewUrl) ||
         (previewArt.status === "ready" &&
-          Boolean(filesArt?.files.some((f) => /(^|\/)index\.html$/i.test(f.path)))))
+          Boolean(previewFiles?.some((f) => /(^|\/)index\.html$/i.test(f.path)))))
       ? "preview"
       : filesArt
         ? "files"
@@ -314,7 +315,7 @@ export function ChatArtifactsPanel({
               {isValidPreviewUrl(liveUrl) && previewStatus === "running"
                 ? `Live${previewArt.port ? ` :${previewArt.port}` : ""}`
                 : previewStatus === "ready"
-                  ? "IDE Ready"
+                  ? "Preview Ready"
                   : previewStatus === "failed"
                     ? "Failed"
                     : "Stopped"}
@@ -323,7 +324,7 @@ export function ChatArtifactsPanel({
           {previewArt && (
             isValidPreviewUrl(liveUrl) ||
             (previewStatus === "ready" &&
-              Boolean(filesArt?.files.some((f) => /(^|\/)index\.html$/i.test(f.path))))
+              Boolean(previewFiles?.some((f) => /(^|\/)index\.html$/i.test(f.path))))
           ) && (
             <button
               type="button"
@@ -423,18 +424,18 @@ export function ChatArtifactsPanel({
               sandbox="allow-scripts allow-same-origin allow-forms"
               referrerPolicy="no-referrer"
             />
-          ) : previewStatus === "ready" && filesArt?.files.some((f) => /(^|\/)index\.html$/i.test(f.path)) ? (
-            <SitePreview files={filesArt.files.map((f) => ({
-              path: f.path, content: f.content, updatedAt: filesArt.updatedAt,
+          ) : previewStatus === "ready" && previewFiles?.some((f) => /(^|\/)index\.html$/i.test(f.path)) ? (
+            <SitePreview files={previewFiles.map((f) => ({
+              path: f.path, content: f.content, updatedAt: previewArt.updatedAt,
             }))} />
           ) : (
             <div className="cloud-preview-empty">
               <p className="cloud-preview-empty-title">
-                {previewError ? "Preview unavailable" : previewStatus === "ready" ? "Ready in Orivelo IDE" : "Preview stopped"}
+                {previewError ? "Preview unavailable" : previewStatus === "ready" ? "Preview unavailable" : "Preview stopped"}
               </p>
               <p className="cloud-preview-empty-sub">
                 {previewError ??
-                  "Files are synced with Orivelo Linux and Orivelo IDE. Click Open in IDE to view the live browser preview."}
+                  "Project files are saved. A build with a supported static output is needed for interactive preview."}
               </p>
             </div>
           )
@@ -510,3 +511,4 @@ export function ChatArtifactsPanel({
     </div>
   );
 }
+
