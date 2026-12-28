@@ -1,37 +1,13 @@
 /**
- * Orivelo AI — Unified Internal Tool & Capability Router
+ * Orivelo AI — Lightweight Internal Capability & Skill Selector
  *
- * Reorganizes Dev Team, Skills, Automations, and Intelligence Lab as internal,
- * on-demand capabilities rather than standalone user-facing pages.
- *
- * Flow:
- * User request -> Intent detection -> Context analysis -> Relevant tool selection
- *   -> Sequential execution -> Validation -> Final response
- *
- * Simple conversations stay fast and activate zero unnecessary tools.
+ * Activates only concise, task-relevant guidance inside Assistant and Agent
+ * modes. Simple conversations stay fast with zero extra overhead.
  */
 
 import { researchIntent } from "./router.ts";
 
-export type InternalCapabilityId =
-  | "research_engine"
-  | "dev_team"
-  | "skills_engine"
-  | "workflow_automation"
-  | "codegraph"
-  | "self_healing"
-  | "code_studio"
-  | "execution_engine"
-  | "context_engine";
-
-export type DevTeamRole =
-  | "Team Leader"
-  | "Architect"
-  | "UI/UX Designer"
-  | "Developer"
-  | "Tester"
-  | "Debugger"
-  | "Code Reviewer";
+export type InternalCapabilityId = "research_engine" | "skills_engine";
 
 export type InternalSkillId =
   | "research"
@@ -39,7 +15,6 @@ export type InternalSkillId =
   | "debugging"
   | "planning"
   | "writing"
-  | "ui_ux"
   | "code_review";
 
 export interface InternalSkill {
@@ -59,13 +34,13 @@ export const INTERNAL_SKILLS: Readonly<Record<InternalSkillId, InternalSkill>> =
     id: "coding",
     label: "Coding",
     instruction:
-      "Produce minimal, typed, idiomatic edits that preserve existing architecture and security boundaries.",
+      "Provide clean, accurate, well-structured code explanations or examples as text only. Never claim code was executed.",
   },
   debugging: {
     id: "debugging",
     label: "Debugging",
     instruction:
-      "Classify the error, inspect root cause before patching, and verify fixes with actual checks.",
+      "Identify likely root causes, explain how to verify, and suggest clear minimal fixes.",
   },
   planning: {
     id: "planning",
@@ -79,174 +54,79 @@ export const INTERNAL_SKILLS: Readonly<Record<InternalSkillId, InternalSkill>> =
     instruction:
       "Write clear, concise, structured responses without unnecessary preamble.",
   },
-  ui_ux: {
-    id: "ui_ux",
-    label: "UI/UX Design",
-    instruction:
-      "Prioritize minimal monochrome hierarchy, accessibility, mobile ergonomics, and zero clutter.",
-  },
   code_review: {
     id: "code_review",
-    label: "Code Review",
+    label: "Review",
     instruction:
-      "Check correctness, security, edge cases, regressions, and maintainability.",
+      "Check correctness, security, edge cases, clarity, and maintainability.",
   },
 };
 
 export interface InternalRoutePlan {
-  kind: "simple" | "research" | "bug_fix" | "ui_design" | "review" | "build_app" | "workflow";
+  kind: "simple" | "research" | "planning" | "analysis" | "writing";
   capabilities: InternalCapabilityId[];
-  roles: DevTeamRole[];
   skills: InternalSkill[];
   statuses: string[];
-  requiresApproval: boolean;
 }
 
-/**
- * Deterministically select only the internal capabilities, Dev Team roles,
- * and compact skill instructions needed for a user request.
- */
 export function routeInternalCapabilities(
   prompt: string,
-  options: { hasProject?: boolean; hasAttachments?: boolean } = {},
+  options: { hasAttachments?: boolean } = {},
 ): InternalRoutePlan {
   const q = prompt.trim();
   if (!q) {
-    return {
-      kind: "simple",
-      capabilities: [],
-      roles: [],
-      skills: [],
-      statuses: [],
-      requiresApproval: false,
-    };
+    return { kind: "simple", capabilities: [], skills: [], statuses: [] };
   }
 
-  // 1. External research request
   if (researchIntent(q)) {
     return {
       kind: "research",
       capabilities: ["research_engine", "skills_engine"],
-      roles: [],
       skills: [INTERNAL_SKILLS.research],
-      statuses: ["Researching documentation"],
-      requiresApproval: false,
+      statuses: ["Researching web sources"],
     };
   }
 
-  // 2. Code review / audit
-  if (
-    /^(?:review|audit|inspect|check)\b/i.test(q) &&
-    /\b(?:code|file|pr|diff|security|project|repo|bug)\b/i.test(q)
-  ) {
+  if (/\b(?:review|audit|inspect|critique)\b/i.test(q)) {
     return {
-      kind: "review",
-      capabilities: ["dev_team", "codegraph", "context_engine", "skills_engine"],
-      roles: ["Code Reviewer"],
+      kind: "analysis",
+      capabilities: ["skills_engine"],
       skills: [INTERNAL_SKILLS.code_review],
-      statuses: ["Analyzing project", "Running validation"],
-      requiresApproval: false,
+      statuses: ["Analyzing request"],
     };
   }
 
-  // 3. Bug fix / debugging
-  if (
-    /\b(?:fix|debug|repair|crash|broken|failing|stack\s*trace|error|bug|theek|sudharo)\b/i.test(
-      q,
-    )
-  ) {
+  if (/\b(?:fix|debug|error|bug|crash|stack\s*trace|traceback)\b/i.test(q)) {
     return {
-      kind: "bug_fix",
-      capabilities: [
-        "dev_team",
-        "codegraph",
-        "self_healing",
-        "execution_engine",
-        "skills_engine",
-      ],
-      roles: ["Developer", "Debugger", "Tester"],
+      kind: "analysis",
+      capabilities: ["skills_engine"],
       skills: [INTERNAL_SKILLS.debugging, INTERNAL_SKILLS.coding],
-      statuses: ["Analyzing project", "Fixing detected errors", "Running validation"],
-      requiresApproval: false,
+      statuses: ["Analyzing issue"],
     };
   }
 
-  // 4. UI / UX redesign or layout work
-  if (/\b(?:ui|ux|redesign|layout|styling|css|responsive|mobile\s+view|sidebar|navbar|composer)\b/i.test(q)) {
-    return {
-      kind: "ui_design",
-      capabilities: ["dev_team", "code_studio", "skills_engine"],
-      roles: ["UI/UX Designer", "Developer", "Code Reviewer"],
-      skills: [INTERNAL_SKILLS.ui_ux, INTERNAL_SKILLS.coding],
-      statuses: ["Designing architecture", "Editing files"],
-      requiresApproval: false,
-    };
-  }
-
-  // 5. Full application / feature development
   if (
-    /\b(?:build|create|implement|develop|scaffold|generate)\b.*\b(?:app|application|website|api|system|dashboard|feature|service|schema|platform)\b/i.test(
-      q,
-    )
-  ) {
-    return {
-      kind: "build_app",
-      capabilities: [
-        "dev_team",
-        "workflow_automation",
-        "codegraph",
-        "context_engine",
-        "code_studio",
-        "execution_engine",
-        "skills_engine",
-      ],
-      roles: [
-        "Team Leader",
-        "Architect",
-        "UI/UX Designer",
-        "Developer",
-        "Tester",
-        "Code Reviewer",
-      ],
-      skills: [
-        INTERNAL_SKILLS.planning,
-        INTERNAL_SKILLS.coding,
-        INTERNAL_SKILLS.code_review,
-      ],
-      statuses: [
-        "Designing architecture",
-        "Editing files",
-        "Running validation",
-      ],
-      requiresApproval: false,
-    };
-  }
-
-  // 6. Multi-step workflow / automation request
-  if (
-    /\b(?:automate|workflow|pipeline|multi-?step|schedule|then|step\s+by\s+step)\b/i.test(
+    /\b(?:plan|roadmap|strategy|workflow|step[\s-]by[\s-]step|break\s+down|multi[\s-]?step)\b/i.test(
       q,
     ) ||
     options.hasAttachments
   ) {
-    const needsApproval = /\b(?:delete|deploy|publish|send\s+email|push|drop\s+table)\b/i.test(q);
     return {
-      kind: "workflow",
-      capabilities: ["workflow_automation", "skills_engine"],
-      roles: ["Team Leader"],
+      kind: "planning",
+      capabilities: ["skills_engine"],
       skills: [INTERNAL_SKILLS.planning],
-      statuses: ["Designing architecture"],
-      requiresApproval: needsApproval,
+      statuses: ["Preparing plan"],
     };
   }
 
-  // 7. Simple everyday conversation — zero unnecessary tools or roles!
-  return {
-    kind: "simple",
-    capabilities: [],
-    roles: [],
-    skills: [],
-    statuses: [],
-    requiresApproval: false,
-  };
+  if (/\b(?:write|draft|essay|email|article|summarize|summarise|report)\b/i.test(q)) {
+    return {
+      kind: "writing",
+      capabilities: ["skills_engine"],
+      skills: [INTERNAL_SKILLS.writing],
+      statuses: [],
+    };
+  }
+
+  return { kind: "simple", capabilities: [], skills: [], statuses: [] };
 }

@@ -10,7 +10,6 @@ import {
   Pin,
   Pencil,
   Trash2,
-  Code2,
   Check,
   X,
   Settings,
@@ -29,11 +28,6 @@ import {
 export const names: Record<View, string> = {
   assistant: "Assistant",
   agent: "Agent",
-  studio: "IDE",
-  team: "Dev Team",
-  lab: "Intelligence Lab",
-  operations: "Automations",
-  skills: "Skills",
   settings: "Settings",
   profile: "Profile",
 };
@@ -336,15 +330,6 @@ export const Sidebar = memo(function Sidebar({
             >
               <SquarePen size={14} />
               <span>New {mode === "agent" ? "agent task" : "chat"}</span>
-            </button>
-            <button
-              type="button"
-              className={`side-link ${view === "studio" ? "active-soft" : ""}`}
-              onClick={() => navigate("studio")}
-              title="Open IDE"
-            >
-              <Code2 size={14} />
-              <span>IDE</span>
             </button>
           </div>
 

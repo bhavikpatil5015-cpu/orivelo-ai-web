@@ -5,7 +5,7 @@ import { LAST_UPDATED } from "@/lib/site-content";
 
 export const metadata: Metadata = {
   title: "Third-Party Services & Open-Source Licenses",
-  description: `Third-party infrastructure, runtime providers, and core open-source libraries used by ${BRAND.name}.`,
+  description: `Third-party infrastructure and core open-source libraries used by ${BRAND.name}.`,
 };
 
 export default function LicensesPage() {
@@ -13,7 +13,7 @@ export default function LicensesPage() {
     <MarketingPageShell
       eyebrow="LEGAL · LICENSES & SUBPROCESSORS"
       title="Third-Party Services & Licenses"
-      lead="Transparent list of infrastructure providers, AI services, and key open-source software powering Orivelo AI."
+      lead="Transparent list of infrastructure providers and core open-source libraries powering Orivelo AI."
       updatedAt={LAST_UPDATED}
       showCta={false}
     >
@@ -30,16 +30,12 @@ export default function LicensesPage() {
               Row-Level Security, and private attachment storage.
             </li>
             <li>
-              <strong>Cloudflare Workers AI:</strong> Sole AI inference provider.
+              <strong>Cloudflare Workers AI:</strong> Sole AI inference provider
+              (<code>@cf/qwen/qwen3.8-27b</code>).
             </li>
             <li>
               <strong>Tavily (optional, server-configured):</strong> Read-only web
               search when <code>TAVILY_API_KEY</code> is configured.
-            </li>
-            <li>
-              <strong>Alpine Linux CDN (opt-in):</strong> Public signed{" "}
-              <code>x86</code> minirootfs and APK packages fetched only on
-              explicit user command through the authenticated allowlisted relay.
             </li>
           </ul>
         </section>
@@ -52,39 +48,21 @@ export default function LicensesPage() {
               rendering (MIT License).
             </li>
             <li>
-              <strong>Monaco Editor</strong> — Browser code editor (MIT License).
+              <strong>Zod, Lucide Icons, Framer Motion, Tailwind CSS</strong> —
+              Validation, iconography, motion, and styling (MIT / ISC licenses).
             </li>
             <li>
-              <strong>xterm.js</strong> — Browser terminal emulator (MIT License).
-            </li>
-            <li>
-              <strong>v86 &amp; Buildroot Linux</strong> — Browser-native x86
-              virtualization and default offline kernel (BSD-2-Clause / GPLv2
-              respectively).
-            </li>
-            <li>
-              <strong>QuickJS / quickjs-emscripten</strong> — Sandboxed JS
-              WebAssembly execution (MIT License).
-            </li>
-            <li>
-              <strong>Tree-sitter (web-tree-sitter)</strong> — CodeGraph AST
-              indexing (MIT License).
-            </li>
-            <li>
-              <strong>isomorphic-git, Zod, Lucide Icons, Tailwind CSS</strong> —
-              Client Git utilities, validation, icons, and styling (MIT / ISC
-              licenses).
+              <strong>react-markdown &amp; remark-gfm</strong> — Safe Markdown
+              rendering in chat (MIT License).
             </li>
           </ul>
         </section>
 
         <section>
-          <h2>3. Attribution &amp; Legal Review</h2>
+          <h2>3. Attribution</h2>
           <p>
             Full transitive license texts remain in each package&apos;s upstream
-            distribution. Formal subprocessor DPA summaries and GPL compliance
-            packets for any redistributed Linux images are marked{" "}
-            <em>pending legal review</em>.
+            distribution.
           </p>
         </section>
       </div>

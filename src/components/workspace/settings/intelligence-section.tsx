@@ -30,7 +30,7 @@ export function IntelligenceSection({
         setStatus({
           activeProvider: String(data.activeProvider ?? "none"),
           freeOnly: Boolean(data.freeOnly),
-          source: String(data.source ?? "fallback-allowlist"),
+          source: String(data.source ?? "unconfigured"),
           defaultModel: data.defaultModel ?? null,
           freeCount: Array.isArray(data.models)
             ? data.models.filter((m: { free?: boolean }) => m.free).length
@@ -49,15 +49,15 @@ export function IntelligenceSection({
     ? status.activeProvider === "cloudflare-workers-ai"
       ? `Cloudflare Workers AI (${status.defaultModel ?? "@cf/qwen/qwen3.8-27b"}) active via AI binding (${status.freeCount} free model${status.freeCount === 1 ? "" : "s"})`
       : status.activeProvider === "none"
-          ? "No inference provider configured in this environment."
-          : `${status.activeProvider} active`
+        ? "No inference provider configured in this environment."
+        : `${status.activeProvider} active`
     : "Checking provider status…";
 
   return (
     <div className="card task-panel">
       <h3>Intelligence</h3>
       <p className="muted">
-        Server-side model routing, free-only protection, and context privacy.
+        Online Qwen inference, free-only protection, and context privacy.
       </p>
 
       <div className="settings-row">
@@ -72,10 +72,10 @@ export function IntelligenceSection({
 
       <div className="settings-row">
         <div className="settings-row-info">
-          <strong>Model selection</strong>
+          <strong>Modes</strong>
           <span>
-            Independent Assistant and Agent preferences are available directly
-            inside the composer model menu. API keys never reach the browser.
+            Assistant (direct chat, reasoning, web research) and Agent (sequential
+            planning, research, and task reports directly in chat).
           </span>
         </div>
         <span className="pill">Server-managed</span>
@@ -90,9 +90,9 @@ export function IntelligenceSection({
 
       <div className="settings-row">
         <div className="settings-row-info">
-          <strong>Share conversation &amp; project context</strong>
+          <strong>Share conversation context</strong>
           <span>
-            Include recent messages and project metadata when generating replies.
+            Include recent messages and thread context when generating replies.
           </span>
         </div>
         <input
@@ -101,17 +101,6 @@ export function IntelligenceSection({
           checked={shareContext}
           onChange={(e) => onToggleContext(e.target.checked)}
         />
-      </div>
-
-      <div className="settings-row">
-        <div className="settings-row-info">
-          <strong>Orivelo Cortex</strong>
-          <span>
-            Static local project analysis works inside the IDE. CodeGraph 2.0
-            runs in a browser Web Worker.
-          </span>
-        </div>
-        <span className="pill">Local</span>
       </div>
     </div>
   );

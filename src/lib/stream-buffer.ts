@@ -320,6 +320,20 @@ export class AdaptiveStreamBuffer {
   }
 
   /**
+   * Clears buffered content (e.g. when a server stream resets output before retry/error).
+   */
+  reset(): void {
+    this.cancelScheduled();
+    this.target = "";
+    this.cursor = 0;
+    this.incomingEmaCps = 0;
+    this.lastPushAt = 0;
+    this.doneRequested = false;
+    this.completedFired = false;
+    this.onUpdate("", 0);
+  }
+
+  /**
    * Immediately stops rendering (e.g., user clicked Stop Generation) and
    * returns whatever text has already been visually rendered.
    */

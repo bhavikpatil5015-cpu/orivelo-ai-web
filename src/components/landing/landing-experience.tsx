@@ -33,7 +33,7 @@ const PRINCIPLES = [
   {
     index: "01",
     title: "Truth over theater.",
-    body: "Every control maps to working code. Browser-local execution is labeled local; unavailable remote shells stay explicitly marked offline.",
+    body: "Every feature maps to working online functionality. There is no hidden sandbox, shell, or fake execution.",
   },
   {
     index: "02",
@@ -42,8 +42,8 @@ const PRINCIPLES = [
   },
   {
     index: "03",
-    title: "Local-first ownership.",
-    body: "Orivelo IDE projects remain browser-local by default with checkpoints, diffs, ZIP export, and row-level-secured cloud sync.",
+    title: "Fast & minimal by design.",
+    body: "Assistant and Agent modes run directly online with Qwen 3.8 27B, live streaming, and row-level-secured cloud sync.",
   },
 ];
 
@@ -107,7 +107,7 @@ export function LandingExperience() {
                 </h1>
 
                 <p className="orv-hero-sub">
-                  One intelligent workspace to think, create, build, and execute.
+                  A fast, lightweight online AI platform for chat, research, and sequential planning.
                 </p>
 
                 <div className="orv-hero-actions">
@@ -133,7 +133,7 @@ export function LandingExperience() {
 
               <div className="orv-hero-foot">
                 <span className="orv-muted-mono">
-                  Chat · Agent · IDE · Route Engine · Local Execution
+                  Assistant · Agent · Web Search · Qwen 3.8 27B
                 </span>
                 <a href="#products" className="orv-scroll-cue" aria-label="Scroll to product showcase">
                   <span>Scroll</span>
@@ -173,9 +173,9 @@ export function LandingExperience() {
               <div className="orv-section-intro">
                 <span className="orv-eyebrow">CONNECTED ECOSYSTEM</span>
                 <h2 id="ecosystem-heading">
-                  Nine systems.
+                  Six pillars.
                   <br />
-                  One unified workspace.
+                  One minimal platform.
                 </h2>
               </div>
 
@@ -312,9 +312,8 @@ export function LandingExperience() {
               <div>
                 <h3>Privacy</h3>
                 <p>
-                  Conversations, tasks, and attachments are scoped by per-user
-                  row-level security. Orivelo IDE projects remain browser-local by
-                  default. Export or delete your account anytime inside Settings.{" "}
+                  Conversations, preferences, and attachments are scoped by per-user
+                  row-level security. Export data or delete your account anytime inside Settings.{" "}
                   <Link href="/privacy">Privacy Policy</Link> ·{" "}
                   <Link href="/cookies">Cookie Policy</Link>.
                 </p>
@@ -322,11 +321,11 @@ export function LandingExperience() {
               <div>
                 <h3>Terms &amp; AI Provider</h3>
                 <p>
-                  {BRAND.name} Web is powered solely by Qwen (free-only routing)
-                  with browser-local IDE execution, QuickJS WebAssembly, and
-                  row-level-secured persistence. Review AI output independently
-                  and never upload secrets. <Link href="/terms">Terms of Service</Link>{" "}
-                  · <Link href="/security">Security</Link>.
+                  {BRAND.name} is powered solely by Qwen 3.8 27B via Cloudflare Workers AI
+                  with free-only quota safeguards and row-level-secured persistence.
+                  Review AI output independently and never upload secrets.{" "}
+                  <Link href="/terms">Terms of Service</Link> ·{" "}
+                  <Link href="/security">Security</Link>.
                 </p>
               </div>
             </div>

@@ -1,5 +1,3 @@
-import type { ChatArtifact, ExecutionTimelineStep } from "./artifacts";
-
 export type Role = "user" | "assistant";
 export type Message = {
   id: string;
@@ -9,8 +7,6 @@ export type Message = {
   attachments?: string[];
   fileIds?: string[];
   replyTo?: string;
-  artifacts?: ChatArtifact[];
-  executionTimeline?: ExecutionTimelineStep[];
 };
 export type Conversation = {
   id: string;
@@ -27,49 +23,12 @@ export type OriveloState = {
   instructions?: string;
   shareContext?: boolean;
   conversations: Conversation[];
+  /** Preserved for backward compatibility with existing cloud workspace records. */
   tasks: Task[];
   theme: "light" | "dark";
   name: string;
 };
-export const defaultTasks: Task[] = [
-  {
-    id: "1",
-    title: "Define scope and success criteria",
-    owner: "Team Leader",
-    done: true,
-  },
-  {
-    id: "2",
-    title: "Map the system architecture",
-    owner: "Architect",
-    done: false,
-  },
-  {
-    id: "3",
-    title: "Create interface direction",
-    owner: "UI/UX Designer",
-    done: false,
-  },
-  { id: "4", title: "Implement the solution", owner: "Developer", done: false },
-  {
-    id: "5",
-    title: "Validate flows and edge cases",
-    owner: "Tester",
-    done: false,
-  },
-  {
-    id: "6",
-    title: "Inspect and resolve issues",
-    owner: "Debugger",
-    done: false,
-  },
-  {
-    id: "7",
-    title: "Review quality and readiness",
-    owner: "Code Reviewer",
-    done: false,
-  },
-];
+export const defaultTasks: Task[] = [];
 export const initialState: OriveloState = {
   conversations: [],
   tasks: defaultTasks,
@@ -77,15 +36,7 @@ export const initialState: OriveloState = {
   name: "Guest",
 };
 export type Mode = Conversation["mode"];
-export type View =
-  | Mode
-  | "studio"
-  | "team"
-  | "lab"
-  | "operations"
-  | "skills"
-  | "settings"
-  | "profile";
+export type View = Mode | "settings" | "profile";
 export type Update = (fn: (s: OriveloState) => OriveloState) => void;
 export type Draft = { text: string; files: File[] };
 
@@ -97,11 +48,6 @@ export function selection(state: OriveloState, id: string | null, mode: Mode) {
 const VALID_VIEWS: ReadonlySet<string> = new Set<View>([
   "assistant",
   "agent",
-  "studio",
-  "team",
-  "lab",
-  "operations",
-  "skills",
   "settings",
   "profile",
 ]);
@@ -129,8 +75,6 @@ export function restoreSelection(
     ? state.conversations.find((c) => c.id === rawChat)
     : undefined;
   if (current) {
-    // Allow non-chat views (e.g., settings/profile) to keep context if explicitly chosen,
-    // otherwise restore the conversation's own mode.
     const view: View =
       rawView === "settings" || rawView === "profile" ? rawView : current.mode;
     return { id: current.id, view };
@@ -139,7 +83,6 @@ export function restoreSelection(
   return { id: null, view };
 }
 export function makeId() {
-  // randomUUID requires a secure context. Local HTTP previews still need IDs.
   return typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>

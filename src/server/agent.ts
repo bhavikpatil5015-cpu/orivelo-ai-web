@@ -8,44 +8,27 @@ import {
   type VerifiedToolStatus,
 } from "../lib/system-context.ts";
 import { Problem } from "./security.ts";
-
-import { team } from "./team.ts";
 import { z } from "zod";
 import type { Turn } from "./intelligence.ts";
+
 export const job = z.object({
   request: z.uuid(),
-  project: z.uuid().optional(),
-  kind: z.enum(["assistant", "agent", "team", "workflow"]),
+  kind: z.enum(["assistant", "agent"]),
   prompt: z.string().trim().min(1).max(12000),
-  conversation: z.string().max(128).optional(),
-  promptId: z.string().max(128).optional(),
+  conversation: z.string().min(1).max(128),
+  promptId: z.string().min(1).max(128),
   files: z.array(z.uuid()).max(3).default([]),
-  steps: z.array(z.string().trim().min(1).max(800)).max(5).default([]),
-  approved: z.boolean().default(false),
   automatic: z.boolean().optional(),
-  sandboxCapable: z.boolean().optional(),
   structured: z.boolean().default(false),
   model: z.string().trim().min(3).max(120).optional(),
   clientContext: z
     .object({
       timezone: z.string().max(80).optional(),
-      projectId: z.string().max(120).optional(),
-      projectName: z.string().max(120).optional(),
-      projectFileCount: z.number().int().min(0).max(5000).optional(),
-      ideViewOpen: z.boolean().optional(),
     })
     .optional(),
 });
 export type Job = z.infer<typeof job>;
-export type AgentTaskStatus =
-  | "queued"
-  | "planning"
-  | "running"
-  | "awaiting_approval"
-  | "completed"
-  | "cancelled"
-  | "failed";
-// Only a validated user request can select a tool. No model-driven dispatch.
+
 export function orchestrate(
   input: Job,
   history: Turn[],
@@ -64,26 +47,17 @@ export function orchestrate(
     classifyPrompt({
       prompt: input.prompt,
       hasFiles: input.files.length > 0,
-      hasActiveProject: Boolean(input.project),
       conversationTurns: history.length,
       structuredOutput: input.structured,
     });
   const web = researchPlan(input);
-  if (
-    input.automatic &&
-    input.conversation &&
-    (input.kind === "assistant" || input.kind === "agent")
-  )
+  if (input.automatic) {
     input.kind = classification.pipeline;
-  const development =
+  }
+  const structuredPlanning =
     input.kind === "agent" &&
-    (decision.route.intent === "development" ||
-      classification.category === "software_development" ||
-      classification.category === "debugging" ||
-      classification.category === "project_modification" ||
-      classification.category === "multi_step_dev");
+    (decision.route.intent === "agent" || classification.pipeline === "agent");
   const internalPlan = routeInternalCapabilities(input.prompt, {
-    hasProject: Boolean(input.project),
     hasAttachments: input.files.length > 0,
   });
   return {
@@ -96,14 +70,14 @@ export function orchestrate(
       preferences: string,
       signal: AbortSignal,
       send: Activity,
-      managed: boolean,
+      boundedFreeTurn: boolean,
       step: Parameters<typeof execute>[5],
       searchQuota?: {
         check: () => Promise<void>;
         record: () => Promise<void>;
       },
     ) {
-      if (web)
+      if (web) {
         return research(
           web,
           scope,
@@ -113,11 +87,13 @@ export function orchestrate(
           undefined,
           searchQuota,
         );
-      if (development)
+      }
+      if (structuredPlanning) {
         send({ stage: "Understanding requirements and preparing plan" });
-      else if (internalPlan.statuses.length > 0)
+      } else if (internalPlan.statuses.length > 0) {
         send({ stage: internalPlan.statuses[0] });
-      const proposal = development ? preparePlan(decision.request) : undefined;
+      }
+      const proposal = structuredPlanning ? preparePlan(decision.request) : undefined;
       await execute(
         input,
         history,
@@ -125,7 +101,7 @@ export function orchestrate(
         preferences,
         signal,
         step,
-        managed,
+        boundedFreeTurn,
         proposal,
         internalPlan,
         options?.toolStatus,
@@ -134,39 +110,28 @@ export function orchestrate(
   };
 }
 
-export { tools as toolRegistry } from "../lib/tools.ts";
 export function stages(input: Job): readonly (readonly [string, string])[] {
-  switch (input.kind) {
-    case "assistant":
-      return [["Assistant", "Answer the request."]];
-    case "team":
-      return team;
-    case "agent":
-      return [
-        ["Analysis", "Identify requirements, assumptions and constraints."],
-        [
-          "Planning",
-          "Decompose the request into ordered subtasks with acceptance criteria.",
-        ],
-        [
-          "Execution",
-          "Work through each planned subtask in order using text and reasoning only.",
-        ],
-        [
-          "Verification",
-          "Check the draft against the criteria. Identify errors and uncertainties.",
-        ],
-        [
-          "Result",
-          "Provide a final Markdown report with Summary, Deliverables, Verification and Limitations.",
-        ],
-      ];
-    case "workflow":
-      if (!input.approved || !input.steps.length)
-        throw Error("Approval required");
-      return input.steps.map((step, i) => ["Step " + (i + 1), step] as const);
+  if (input.kind === "assistant") {
+    return [["Assistant", "Answer the request clearly and concisely."]];
   }
+  return [
+    ["Analysis", "Identify requirements, assumptions, and constraints."],
+    ["Planning", "Break the request into ordered subtasks with clear criteria."],
+    [
+      "Processing",
+      "Work through each planned subtask sequentially using reasoning and text only.",
+    ],
+    [
+      "Verification",
+      "Review the draft against all criteria and flag any gaps or uncertainties.",
+    ],
+    [
+      "Result",
+      "Deliver a clear final Markdown report with Summary, Plan/Deliverables, Verification, and Limitations.",
+    ],
+  ];
 }
+
 export async function execute(
   input: Job,
   history: Turn[],
@@ -185,14 +150,14 @@ export async function execute(
   internalPlan?: ReturnType<typeof routeInternalCapabilities>,
   toolStatus?: VerifiedToolStatus,
 ) {
-  // Free inference is intended for interactive, everyday assistance rather than heavy
-  // coding-agent loops. Produce a useful plan and response in one bounded turn.
+  // Keep Agent mode fast and within free-tier Workers AI quotas by completing
+  // sequential plan + task processing + verification in one bounded turn.
   const plan =
     (boundedFreeTurn || input.automatic) && input.kind === "agent"
       ? ([
           [
             "Plan and response",
-            "Identify the goal, outline actionable steps, answer or draft the requested deliverable, and state what still requires human action. Use text only. Do not claim external execution.",
+            "Analyze the goal, outline sequential steps, process the task thoroughly, verify completeness, and present the final report directly in chat. Text only — never claim external code execution.",
           ],
         ] as const)
       : stages(input);
@@ -215,16 +180,9 @@ export async function execute(
         tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
         browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
         supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
-        codeGraphAvailable: true,
-        selfHealAvailable: true,
-        ideAvailable: true,
-        activeProjectName: input.clientContext?.projectName ?? null,
-        activeProjectFileCount: input.clientContext?.projectFileCount ?? 0,
-        ideViewOpen: input.clientContext?.ideViewOpen,
       },
       skillContext,
       structured: input.structured && last,
-      textOnlyTurn: true,
     });
     const messages: Turn[] = [
       { role: "system", content: system },

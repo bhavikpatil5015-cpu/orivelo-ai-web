@@ -4,7 +4,6 @@ import Link from "next/link";
 import {
   MessageSquare,
   Bot,
-  Code2,
   Settings,
   User,
 } from "lucide-react";
@@ -12,12 +11,9 @@ import type { View } from "@/lib/workspace";
 import { OriveloLogo } from "@/components/orivelo-logo";
 import { BRAND } from "@/lib/brand";
 
-// Essential navigation only. Research, Dev Team, Skills, and Automations
-// operate as internal capabilities inside Assistant and Agent.
 const primaryItems: [View, string, typeof MessageSquare][] = [
   ["assistant", BRAND.products.chat, MessageSquare],
   ["agent", BRAND.products.agent, Bot],
-  ["studio", BRAND.products.studio, Code2],
 ];
 
 export function NavRail({

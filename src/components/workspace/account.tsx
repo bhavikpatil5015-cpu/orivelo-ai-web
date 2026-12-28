@@ -5,7 +5,6 @@ import {
   Activity,
   BrainCircuit,
   ChevronLeft,
-  Code2,
   Download,
   Eye,
   FileCode2,
@@ -16,7 +15,6 @@ import {
   LogOut,
   Moon,
   Palette,
-  Plug,
   RefreshCw,
   Search,
   Shield,
@@ -27,14 +25,12 @@ import {
 } from "lucide-react";
 import { api } from "@/lib/cloud";
 import { Button } from "@/components/ui/button";
-import { loadProjects } from "@/lib/dev-workspace";
 import { History, Pages } from "./projects";
 import { IntelligenceSection } from "./settings/intelligence-section";
 import { AboutSection } from "./settings/about-section";
 import { ProfileSection } from "./settings/profile-section";
 import { DiagnosticsSection } from "./settings/diagnostics-section";
 import { UsageSection } from "./settings/usage-section";
-import { IntegrationsSection } from "./settings/integrations-section";
 import { DataControlsSection } from "./settings/data-controls-section";
 import type { OriveloState, Update } from "@/lib/workspace";
 
@@ -116,10 +112,8 @@ type Category =
   | "general"
   | "appearance"
   | "intelligence"
-  | "integrations"
   | "usage"
   | "diagnostics"
-  | "development"
   | "data-controls"
   | "privacy"
   | "security"
@@ -130,10 +124,8 @@ const categories: { id: Category; label: string; icon: typeof User }[] = [
   { id: "general", label: "General", icon: Sliders },
   { id: "appearance", label: "Appearance", icon: Palette },
   { id: "intelligence", label: "Intelligence", icon: BrainCircuit },
-  { id: "integrations", label: "Integrations", icon: Plug },
   { id: "usage", label: "Usage", icon: Activity },
   { id: "diagnostics", label: "Diagnostics", icon: Activity },
-  { id: "development", label: "Development", icon: Code2 },
   { id: "data-controls", label: "Data Controls", icon: Trash2 },
   { id: "privacy", label: "Data & Privacy", icon: Shield },
   { id: "security", label: "Security", icon: Lock },
@@ -192,11 +184,6 @@ export function Settings({
   const [error, setError] = useState("");
   const filesRevision = useSignal(user, "files");
   const [usage, setUsage] = useState("Loading usage…");
-
-  const localProjects = useMemo(() => {
-    if (typeof window === "undefined") return [];
-    return loadProjects(`forge:dev-projects:${user}`);
-  }, [user]);
 
   useEffect(() => {
     let live = true;
@@ -456,8 +443,6 @@ export function Settings({
           </div>
         )}
 
-        {category === "integrations" && <IntegrationsSection userId={user} />}
-
         {category === "usage" && <UsageSection usage={usage} userId={user} />}
 
         {category === "data-controls" && (
@@ -504,45 +489,6 @@ export function Settings({
               update((s) => ({ ...s, shareContext }))
             }
           />
-        )}
-
-        {category === "development" && (
-          <div className="card task-panel">
-            <h3>Development</h3>
-            <p className="muted">
-              IDE editor, local storage, and checkpoint defaults.
-            </p>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <strong>Local IDE projects</strong>
-                <span>
-                  {localProjects.length} project{localProjects.length === 1 ? "" : "s"} currently stored in this browser.
-                </span>
-              </div>
-              <span className="pill">Browser-local</span>
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <strong>Editor &amp; auto-save</strong>
-                <span>Monaco Editor with syntax highlighting, TypeScript/JavaScript intelligence, diagnostics, split view, command palette, and automatic local persistence.</span>
-              </div>
-              <span className="pill pill-success">Enabled</span>
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <strong>Checkpoints &amp; rollback</strong>
-                <span>Retains up to 20 snapshots per project locally with automatic safety checkpoint before restore.</span>
-              </div>
-              <span className="pill pill-success">Enabled</span>
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <strong>ZIP import &amp; export</strong>
-                <span>Validated local archive import and client-side ZIP export with traversal protection.</span>
-              </div>
-              <span className="pill pill-success">Enabled</span>
-            </div>
-          </div>
         )}
 
         {category === "privacy" && (

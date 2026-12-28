@@ -5,7 +5,7 @@ import { LAST_UPDATED } from "@/lib/site-content";
 
 export const metadata: Metadata = {
   title: "Cookie Policy",
-  description: `How ${BRAND.name} uses essential authentication cookies and browser-local storage with zero advertising trackers.`,
+  description: `How ${BRAND.name} uses essential authentication cookies and minimal browser storage.`,
 };
 
 export default function CookiesPage() {
@@ -13,7 +13,7 @@ export default function CookiesPage() {
     <MarketingPageShell
       eyebrow="LEGAL · COOKIES"
       title="Cookie Policy"
-      lead="Orivelo AI uses strictly functional storage required for sign-in sessions and local workspace state — zero ad trackers or cross-site marketing cookies."
+      lead="Orivelo AI uses strictly functional storage required for sign-in sessions and offline resilience — zero ad trackers or cross-site marketing cookies."
       updatedAt={LAST_UPDATED}
       showCta={false}
     >
@@ -28,17 +28,15 @@ export default function CookiesPage() {
         </section>
 
         <section>
-          <h2>2. Browser-Local Storage</h2>
+          <h2>2. Minimal Browser-Local Storage</h2>
           <p>
-            To keep the workspace fast, offline-resilient, and responsive, Orivelo
-            uses browser storage (<code>localStorage</code>, IndexedDB, and OPFS
-            where supported) for:
+            To keep chat fast and offline-resilient, Orivelo uses{" "}
+            <code>localStorage</code> and <code>sessionStorage</code> for:
           </p>
           <ul>
-            <li>IDE projects, file drafts, open tabs, cursor state, and checkpoints</li>
-            <li>Model selection preferences (scoped per user ID)</li>
-            <li>Active session restoration metadata and theme settings</li>
-            <li>Explicit “Open in IDE” handoff targets</li>
+            <li>Active mode and conversation restoration metadata</li>
+            <li>Temporary offline edit snapshots until cloud sync reconnects</li>
+            <li>Deletion tombstones so deleted threads do not reappear on sync</li>
           </ul>
         </section>
 
@@ -54,8 +52,7 @@ export default function CookiesPage() {
           <h2>4. Managing Storage</h2>
           <p>
             You can clear browser storage and cookies anytime via your browser
-            settings. Remember to export any local-only IDE projects as a ZIP
-            archive before clearing site data.
+            settings or use Settings → Data Controls inside the app.
           </p>
         </section>
       </div>

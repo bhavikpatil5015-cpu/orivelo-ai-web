@@ -5,7 +5,7 @@ import { LAST_UPDATED } from "@/lib/site-content";
 
 export const metadata: Metadata = {
   title: "Privacy Policy",
-  description: `How ${BRAND.name} handles account data, AI inference requests, browser-local IDE storage, cloud runtimes, and retention.`,
+  description: `How ${BRAND.name} handles account data, AI inference requests, web search, and retention.`,
 };
 
 export default function PrivacyPage() {
@@ -26,20 +26,14 @@ export default function PrivacyPage() {
               user ID, and session tokens managed through Supabase Auth.
             </li>
             <li>
-              <strong>Workspace data:</strong> Conversations, tasks, preferences,
-              saved artifacts, and uploaded private attachments stored in Supabase
+              <strong>Workspace data:</strong> Conversations, preferences, agent
+              run reports, and uploaded private attachments stored in Supabase
               PostgreSQL/Storage scoped to your user ID via Row-Level Security (RLS).
             </li>
             <li>
-              <strong>Browser-local IDE projects:</strong> Multi-file projects,
-              drafts, checkpoints, and editor preferences are stored locally in your
-              browser (<code>localStorage</code>, IndexedDB, or OPFS when supported)
-              by default.
-            </li>
-            <li>
               <strong>Operational telemetry:</strong> Aggregated route model
-              success/latency counters (no raw prompts, source code, or personal
-              identifiers are stored in route telemetry).
+              success/latency counters (no raw prompts or personal identifiers are
+              stored in route telemetry).
             </li>
           </ul>
         </section>
@@ -48,7 +42,9 @@ export default function PrivacyPage() {
           <h2>2. AI Inference &amp; Third-Party Services</h2>
           <ul>
             <li>
-              <strong>Cloudflare Workers AI:</strong> Prompts and bounded conversation context are processed by Qwen via the server-side AI binding. Raw account identifiers are not explicitly sent as inference metadata.
+              <strong>Cloudflare Workers AI:</strong> Prompts and bounded
+              conversation context are processed by Qwen 3.8 27B via the
+              server-side AI binding.
             </li>
             <li>
               <strong>Tavily / Browser Run (when configured):</strong> Only explicit
@@ -64,38 +60,20 @@ export default function PrivacyPage() {
         </section>
 
         <section>
-          <h2>3. Browser-Native Linux &amp; Optional Cloud Execution</h2>
-          <ul>
-            <li>
-              <strong>Orivelo Linux Engine (local):</strong> Runs inside your
-              browser using v86 WebAssembly and an offline Buildroot kernel. Opt-in
-              Alpine x86 userspace and signed APK packages are fetched only on
-              explicit command through our authenticated, allowlisted HTTPS relay
-              with no cookies, account headers, or server secrets forwarded upstream.
-            </li>
-          </ul>
-        </section>
-
-        <section>
-          <h2>4. Retention, Export &amp; Deletion</h2>
+          <h2>3. Retention, Export &amp; Deletion</h2>
           <p>
             Cloud workspace data persists until you delete individual
-            conversations, projects, or your entire account inside Settings.
-            Browser-local IDE projects and Linux workspace snapshots remain on your
-            device until deleted in the IDE or by clearing browser site data. See
-            our Data Retention &amp; Deletion Policy for details.
+            conversations, clear agent reports, or delete your entire account
+            inside Settings. See our Data Retention &amp; Deletion Policy for
+            details.
           </p>
         </section>
 
         <section>
-          <h2>5. Regional Privacy &amp; What We Do Not Do</h2>
+          <h2>4. What We Do Not Do</h2>
           <p>
             Orivelo AI does not sell personal data, run third-party advertising
             trackers, or silently route prompts to unauthorized AI providers.
-            Applicability of India&apos;s Digital Personal Data Protection (DPDP)
-            Act, 2023, EU/UK GDPR, grievance officer contacts, and formal DPA
-            documentation are flagged as <em>pending legal review</em> prior to
-            commercial launch.
           </p>
         </section>
       </div>

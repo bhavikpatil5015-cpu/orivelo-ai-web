@@ -5,15 +5,15 @@ import { ECOSYSTEM_MODULES } from "@/lib/site-content";
 export const metadata: Metadata = {
   title: "Features",
   description:
-    "Explore Orivelo Chat, Agent, IDE, Route Engine, Local Execution, CodeGraph, Research Engine, Self-Healing, and Intelligent Automation.",
+    "Explore Orivelo AI's Assistant mode, Agent mode, web search, Qwen 3.8 27B inference, cloud sync, and security controls.",
 };
 
 export default function FeaturesPage() {
   return (
     <MarketingPageShell
       eyebrow="FEATURES & CAPABILITIES"
-      title="Nine systems working as one."
-      lead="Every module clearly distinguishes what is available today, what depends on server-side configuration, and what is upcoming."
+      title="Everything you need. Nothing you don’t."
+      lead="A lightweight online AI platform built around Assistant and Agent modes with transparent capabilities."
     >
       <div className="orv-eco-grid" style={{ marginTop: 0 }}>
         {ECOSYSTEM_MODULES.map((mod) => (

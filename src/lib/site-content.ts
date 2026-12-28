@@ -1,9 +1,8 @@
 /**
  * Orivelo AI — Centralized Product, Documentation, FAQ & Legal Metadata
  *
- * Keeps all marketing pages, footer links, sitemap entries, and legal
- * disclosures consistent and strictly grounded in actual repository capabilities.
- * Zero invented certifications, addresses, or unavailable feature claims.
+ * Strictly grounded in actual repository capabilities:
+ * Assistant mode, Agent mode (text-only), Qwen Workers AI, web search, and Supabase sync.
  */
 
 import { BRAND } from "./brand";
@@ -22,129 +21,87 @@ export interface EcosystemModule {
 
 export const ECOSYSTEM_MODULES: EcosystemModule[] = [
   {
-    id: "chat",
-    name: "Orivelo Chat",
-    category: "Intelligent AI Assistant",
+    id: "assistant",
+    name: "Assistant",
+    category: "Online AI Chat & Reasoning",
     status: "available",
     statusLabel: "Available",
     summary:
-      "Fast, streaming conversational workspace with dynamic date/time/timezone awareness and natural Hindi, Hinglish, Gujarati, and English understanding.",
+      "Fast, streaming conversational AI for reasoning, writing, analysis, research synthesis, and everyday assistance.",
     highlights: [
-      "Adaptive word-by-word streaming markdown",
-      "Dynamic temporal & active project context",
-      "Optional handoff to Agent or IDE",
+      "Live streaming Markdown responses",
+      "Dynamic date, time, and timezone context",
+      "Natural English, Hindi, Hinglish, and Gujarati support",
     ],
   },
   {
     id: "agent",
-    name: "Orivelo Agent",
-    category: "Autonomous Execution",
+    name: "Agent",
+    category: "Sequential Planning & Research",
     status: "available",
     statusLabel: "Available",
     summary:
-      "Sequential execution pipeline (Analyze → Plan → Research → Build → Execute → Test → Fix → Verify → Preview) with approval guards and checkpoints.",
+      "Structured multi-step agent mode that plans, researches, processes tasks sequentially, verifies results, and delivers final reports directly in chat.",
     highlights: [
-      "Inline timeline, diffs, logs & live preview",
-      "Destructive command approval checks",
-      "Safety snapshots and rollback support",
-    ],
-  },
-  {
-    id: "ide",
-    name: "Orivelo IDE",
-    category: "Integrated Development Environment",
-    status: "available",
-    statusLabel: "Available",
-    summary:
-      "Monochrome VS Code–style web IDE powered by Monaco Editor, xterm.js terminal, multi-tab workspace, search & replace, and browser-local QuickJS.",
-    highlights: [
-      "Bidirectional Chat ↔ IDE file sync",
-      "Unsaved-edit protection & checkpoints",
-      "Command Palette, split view & mobile layout",
-    ],
-  },
-  {
-    id: "route",
-    name: "Orivelo Route Engine",
-    category: "Intelligent Tool Orchestration",
-    status: "available",
-    statusLabel: "Available",
-    summary:
-      "Deterministic, zero-inference-overhead routing engine that classifies prompt intent, complexity, and language to select the right pipeline and Qwen model.",
-    highlights: [
-      "13 task categories & typo resilience",
-      "Adaptive fallback & circuit breakers",
-      "Strictly free-only model enforcement",
-    ],
-  },
-  {
-    id: "local-runtime",
-    name: "Local Execution",
-    category: "Browser-Local Runtime",
-    status: "available",
-    statusLabel: "Available",
-    summary:
-      "Fast, zero-backend script execution via QuickJS WebAssembly inside Orivelo IDE with live static preview and zero external runtime cost.",
-    highlights: [
-      "Sandboxed QuickJS WebAssembly runner",
-      "No remote containers or API keys required",
-      "Instant HTML/CSS/JS live preview in IDE",
-    ],
-  },
-  {
-    id: "codegraph",
-    name: "CodeGraph",
-    category: "Codebase Intelligence",
-    status: "available",
-    statusLabel: "Available",
-    summary:
-      "Tree-sitter-powered dependency and symbol indexing that ranks relevant files within strict token budgets before planning or editing.",
-    highlights: [
-      "TS/JS, Python, HTML, CSS & JSON parsing",
-      "Focused context packs to cut token waste",
-      "Excludes secrets & binary assets automatically",
+      "No code execution, terminal, or sandbox overhead",
+      "Clear stage-by-stage progress inside the conversation",
+      "Bounded text-only outputs with honest limitation reporting",
     ],
   },
   {
     id: "research",
-    name: "Research Engine",
-    category: "Web Search & Inspection",
+    name: "Web Research",
+    category: "Search & Source Citations",
     status: "configured",
     statusLabel: "Server-Configured",
     summary:
-      "Read-only web search via Tavily and optional approved-domain Browser Run for grounded citations without exposing credentials.",
+      "Read-only online web search via Tavily and optional approved-domain page inspection for grounded citations without exposing credentials.",
     highlights: [
-      "Strict URL allowlist & read-only guardrails",
+      "Strict URL allowlist and read-only guardrails",
       "Explicit unavailable status when keys are unset",
-      "Cited Markdown summaries & comparisons",
+      "Cited Markdown summaries and comparisons",
     ],
   },
   {
-    id: "self-heal",
-    name: "Self-Healing Engine",
-    category: "Bounded Error Recovery",
+    id: "route",
+    name: "Qwen Inference",
+    category: "Cloudflare Workers AI",
     status: "available",
     statusLabel: "Available",
     summary:
-      "Classifies build, test, syntax, type, and asset errors with failure fingerprinting to apply targeted fixes and stop infinite retry loops.",
+      "Powered solely by Qwen 3.8 27B through Cloudflare Workers AI with free-tier quota enforcement and zero third-party model fallbacks.",
     highlights: [
-      "Repeated-error loop detection",
-      "Distinguishes runtime-verified vs static checks",
-      "Rollback checkpoints before risky repairs",
+      "Account-wide daily neuron ceiling enforced fail-closed",
+      "Adaptive output budgets tailored to task complexity",
+      "No external provider keys exposed to the browser",
     ],
   },
   {
-    id: "automation",
-    name: "Intelligent Automation",
-    category: "Connected Workflows",
-    status: "upcoming",
-    statusLabel: "In Progress",
+    id: "sync",
+    name: "Cloud Persistence",
+    category: "Supabase Auth & Sync",
+    status: "available",
+    statusLabel: "Available",
     summary:
-      "Persistent multi-step workflows, reconnection recovery, and expanded runtime adapters built on the unified Orivelo runtime controller.",
+      "User accounts, conversation history, preferences, and private TXT/MD/CSV attachments protected by per-user Row-Level Security.",
     highlights: [
-      "Session replay & monotonic SSE deduplication",
-      "Planned Cloudflare Linux runtime adapter",
-      "Scheduled & background workspace jobs (upcoming)",
+      "Email/password and Google OAuth sign-in",
+      "Offline snapshot recovery and deletion tombstones",
+      "Export and account deletion controls in Settings",
+    ],
+  },
+  {
+    id: "security",
+    name: "Security & Controls",
+    category: "Privacy & Guardrails",
+    status: "available",
+    statusLabel: "Available",
+    summary:
+      "Minimal attack surface with strict security headers, server-side quota checks, prompt-injection framing, and sanitized error handling.",
+    highlights: [
+      "Attachments and web sources treated as untrusted data",
+      "Per-user request, upload, and search quotas",
+      "Clear separation between chat cleanup and quota records",
     ],
   },
 ];
@@ -204,83 +161,65 @@ export const FOOTER_COLUMNS = [
 
 export const ROADMAP_PHASES = [
   {
-    phase: "Phase 1 – 4",
+    phase: "Core",
     status: "available" as CapabilityStatus,
-    label: "Completed",
-    title: "Core Workspace, Auth & CodeGraph Foundation",
+    label: "Live",
+    title: "Fast, Minimal Assistant & Agent Platform",
     items: [
-      "Supabase Auth with Row-Level Security & account-isolated cloud sync",
-      "Streaming Markdown chat, attachments, drafts & mobile-responsive shell",
-      "CodeGraph tree-sitter indexing, Cortex static checks & QuickJS local runner",
-      "Qwen model registry with deterministic free-only routing",
+      "Assistant mode with live streaming Markdown and reasoning",
+      "Agent mode with sequential planning, research, and task reports in chat",
+      "Qwen 3.8 27B inference via Cloudflare Workers AI with free-only safeguards",
+      "Supabase Auth, RLS-isolated conversation history, and private file attachments",
     ],
   },
   {
-    phase: "Phase 5",
-    status: "available" as CapabilityStatus,
-    label: "Completed",
-    title: "Orivelo Route Engine & Unified Runtime",
+    phase: "Research",
+    status: "configured" as CapabilityStatus,
+    label: "Configured",
+    title: "Grounded Web Search & Citations",
     items: [
-      "Zero-overhead prompt classifier across 13 categories & Indic languages",
-      "Monotonic SSE event streaming, deduplication & crash recovery checkpoints",
-      "Self-Healing Engine with error fingerprinting and bounded retries",
-      "Cross-tab session consistency and mobile suspension recovery",
-    ],
-  },
-  {
-    phase: "Phase 6",
-    status: "available" as CapabilityStatus,
-    label: "Completed",
-    title: "Web IDE, System Awareness & Optimization",
-    items: [
-      "VS Code–style Orivelo IDE powered by Monaco Editor & QuickJS local runner",
-      "Lightweight local-first architecture with zero external cloud runtime overhead",
-      "Chat ↔ IDE file sync with unsaved-edit protection & checkpoints",
-      "Unified dynamic date/time/timezone, multilingual & live status awareness",
+      "Read-only Tavily web search with rate limits and caching",
+      "Optional approved-domain page inspection for documentation queries",
+      "Citation deduplication and source authority scoring",
     ],
   },
   {
     phase: "Next",
     status: "upcoming" as CapabilityStatus,
-    label: "Upcoming",
-    title: "Persistent Automation & Collaboration",
+    label: "Planned",
+    title: "Quality, Speed & Reliability Improvements",
     items: [
-      "Scheduled background workflows with explicit user approval gates",
-      "Richer collaborative project sharing & review workflows",
-      "Expanded automated browser E2E checks across deployed previews",
-      "Further streaming & mobile rendering performance optimizations",
+      "Lower streaming latency and mobile responsiveness refinements",
+      "Expanded research synthesis and multi-turn memory compaction",
+      "Continued security hardening and accessibility polish",
     ],
   },
 ];
 
 export const FAQ_ITEMS = [
   {
-    q: "What works right now in Orivelo AI?",
-    a: "Orivelo Chat (streaming AI assistant), Orivelo Agent (sequential autonomous workflow), Orivelo IDE (Monaco Editor, xterm.js terminal, search, diffs, checkpoints, ZIP import/export, QuickJS local runner), Orivelo Route Engine, CodeGraph, Self-Healing Engine, and Supabase-backed persistence.",
+    q: "What modes does Orivelo AI offer?",
+    a: "Orivelo AI has two focused online modes: Assistant for fast chat, reasoning, writing, and web search, and Agent for sequential planning, research synthesis, and structured task reports directly inside chat.",
   },
   {
-    q: "How does code execution work?",
-    a: "Orivelo AI runs supported JavaScript scripts locally inside your browser using the sandboxed QuickJS WebAssembly runner, paired with live HTML/CSS/JS preview inside Orivelo IDE. Remote cloud Linux execution is not enabled in this build.",
+    q: "Does Orivelo AI include an IDE, terminal, or code execution?",
+    a: "No. Orivelo AI is intentionally minimal — there is no IDE, terminal, shell, sandbox, or code execution engine. All AI responses are delivered directly as text and Markdown inside chat.",
   },
   {
     q: "Which AI provider powers Orivelo AI?",
-    a: "Qwen via Cloudflare Workers AI is the sole AI inference provider. Orivelo Route Engine analyzes each request deterministically and routes it to an eligible free-tier Qwen model without silently falling back to paid providers or third-party AI vendors.",
+    a: "Qwen 3.8 27B via Cloudflare Workers AI is the sole AI inference provider, with strict free-tier quota safeguards and no fallback to paid providers or third-party AI vendors.",
   },
   {
     q: "Does Orivelo AI understand Hindi, Hinglish, and Gujarati?",
-    a: "Yes. Prompt routing and system context detect English, Hindi (Devanagari), Hinglish (Roman Hindi), and Gujarati — including short messages and common spelling mistakes — and instruct the model to reply naturally and concisely in your preferred language.",
+    a: "Yes. System context detects English, Hindi (Devanagari), Hinglish (Roman Hindi), and Gujarati and instructs the model to reply naturally and concisely in your language.",
   },
   {
-    q: "Do I have to leave Chat to use the IDE?",
-    a: "No. Agent activity, file changes, terminal logs, build/test reports, and live previews appear directly inside Chat. An optional “Open in IDE” button lets you jump directly into the exact project and file whenever you want.",
+    q: "How does web search work?",
+    a: "When TAVILY_API_KEY is configured on the server, research queries run read-only web search and return cited Markdown excerpts. Queries containing credentials or sensitive terms are rejected before leaving the server.",
   },
   {
     q: "Where is my data stored and how can I delete it?",
-    a: "Conversations, preferences, and private attachments are stored in Supabase scoped by per-user Row-Level Security (RLS). IDE projects stay browser-local by default with optional checkpoints and cloud sync. You can export or delete your account from Settings.",
-  },
-  {
-    q: "How do you protect against destructive actions?",
-    a: "Potentially destructive shell commands (such as rm -rf, git reset --hard, git push --force, DROP TABLE, or sudo) and file deletions require explicit user approval before execution. Safety checkpoints protect rollbacks and unsaved IDE edits are never overwritten automatically.",
+    a: "Conversations, preferences, and private TXT/MD/CSV attachments are stored in Supabase scoped by per-user Row-Level Security (RLS). You can export data, clear conversations, or delete your account from Settings.",
   },
   {
     q: "Are there any compliance certifications like SOC 2 or ISO 27001?",
@@ -292,35 +231,25 @@ export const DOCS_SECTIONS = [
   {
     id: "quickstart",
     title: "Quickstart",
-    body: "Sign in or create an account via /auth, then open /workspace. Start in Chat for everyday questions, or describe a software task (e.g., “Build a React todo app” or “Website bana do”) to trigger sequential autonomous execution.",
+    body: "Sign in or create an account via /auth, then open /workspace. Use Assistant for direct questions, reasoning, and web search, or switch to Agent for sequential planning and structured task reports.",
     code: `# Local development (pnpm)\npnpm install\npnpm dev        # Next.js webpack dev server\npnpm typecheck  # TypeScript check\npnpm lint       # ESLint check\npnpm test       # Automated unit & integration tests\npnpm build      # Production webpack build`,
   },
   {
-    id: "chat-agent",
-    title: "Chat, Agent & Route Engine",
-    body: "Every request passes through the deterministic Orivelo Route Engine with zero extra inference overhead. Short factual questions stay on the fast Assistant pipeline; coding, debugging, and project tasks activate the sequential Agent lifecycle (Analyze → Plan → Research → Build → Execute → Test → Fix → Verify → Preview).",
-  },
-  {
-    id: "ide",
-    title: "Orivelo IDE",
-    body: "Open the IDE from the navigation rail or click “Open in IDE” on any Chat artifact card. The IDE combines Monaco Editor, xterm.js, a QuickJS local WebAssembly runner, workspace-wide search & replace, checkpoints, line-level diffs, and optional live preview — all in a monochrome, mobile-responsive shell.",
-  },
-  {
-    id: "local-runtime",
-    title: "Local Execution",
-    body: "Orivelo IDE includes a sandboxed QuickJS WebAssembly runner and live HTML/CSS/JS preview directly in your browser. Remote cloud shell execution is disabled, keeping the workspace fast, lightweight, and free of external runtime dependencies.",
+    id: "modes",
+    title: "Assistant & Agent Modes",
+    body: "Assistant handles everyday chat, writing, analysis, and quick research in one fast streaming turn. Agent runs structured planning and task processing (analysis, ordered steps, verification, and limitations) and returns everything directly inside chat with zero code execution.",
   },
   {
     id: "research",
-    title: "Research Engine",
+    title: "Web Research",
     body: "Web search uses Tavily (when TAVILY_API_KEY is configured) and optional read-only Browser Run (when ORIVELO_BROWSER_FREE=1). Queries containing sensitive keywords, credentials, or non-allowlisted URLs are rejected before leaving the server.",
   },
   {
     id: "security-model",
-    title: "Security & Approvals",
-    body: "All user data in Supabase is isolated via RLS. Destructive runtime commands require explicit user confirmation. Tool outputs, attachments, and history are framed as untrusted data and redacted for common secret patterns before logging.",
+    title: "Security & Data Controls",
+    body: "All user data in Supabase is isolated via RLS. Attachments, history, and web excerpts are treated as untrusted data. Clearing conversations never resets AI provider usage quotas.",
   },
 ];
 
-export const LAST_UPDATED = "December 26, 2026";
+export const LAST_UPDATED = "December 28, 2026";
 export const BRAND_PRODUCTION_URL = BRAND.productionUrl;

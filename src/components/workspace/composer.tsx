@@ -38,7 +38,6 @@ export function Composer({
   chat: Chat;
   view: Mode;
   onModeChange?: (mode: Mode) => void;
-  onOpenStudio?: () => void;
 }) {
   const {
     draft: { text: draft, files },

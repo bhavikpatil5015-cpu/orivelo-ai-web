@@ -61,27 +61,14 @@ function input(kind, extra = {}) {
   });
 }
 for (const [kind, names] of [
-  ["agent", ["Analysis", "Planning", "Execution", "Verification", "Result"]],
-  [
-    "team",
-    [
-      "Team Leader",
-      "Architect",
-      "UI/UX Designer",
-      "Developer",
-      "Tester",
-      "Debugger",
-      "Code Reviewer",
-      "Team Leader · Report",
-    ],
-  ],
+  ["agent", ["Analysis", "Planning", "Processing", "Verification", "Result"]],
 ]) {
   test(
     "mocked sequential " + kind + " context, role order and verification",
     async () => {
       const labels = [];
       const result = await execute(
-        input(kind, { approved: true }),
+        input(kind, { conversation: "conv-1", promptId: "p-1" }),
         [],
         ["untrusted"],
         "",
@@ -100,23 +87,12 @@ for (const [kind, names] of [
     },
   );
 }
-test("workflows need approval and stop before the next step", async () => {
+test("agent stops before the next step when aborted", async () => {
   const c = new AbortController(),
     seen = [];
   await assert.rejects(
     execute(
-      input("workflow", { steps: ["a"] }),
-      [],
-      [],
-      "",
-      c.signal,
-      async () => "",
-    ),
-    /Approval/,
-  );
-  await assert.rejects(
-    execute(
-      input("workflow", { approved: true, steps: ["a", "b"] }),
+      input("agent", { conversation: "conv-1", promptId: "p-1" }),
       [],
       [],
       "",

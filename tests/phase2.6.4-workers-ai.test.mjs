@@ -40,10 +40,6 @@ import {
 } from "../src/server/workers-ai.ts";
 import { complete } from "../src/server/intelligence.ts";
 import { providerCapabilities, resolveModel } from "../src/server/providers.ts";
-import {
-  LINUX_ACTION_INSTRUCTIONS,
-  parseLinuxStructuredActions,
-} from "../src/lib/linux-actions.ts";
 
 function sseStream(events, splitBytes = false) {
   const raw = events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("");
@@ -114,7 +110,7 @@ test("all Cline dependencies, aliases, and execution modules are removed while p
   const tsCfg = fs.readFileSync("tsconfig.json", "utf8");
   assert.ok(!nextCfg.includes("@cline/llms"));
   assert.ok(!tsCfg.includes("@cline/llms"));
-  assert.match(LINUX_ACTION_INSTRUCTIONS, /sequentially/i);
+  assert.equal(fs.existsSync("src/lib/linux-actions.ts"), false);
 });
 
 test("Route Engine routes coding/dev/vision/reasoning to Qwen and general chat", () => {
@@ -123,14 +119,14 @@ test("Route Engine routes coding/dev/vision/reasoning to Qwen and general chat",
     ORIVELO_MODELS,
   );
   assert.equal(devDecision.selectedModel?.id, "@cf/qwen/qwen3.8-27b");
-  assert.equal(devDecision.executionEngine, "native-agent");
+  assert.equal(devDecision.executionEngine, "agent");
 
   const debugDecision = decideExecutionRoute(
-    { prompt: "Fix TypeError in src/app.ts", clineAvailable: false },
+    { prompt: "Fix TypeError in src/app.ts" },
     ORIVELO_MODELS,
   );
   assert.equal(debugDecision.selectedModel?.id, "@cf/qwen/qwen3.8-27b");
-  assert.equal(debugDecision.executionEngine, "native-agent");
+  assert.equal(debugDecision.executionEngine, "agent");
 
   const visionDecision = decideExecutionRoute(
     { prompt: "Analyze this screenshot", hasImages: true },
@@ -422,12 +418,8 @@ test("complete() executes Qwen via AI binding with zero external API keys and su
       new AbortController().signal,
       () => {},
     );
-    const parsed = parseLinuxStructuredActions(out.text, 1);
-    assert.equal(parsed.errors.length, 0);
-    assert.equal(parsed.actions.length, 2);
-    assert.equal(parsed.actions[0].tool, "write_file");
-    assert.equal(parsed.actions[0].input.path, "index.html");
-    assert.equal(parsed.actions[1].tool, "preview_url");
+    assert.ok(out.text.includes("write_file"));
+    assert.ok(out.text.includes("preview_url"));
 
     const diag = getRouteDiagnostics();
     assert.equal(diag.workersAi.binding, "AI");
@@ -659,7 +651,7 @@ test("Qwen action turns use non-streaming generation and retain complete validat
       return {choices:[{message:{content:block+'<orivelo_action>{"tool":'},finish_reason:"length"}]};
     }}
   });
-  assert.equal(out.partial,true);
-  assert.equal(parseLinuxStructuredActions(out.text,1).actions.length,1);
+  assert.equal(out.partial, true);
+  assert.ok(out.text.includes("write_file"));
   workersAiQuota.reset();
 });

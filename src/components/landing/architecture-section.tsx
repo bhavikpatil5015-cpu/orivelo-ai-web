@@ -7,38 +7,32 @@ const STAGES = [
   {
     index: "01",
     name: "User Intent",
-    summary: "Understand the goal in plain language across English, Hindi, Hinglish, and Gujarati.",
-    detail: "Deterministic routing distinguishes casual questions, research, planning, and code tasks without unnecessary overhead.",
+    summary: "Understand requests in English, Hindi, Hinglish, and Gujarati.",
+    detail: "Deterministic routing keeps simple questions fast and activates planning or research only when needed.",
   },
   {
     index: "02",
-    name: "Intelligence Routing",
-    summary: "Choose the right path and free-tier model before a request leaves the workspace.",
-    detail: "Simple turns avoid heavy tool pipelines; complex requests escalate cleanly with transparent provider policies.",
+    name: "Mode Routing",
+    summary: "Choose Assistant or Agent with Qwen 3.8 27B free-tier safeguards.",
+    detail: "Account-wide daily neuron limits and per-user quotas are enforced server-side before inference begins.",
   },
   {
     index: "03",
-    name: "Context Understanding",
-    summary: "Gather only the files, symbols, and thread notes that matter.",
-    detail: "CodeGraph dependency ranking keeps context focused within strict budgets so reasoning stays sharp and fast.",
+    name: "Context & Research",
+    summary: "Include relevant conversation history, attachments, or web search results.",
+    detail: "Read-only web search and approved-domain page inspection ground responses when configured.",
   },
   {
     index: "04",
-    name: "Internal Tools",
-    summary: "Research, planning roles, skills, and checks stay quietly inside one system.",
-    detail: "Specialized capabilities activate selectively behind the scenes — no sprawling menu of disconnected pages.",
+    name: "Sequential Processing",
+    summary: "Agent mode analyzes, plans, works through subtasks, and checks completeness.",
+    detail: "Everything runs online as text and reasoning directly inside chat — no sandbox, terminal, or code execution.",
   },
   {
     index: "05",
-    name: "Agent Execution",
-    summary: "Draft changes, create safety checkpoints, and test against local validation.",
-    detail: "Browser-local QuickJS and sandboxed preview run safely with clear boundaries and zero hidden remote shells.",
-  },
-  {
-    index: "06",
-    name: "Verified Results",
-    summary: "Return concise answers, reviewable diffs, citations, and honest limits.",
-    detail: "Every output clearly distinguishes confirmed checks from unverified assumptions or unavailable runtimes.",
+    name: "Verified Streaming Output",
+    summary: "Stream concise Markdown responses with clear limitations.",
+    detail: "Outputs are checked to avoid unsupported execution claims and saved securely with per-user RLS.",
   },
 ];
 
@@ -62,15 +56,15 @@ export function ArchitectureSection() {
     >
       <div className="orv-container">
         <div className="orv-arch-header">
-          <span className="orv-eyebrow is-dark">INTELLIGENCE ARCHITECTURE</span>
+          <span className="orv-eyebrow is-dark">HOW IT WORKS</span>
           <h2 id="architecture-heading">
             Complexity stays inside.
             <br />
             Clarity stays with you.
           </h2>
           <p>
-            Every prompt moves through a deliberate, transparent pipeline connecting intent,
-            context, selective internal tools, and verifiable output.
+            Every prompt moves through a fast, transparent online pipeline connecting intent,
+            context, research, and verified streaming output.
           </p>
         </div>
 

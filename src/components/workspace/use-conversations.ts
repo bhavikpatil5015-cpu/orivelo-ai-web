@@ -1,20 +1,7 @@
-import { syntaxWarning } from "@/lib/syntax";
 import { DEFAULT_WORKERS_AI_MODEL, type ModelPreference } from "@/lib/models";
 import { makeId } from "@/lib/workspace";
-import { classifyPrompt } from "@/lib/route-engine";
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  cancelRuntimeSession,
-  generateText,
-  upload,
-  type Progress,
-} from "@/lib/orivelo-service";
-import { UnifiedRuntimeController } from "@/lib/engine/unified-runtime";
-import { handleBrowserToolRequest } from "@/lib/sandbox/bridge-client";
-import { getLocalProjectFileSummary } from "@/lib/ide/sync-bridge";
-import { loadProjects } from "@/lib/dev-workspace";
-import { runLinuxChatAgent } from "@/lib/linux-chat-agent";
-import type { ChatArtifact, ExecutionTimelineStep } from "@/lib/artifacts";
+import { generateText, upload, type Progress } from "@/lib/orivelo-service";
 import { AdaptiveStreamBuffer } from "@/lib/stream-buffer";
 import {
   Pending,
@@ -39,7 +26,7 @@ export function useConversations(
 ) {
   const [streams, setStreams] = useState<Record<string, Progress>>({});
   const [structured, setStructured] = useState(false);
-  const [autoMode, setAutoMode] = useState(true);
+  const [autoMode, setAutoMode] = useState(false);
   const assistantModelKey = `forge:${userId}:model:assistant`;
   const agentModelKey = `forge:${userId}:model:agent`;
   const loadPref = (_key: string): ModelPreference => {
@@ -74,7 +61,6 @@ export function useConversations(
   );
   const selectedModel = DEFAULT_WORKERS_AI_MODEL;
   const [pending] = useState(() => new Pending());
-  const runtimeRef = useRef<UnifiedRuntimeController | null>(null);
   const buffersRef = useRef<Map<string, AdaptiveStreamBuffer>>(new Map());
   const streamMetaRef = useRef<Map<string, Progress>>(new Map());
   const activeRunRef = useRef<
@@ -87,20 +73,16 @@ export function useConversations(
   const mounted = useRef(false);
   const key = draftKey(current?.id ?? null, mode);
   const draft = drafts.get(key) ?? { text: "", files: [] };
+
   const flash = useCallback((text: string) => {
     if (!mounted.current) return;
     clearTimeout(timer.current);
     setNotice(text);
     timer.current = setTimeout(() => setNotice(""), 3000);
   }, []);
+
   useEffect(() => {
     mounted.current = true;
-    const controller = new UnifiedRuntimeController({
-      userId,
-      engine: "orivelo",
-    });
-    controller.initialize();
-    runtimeRef.current = controller;
     const buffers = buffersRef.current;
     const streamMeta = streamMetaRef.current;
     const activeRuns = activeRunRef.current;
@@ -125,19 +107,20 @@ export function useConversations(
       streamMeta.clear();
       activeRuns.clear();
       pending.cancelMissing(new Set());
-      controller.dispose();
-      runtimeRef.current = null;
     };
-  }, [pending, userId]);
+  }, [pending]);
+
   useEffect(() => {
     const ids = new Set(conversations.map((c) => c.id));
     pending.cancelMissing(ids);
   }, [conversations, pending]);
+
   function edit(change: Partial<Draft>) {
     setDrafts((previous) =>
       new Map(previous).set(key, { ...draft, ...change }),
     );
   }
+
   const discard = useCallback((id: string) => {
     setDrafts((previous) => {
       const next = new Map(previous);
@@ -145,6 +128,7 @@ export function useConversations(
       return next;
     });
   }, []);
+
   const generate = useCallback(
     async function generate(
       id: string,
@@ -156,20 +140,15 @@ export function useConversations(
       resolvedMode?: Mode,
     ) {
       setBusy((s) => new Set(s).add(id));
-      let finalStage = "Failed";
       let delivered = false;
-      let requestId: string | undefined;
       activeRunRef.current.set(id, { promptId: prompt.id, original });
       const initialMeta: Progress = { stage: "Thinking…", content: "" };
       streamMetaRef.current.set(id, initialMeta);
-      setStreams((old) => ({
-        ...old,
-        [id]: initialMeta,
-      }));
+      setStreams((old) => ({ ...old, [id]: initialMeta }));
+
       const prevBuffer = buffersRef.current.get(id);
       if (prevBuffer) prevBuffer.stop();
       let resolveDrain: (() => void) | null = null;
-      // Render tokens immediately as received with zero artificial typing delay.
       const buffer = new AdaptiveStreamBuffer({
         reducedMotion: true,
         onUpdate: (rendered) => {
@@ -197,13 +176,14 @@ export function useConversations(
           resolveDrain = resolve;
           buffer.complete(finalText);
         });
+
       try {
         const report = (status: Progress) => {
           if (signal.aborted) return;
           const currentMeta = streamMetaRef.current.get(id);
           const nextMeta: Progress = {
             ...status,
-            content: currentMeta?.content ?? "",
+            content: status.content ? (currentMeta?.content ?? "") : "",
           };
           streamMetaRef.current.set(id, nextMeta);
           const metaChanged =
@@ -211,19 +191,20 @@ export function useConversations(
             currentMeta.stage !== nextMeta.stage ||
             currentMeta.site !== nextMeta.site ||
             currentMeta.image !== nextMeta.image ||
-            (currentMeta.steps?.length ?? 0) !== (nextMeta.steps?.length ?? 0) ||
-            (currentMeta.logs?.length ?? 0) !== (nextMeta.logs?.length ?? 0) ||
-            currentMeta.timeline !== nextMeta.timeline ||
-            currentMeta.previewUrl !== nextMeta.previewUrl;
-          if (metaChanged) {
+            (currentMeta.steps?.length ?? 0) !== (nextMeta.steps?.length ?? 0);
+          if (metaChanged || !status.content) {
             setStreams((old) => ({ ...old, [id]: nextMeta }));
           }
           if (status.content) {
             buffer.push(status.content);
+          } else if (currentMeta?.content) {
+            buffer.reset?.();
           }
         };
+
         await saved;
         signal.throwIfAborted();
+
         const fileIds = prompt.fileIds?.slice() ?? [];
         for (const file of files) {
           const fileId = await upload(userId, file, signal, (percent) =>
@@ -248,100 +229,9 @@ export function useConversations(
             ),
           }));
         }
-        requestId = crypto.randomUUID();
-        const runId = requestId;
-        const runtime = runtimeRef.current;
-        runtime?.startSession("orivelo", runId);
-        runtime?.recordEvent("task_started", {
-          sessionId: runId,
-          message: `Started ${resolvedMode ?? current?.mode ?? mode} run`,
-        });
-        const onAbortRuntime = () => {
-          runtime?.cancel("Cancelled by user", runId);
-          void cancelRuntimeSession(userId, runId, "Cancelled by user");
-        };
-        signal.addEventListener("abort", onAbortRuntime, { once: true });
-        const convProjectId =
-          current?.project ||
-          `proj_${id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48)}`;
-        const localProjSummary = getLocalProjectFileSummary(userId, convProjectId);
-        const priorMessages = (current?.messages ?? []).filter(
-          (m) => m.id !== prompt.id,
-        );
-        const hasPreviousDevContext =
-          (current?.mode === "agent") ||
-          Boolean(current?.project) ||
-          priorMessages.some(
-            (m) =>
-              Boolean(m.artifacts?.length) ||
-              (m.role === "user" &&
-                classifyPrompt({ prompt: m.content }).pipeline === "agent"),
-          );
-        const recentHistory = priorMessages.slice(-4).map((m) => ({
-          role: m.role,
-          content: m.content.slice(0, 500),
-        }));
-        const promptCheck = classifyPrompt({
-          prompt: prompt.content,
-          hasFiles: fileIds.length > 0,
-          hasActiveProject: localProjSummary.count > 0,
-          projectFileCount: localProjSummary.count,
-          conversationTurns: priorMessages.length,
-          conversationMode: resolvedMode ?? current?.mode ?? mode,
-          hasPreviousDevContext,
-        });
-        const isActionableDev =
-          !promptCheck.isCodeQuestionOnly &&
-          !promptCheck.requiresResearch &&
-          promptCheck.pipeline === "agent" &&
-          [
-            "software_development",
-            "project_modification",
-            "debugging",
-            "multi_step_dev",
-            "code_generation",
-          ].includes(promptCheck.category);
 
-        let cloudArtifacts: ChatArtifact[] | undefined;
-        let cloudTimeline: ExecutionTimelineStep[] | undefined;
-        const ranLinuxAgent = isActionableDev && !structured;
-
-        const generated = ranLinuxAgent
-          ? await runLinuxChatAgent({
-              userId,
-              conversationId: id,
-              sessionId: runId,
-              projectId: convProjectId,
-              prompt: prompt.content,
-              recentHistory,
-              signal,
-              model: selectedModel,
-              onApprovalRequired: async ({ detail }) =>
-                typeof window !== "undefined"
-                  ? window.confirm(`Orivelo Agent approval required:\n\n${detail}`)
-                  : false,
-              onProgress: (p) => {
-                report({
-                  stage: p.stage,
-                  content: "",
-                  steps: p.steps,
-                  timeline: p.timeline,
-                  logs: p.logs,
-                  previewUrl: p.previewUrl,
-                  projectId: p.projectId,
-                  sessionId: runId,
-                });
-              },
-            })
-              .then((res) => {
-                cloudArtifacts = res.artifacts;
-                cloudTimeline = res.timeline;
-                return res.text;
-              })
-              .finally(() => {
-                signal.removeEventListener("abort", onAbortRuntime);
-              })
-          : await generateText(
+        const runId = crypto.randomUUID();
+        const generated = await generateText(
           userId,
           {
             kind: resolvedMode ?? current?.mode ?? mode,
@@ -351,72 +241,16 @@ export function useConversations(
             files: fileIds,
             structured,
             automatic: autoMode,
-            sandboxCapable: false,
             model: selectedModel,
-            clientContext: {
-              projectId: localProjSummary.count > 0 ? convProjectId : undefined,
-              projectName: localProjSummary.projectName ?? undefined,
-              projectFileCount: localProjSummary.count,
-            },
           },
           signal,
           report,
-          {
-            sessionId: runId,
-            onToolRequest: async (toolRequest, reqSignal) => {
-              await handleBrowserToolRequest({
-                userId,
-                rawRequest: toolRequest,
-                signal: reqSignal,
-                onStatus: (stage) => {
-                  if (!reqSignal.aborted) {
-                    setStreams((old) => ({
-                      ...old,
-                      [id]: {
-                        ...(old[id] ?? { content: "" }),
-                        stage,
-                        steps: [...(old[id]?.steps ?? []).slice(-11), stage],
-                      },
-                    }));
-                  }
-                },
-              });
-            },
-            onEvent: (ev) => {
-              if (ev.stage) {
-                runtime?.recordEvent("tool_executed", {
-                  sessionId: runId,
-                  externalSeq: ev.seq,
-                  message: ev.stage,
-                  data: { persistenceMode: ev.persistenceMode },
-                });
-              } else if (ev.heartbeat) {
-                runtime?.recordHeartbeat(runId);
-              }
-            },
-          },
-        ).finally(() => {
-          signal.removeEventListener("abort", onAbortRuntime);
-        });
-        runtime?.recordEvent("task_completed", {
-          sessionId: runId,
-          message: "Response completed",
-        });
-        runtime?.saveCheckpoint(
-          "Response completed",
-          { conversationId: id, promptId: prompt.id },
-          runId,
+          { sessionId: runId },
         );
+
         if (signal.aborted) return;
-        const content =
-          structured || ranLinuxAgent
-            ? generated
-            : generated + (await syntaxWarning(generated));
-        if (signal.aborted) return;
-        // Smoothly finish draining buffered content before committing to the message list
-        // so there is zero flash, raw-text swap, or component jump on completion.
-        if (!structured && !ranLinuxAgent && content.trim()) {
-          await waitForDrain(content);
+        if (!structured && generated.trim()) {
+          await waitForDrain(generated);
           if (signal.aborted) return;
         } else {
           buffer.flush();
@@ -424,40 +258,16 @@ export function useConversations(
         const answer: Message = {
           id: makeId(),
           role: "assistant",
-          content,
+          content: generated,
           createdAt: Date.now(),
           replyTo: prompt.id,
-          ...(cloudArtifacts?.length ? { artifacts: cloudArtifacts } : {}),
-          ...(cloudTimeline?.length ? { executionTimeline: cloudTimeline } : {}),
         };
-        finalStage = "Completed";
         delivered = true;
-        await update((state) => {
-          const next = deliver(state, id, answer, original);
-          if (!ranLinuxAgent) return next;
-          return {
-            ...next,
-            conversations: next.conversations.map((c) =>
-              c.id === id && !c.project ? { ...c, project: convProjectId } : c,
-            ),
-          };
-        });
+        await update((state) => deliver(state, id, answer, original));
       } catch (error) {
         if (!signal.aborted) {
           const partial = buffer.stop().trim();
           const msg = error instanceof Error ? error.message : "Response failed.";
-          if (requestId) runtimeRef.current?.recordEvent("task_failed", { sessionId: requestId, message: "Response failed" });
-          const failed = streamMetaRef.current.get(id);
-          const failedTimeline = failed?.timeline?.map((step): ExecutionTimelineStep => ({ ...step, status: step.status === "running" ? "failed" : step.status === "pending" ? "skipped" : step.status }));
-          const timestamp = Date.now();
-          const artifacts: ChatArtifact[] = failed?.projectId && failed.logs?.length ? [{ id: makeId(), kind: "terminal", title: "Agent execution logs", conversationId: id, projectId: failed.projectId, createdAt: timestamp, updatedAt: timestamp, entries: failed.logs }] : [];
-          if (failed?.projectId) {
-            const project = loadProjects(`forge:dev-projects:${userId}`).find(p => p.id === failed.projectId);
-            if (project?.files.length) {
-              const files = project.files.map(f => ({ path: f.path, content: f.content, size: f.content.length }));
-              artifacts.push({ id: makeId(), kind: "files", title: "Saved source files", conversationId: id, projectId: failed.projectId, createdAt: timestamp, updatedAt: timestamp, files, totalFiles: files.length });
-            }
-          }
           flash((original ? "Original response preserved. " : "") + msg);
           if (!original) {
             const failureAnswer: Message = {
@@ -468,19 +278,8 @@ export function useConversations(
                 : `Couldn’t complete that response.\n\n${msg}`,
               createdAt: Date.now(),
               replyTo: prompt.id,
-              ...(failedTimeline?.length ? { executionTimeline: failedTimeline } : {}),
-              ...(artifacts.length ? { artifacts } : {}),
             };
-            await update((state) => {
-              const next = deliver(state, id, failureAnswer);
-              if (!failed?.projectId) return next;
-              return {
-                ...next,
-                conversations: next.conversations.map((c) =>
-                  c.id === id && !c.project ? { ...c, project: failed.projectId } : c,
-                ),
-              };
-            });
+            await update((state) => deliver(state, id, failureAnswer));
             delivered = true;
           }
         }
@@ -493,40 +292,30 @@ export function useConversations(
         streamMetaRef.current.delete(id);
         activeRunRef.current.delete(id);
         pending.finish(id, signal);
-        if (mounted.current)
+        if (mounted.current) {
           setStreams((old) => {
             const next = { ...old };
-            if (
-              !delivered &&
-              (old[id]?.site || old[id]?.timeline?.length || old[id]?.logs?.length ||
-                old[id]?.steps?.some((s) => s.startsWith("Planned ")))
-            ) {
+            if (!delivered && old[id]?.site) {
               next[id] = {
                 ...old[id],
-                stage: signal.aborted ? "Cancelled" : finalStage,
+                stage: signal.aborted ? "Cancelled" : "Failed",
                 content: "",
               };
-              const inactive = Object.keys(next).filter(
-                (k) =>
-                  k !== id &&
-                  ["Completed", "Cancelled", "Failed"].includes(next[k].stage),
-              );
-              for (const k of inactive.slice(0, -2)) delete next[k];
-            } else delete next[id];
+            } else {
+              delete next[id];
+            }
             return next;
           });
-        if (mounted.current)
           setBusy((s) => {
             const next = new Set(s);
             next.delete(id);
             return next;
           });
+        }
       }
     },
     [
       current?.mode,
-      current?.project,
-      current?.messages,
       mode,
       update,
       flash,
@@ -537,8 +326,10 @@ export function useConversations(
       selectedModel,
     ],
   );
+
   const submitting = useRef(false);
   const lastSubmissionRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
+
   function handleSend(text = draft.text) {
     const content = text.trim();
     if (!content || submitting.current) return;
@@ -581,16 +372,7 @@ export function useConversations(
       void generate(current.id, lastMessage, signal, undefined, draft.files);
       return;
     }
-    const classification =
-      !current && autoMode
-        ? classifyPrompt({
-            prompt: content,
-            hasFiles: draft.files.length > 0,
-            conversationTurns: 0,
-          })
-        : null;
-    const effectiveMode: Mode =
-      current?.mode ?? classification?.pipeline ?? mode;
+    const effectiveMode: Mode = current?.mode ?? mode;
     const id = current?.id ?? makeId();
     const signal = pending.begin(id);
     if (!signal) return;
@@ -620,6 +402,7 @@ export function useConversations(
       effectiveMode,
     );
   }
+
   const regenerate = useCallback(
     (response: Message) => {
       if (!current) return;
@@ -630,6 +413,7 @@ export function useConversations(
     },
     [current, pending, flash, generate],
   );
+
   const retry = useCallback(
     (prompt: Message, edit = false) => {
       if (!current) return;
@@ -679,6 +463,7 @@ export function useConversations(
     },
     [current, pending, generate, update],
   );
+
   const stop = useCallback(() => {
     if (!current) return;
     const id = current.id;
@@ -697,6 +482,7 @@ export function useConversations(
       void update((state) => deliver(state, id, partialAnswer));
     }
   }, [current, pending, update]);
+
   return {
     progress: current ? streams[current.id] : undefined,
     stop,
@@ -721,4 +507,3 @@ export function useConversations(
   };
 }
 export type Chat = ReturnType<typeof useConversations>;
-

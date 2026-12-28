@@ -5,7 +5,7 @@ import { LAST_UPDATED } from "@/lib/site-content";
 
 export const metadata: Metadata = {
   title: "Acceptable Use Policy",
-  description: `Rules for safe, responsible use of ${BRAND.name}, browser-local Linux execution, optional cloud runtimes, and research tools.`,
+  description: `Rules for safe, responsible use of ${BRAND.name}, Assistant and Agent modes, and web research.`,
 };
 
 export default function AcceptableUsePage() {
@@ -13,7 +13,7 @@ export default function AcceptableUsePage() {
     <MarketingPageShell
       eyebrow="LEGAL · ACCEPTABLE USE"
       title="Acceptable Use Policy"
-      lead="Standards that keep Orivelo AI safe, reliable, and available for legitimate software development and research."
+      lead="Standards that keep Orivelo AI safe, fast, and reliable for everyone."
       updatedAt={LAST_UPDATED}
       showCta={false}
     >
@@ -22,19 +22,12 @@ export default function AcceptableUsePage() {
           <h2>1. Prohibited Activities</h2>
           <ul>
             <li>
-              Do not use {BRAND.name} to distribute malware, run denial-of-service
-              attacks, scan unauthorized networks, or attempt unauthorized access
-              to third-party systems.
+              Do not use {BRAND.name} to generate malware, facilitate attacks, or
+              attempt unauthorized access to third-party systems.
             </li>
             <li>
               Do not bypass authentication, Row-Level Security (RLS), origin
-              checks, rate limits, host allowlists, or destructive-command approval
-              guards.
-            </li>
-            <li>
-              Do not attempt to use the authenticated Linux HTTPS relay as an
-              unrestricted proxy or to reach private, loopback, or metadata IP
-              addresses.
+              checks, or rate limits.
             </li>
             <li>
               Do not upload illegal content, stolen credentials, private keys, or
@@ -44,22 +37,20 @@ export default function AcceptableUsePage() {
         </section>
 
         <section>
-          <h2>2. Runtime &amp; Resource Responsibility</h2>
+          <h2>2. Resource &amp; Quota Responsibility</h2>
           <p>
-            Browser-local execution (QuickJS WebAssembly and v86 Linux with
-            opt-in Alpine userspace) runs inside your own browser within bounded
-            memory and transfer limits. Optional cloud sandboxes (when configured)
-            remain subject to account quotas, timeouts, and automatic cleanup.
+            Free-tier AI inference and web search quotas are shared responsibly
+            and enforced server-side. Automated scraping or abuse of API endpoints
+            is not permitted.
           </p>
         </section>
 
         <section>
           <h2>3. Enforcement</h2>
           <p>
-            Requests violating allowlists, payload limits, or rate limits are
-            automatically rejected. Repeated abuse may result in temporary rate
-            limiting or account suspension. Formal notice and appeal procedures
-            are marked <em>pending legal review</em>.
+            Requests violating payload limits or rate limits are automatically
+            rejected. Repeated abuse may result in temporary throttling or account
+            suspension.
           </p>
         </section>
       </div>

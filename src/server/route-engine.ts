@@ -318,7 +318,6 @@ export function getRouteDiagnostics() {
     engine: "orivelo-route",
     version: "5.3",
     freeOnly,
-    linuxEngine: "orivelo-linux",
     cachedModels: cached ? cached.models.length : 0,
     cacheSource: cached?.source ?? "cold",
     workersAi: workersAiQuota.snapshot({ freeOnly }),

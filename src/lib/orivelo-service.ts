@@ -4,34 +4,20 @@ import {
   type RuntimeSSEEvent,
 } from "./sse.ts";
 import type { Job } from "../server/agent";
-import type {
-  ExecutionTimelineStep,
-  TerminalLogEntry,
-} from "./artifacts.ts";
+
 export type Progress = {
   stage: string;
   content: string;
   site?: string;
   image?: string;
   steps?: string[];
-  timeline?: ExecutionTimelineStep[];
-  logs?: TerminalLogEntry[];
-  previewUrl?: string | null;
-  projectId?: string;
   sessionId?: string;
-  persistenceMode?: "supabase" | "isolate-memory";
   seq?: number;
 };
 
 export interface GenerateOptions {
   sessionId?: string;
-  onEvent?: (
-    event: RuntimeSSEEvent & {
-      persistenceMode?: "supabase" | "isolate-memory";
-      toolRequest?: unknown;
-    },
-  ) => void;
-  onToolRequest?: (toolRequest: unknown, signal: AbortSignal) => void | Promise<void>;
+  onEvent?: (event: RuntimeSSEEvent) => void;
 }
 
 export async function generateText(
@@ -90,17 +76,14 @@ export async function generateText(
   const dedupe = createEventDeduplicator(0);
   let content = "",
     stage = "Starting";
-  let site: string | undefined,
-    image: string | undefined,
-    persistenceMode: "supabase" | "isolate-memory" | undefined;
+  let site: string | undefined, image: string | undefined;
   const steps: string[] = [];
   for await (const line of events(response.body, signal)) {
     if (!line) continue;
     let event: RuntimeSSEEvent & {
       site?: string;
       image?: string;
-      persistenceMode?: "supabase" | "isolate-memory";
-      toolRequest?: unknown;
+      reset?: boolean;
     };
     try {
       event = JSON.parse(line);
@@ -108,14 +91,9 @@ export async function generateText(
       throw new Error("Stream received a corrupted event. Retry the request.");
     }
     if (!dedupe.accept(event)) continue;
-    if (event.persistenceMode) persistenceMode = event.persistenceMode;
     options?.onEvent?.(event);
-    if (event.toolRequest && options?.onToolRequest) {
-      void Promise.resolve(options.onToolRequest(event.toolRequest, signal)).catch(
-        () => {},
-      );
-    }
     if (event.error) throw Error(event.error);
+    if (event.reset) content = "";
     if (event.stage) {
       stage = event.stage;
       steps.push(stage);
@@ -127,7 +105,7 @@ export async function generateText(
     }
     if (event.delta) content += event.delta;
     if (event.done && content) return content;
-    if (event.stage || event.delta) {
+    if (event.stage || event.delta || event.reset) {
       report({
         stage,
         content,
@@ -135,7 +113,6 @@ export async function generateText(
         image,
         steps: steps.slice(-12),
         sessionId: event.sessionId ?? requestId,
-        persistenceMode,
         seq: event.seq,
       });
     }
@@ -143,59 +120,6 @@ export async function generateText(
   throw Error("Stream interrupted. Retry the request.");
 }
 
-export async function fetchRuntimeHealth(user: string, signal?: AbortSignal) {
-  const response = await fetch("/api/runtime", {
-    method: "GET",
-    headers: { "x-forge-user": user },
-    signal,
-  });
-  if (!response.ok) return null;
-  return (await response.json()) as {
-    ok: boolean;
-    health?: { active: number; total: number };
-    timestamp?: number;
-  };
-}
-
-export async function replayRuntimeEvents(
-  user: string,
-  sessionId: string,
-  lastSeq = 0,
-  signal?: AbortSignal,
-) {
-  const params = new URLSearchParams({
-    sessionId,
-    lastSeq: String(Math.max(0, Math.floor(lastSeq))),
-  });
-  const response = await fetch(`/api/runtime?${params.toString()}`, {
-    method: "GET",
-    headers: { "x-forge-user": user },
-    signal,
-  });
-  if (!response.ok) return null;
-  return (await response.json()) as {
-    ok: boolean;
-    sessionId: string;
-    persistenceMode?: "supabase" | "isolate-memory";
-    events?: Array<{ seq: number; type: string; message?: string }>;
-  };
-}
-
-export async function cancelRuntimeSession(
-  user: string,
-  sessionId: string,
-  reason = "Cancelled by user",
-) {
-  try {
-    await fetch("/api/runtime", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-forge-user": user },
-      body: JSON.stringify({ action: "cancel", sessionId, reason }),
-    });
-  } catch {
-    // Best-effort server cancellation; AbortSignal already aborts the stream.
-  }
-}
 export function upload(
   user: string,
   file: File,

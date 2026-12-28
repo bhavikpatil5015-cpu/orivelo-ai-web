@@ -40,7 +40,14 @@ const create =
     addPrompt(s, id, mode, prompt(id), true);
 const seed = create("agent", "agent")(create("assistant")(initialState));
 test("stale tabs editing tasks, chat and theme converge without losing edits", async () => {
-  const { a, b } = tabs();
+  const seedWithTasks = {
+    ...initialState,
+    tasks: [
+      { id: "1", title: "Task 1", owner: "User", done: false },
+      { id: "2", title: "Task 2", owner: "User", done: false },
+    ],
+  };
+  const { a, b } = tabs(JSON.stringify(seedWithTasks));
   await Promise.all([
     a.update(create("first")),
     b.update((s) => ({ ...s, tasks: s.tasks.slice(1) })),
@@ -49,7 +56,7 @@ test("stale tabs editing tasks, chat and theme converge without losing edits", a
   a.refresh();
   b.refresh();
   assert.deepEqual(a.read(), b.read());
-  assert.equal(a.read().state.tasks.length, 6);
+  assert.equal(a.read().state.tasks.length, 1);
   assert.equal(a.read().state.conversations[0].id, "first");
   assert.equal(a.read().state.theme, "dark");
 });

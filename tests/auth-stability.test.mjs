@@ -80,20 +80,10 @@ test("domain migration: orivelo-ai-web origin accepted, old forge-ai-web and spo
 });
 
 test("isView allows only known workspace views", () => {
-  for (const view of [
-    "assistant",
-    "agent",
-    "studio",
-    "team",
-    "lab",
-    "operations",
-    "skills",
-    "settings",
-    "profile",
-  ]) {
+  for (const view of ["assistant", "agent", "settings", "profile"]) {
     assert.equal(isView(view), true);
   }
-  for (const bad of ["", "admin", "auth", "../etc", null, undefined, 123]) {
+  for (const bad of ["", "studio", "team", "lab", "operations", "skills", "admin", "auth", "../etc", null, undefined, 123]) {
     assert.equal(isView(bad), false);
   }
 });
@@ -131,19 +121,19 @@ test("restoreSelection prioritizes URL, then sessionStorage, then localStorage w
     { id: "chat-b", view: "agent" },
   );
 
-  // Non-chat workspace view is preserved across reload / browser restart
+  // Legacy non-chat view falls back to assistant
   assert.deepEqual(
     restoreSelection(state, {
       urlView: "studio",
       localView: "assistant",
     }),
-    { id: null, view: "studio" },
+    { id: null, view: "assistant" },
   );
   assert.deepEqual(
     restoreSelection(state, {
       localView: "team",
     }),
-    { id: null, view: "team" },
+    { id: null, view: "assistant" },
   );
 
   // Settings/profile keep active chat context when valid

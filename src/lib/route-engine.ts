@@ -45,7 +45,7 @@ export type RoutePipeline = "assistant" | "agent";
 export type RouteExecutionEngine =
   | "assistant"
   | "research"
-  | "native-agent";
+  | "agent";
 
 export type RouteWorkflowStage =
   | "planning"
@@ -205,7 +205,6 @@ const CODEBASE_ANALYSIS_PATTERNS: RegExp[] = [
 
 const PROJECT_MOD_PATTERNS: RegExp[] = [
   /\b(?:modify|update|edit|change|rename|move|delete|remove|add|integrate|wire\s+up|hook\s+up|migrate|upgrade|refactor|replace|patch)\b.*\b(?:files?|components?|routes?|endpoints?|pages?|navbar|sidebar|composer|header|footer|button|style|css|schema|migration|config|hook|module|function|class|test|project|repo|codebase)\b/i,
-  /\b(?:code\s*studio)\b/i,
 ];
 
 const SOFTWARE_DEV_PATTERNS: RegExp[] = [
@@ -1190,7 +1189,7 @@ export function decideExecutionRoute(
   if (classification.requiresResearch) {
     executionEngine = "research";
   } else if (classification.pipeline === "agent") {
-    executionEngine = "native-agent";
+    executionEngine = "agent";
   }
 
   const workflowStages =

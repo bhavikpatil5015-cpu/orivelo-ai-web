@@ -107,12 +107,12 @@ test("strict paid-model, unknown-pricing, vision, and tool eligibility filtering
   assert.equal(visionRes.ranked[0]?.model.id, "kado-vision");
 });
 
-test("decideExecutionRoute selects custom native-agent engine for dev and debugging tasks", () => {
+test("decideExecutionRoute selects agent engine for planning and debugging tasks", () => {
   const dev = decideExecutionRoute(
     { prompt: "Fix bug in index.ts" },
     TEST_CATALOG,
   );
-  assert.equal(dev.executionEngine, "native-agent");
+  assert.equal(dev.executionEngine, "agent");
 });
 
 test("no-compatible-model returns honest error instead of paid fallback", () => {

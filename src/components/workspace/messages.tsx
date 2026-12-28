@@ -19,11 +19,6 @@ import {
 } from "@/lib/stream-markdown";
 import { OriveloLogo } from "@/components/orivelo-logo";
 import type { Progress } from "@/lib/orivelo-service";
-import {
-  ChatArtifactsPanel,
-  ExecutionTimeline,
-  LiveTerminalPreview,
-} from "./chat-artifacts";
 import type { Chat } from "./use-conversations";
 
 const REMARK_PLUGINS = [remarkGfm];
@@ -32,7 +27,6 @@ const STREAM_HIGHLIGHT_LIMIT = 4000;
 const STATIC_HIGHLIGHT_LIMIT = 24000;
 const AUTO_SCROLL_THRESHOLD_PX = 96;
 
-/** Internal/technical workflow noise hidden from normal conversation UI. */
 const HIDDEN_STAGE_PATTERNS = [
   /^starting\b/i,
   /^task started\b/i,
@@ -53,22 +47,19 @@ function isNoiseStage(stage: string): boolean {
   return HIDDEN_STAGE_PATTERNS.some((re) => re.test(s));
 }
 
-/** Map raw backend stage labels into concise, honest, human-readable status. */
 function humanizeStage(stage?: string): string {
   const raw = (stage ?? "").trim();
   if (!raw || /^starting\b/i.test(raw) || /^task started\b/i.test(raw) || /^assistant$/i.test(raw)) {
     return "Thinking…";
   }
   if (/^context retrieved\b/i.test(raw)) return "Reviewing the conversation…";
-  if (/^validating response\b/i.test(raw)) return "Checking for errors…";
-  if (/^reading attachment/i.test(raw)) return "Reading files…";
+  if (/^reading attachment/i.test(raw)) return "Reading attachments…";
   if (/^uploading\b/i.test(raw)) return raw;
   if (/search|tavily|browse|research/i.test(raw)) return "Searching the web…";
-  if (/analyz|codegraph|plan/i.test(raw)) return "Analyzing your project…";
-  if (/writ|edit|patch|build|generat.*file/i.test(raw)) return "Writing code…";
-  if (/test|verify|lint|typecheck/i.test(raw)) return "Running tests…";
-  if (/preview|render|capture/i.test(raw)) return "Preparing your preview…";
-  if (/sandbox|linux/i.test(raw)) return "Preparing runtime…";
+  if (/plan/i.test(raw)) return "Preparing plan…";
+  if (/analysis|analyz/i.test(raw)) return "Analyzing request…";
+  if (/processing/i.test(raw)) return "Processing task…";
+  if (/verif/i.test(raw)) return "Verifying response…";
   return raw;
 }
 
@@ -264,12 +255,8 @@ const MessageRenderer = memo(function MessageRenderer({
   regenerate,
   retry,
   flash,
-  userId,
-  onOpenIde,
 }: Actions & {
   m: Message;
-  userId?: string;
-  onOpenIde?: (projectId: string, filePath?: string) => void;
 }) {
   const isUser = m.role === "user";
 
@@ -291,23 +278,9 @@ const MessageRenderer = memo(function MessageRenderer({
             ))}
           </div>
         )}
-        {!isUser && !!m.executionTimeline?.length && (
-          <ExecutionTimeline
-            steps={m.executionTimeline}
-            defaultOpen={false}
-            label="Execution timeline"
-          />
-        )}
         <div className="markdown">
           <Markdown content={m.content} />
         </div>
-        {!isUser && !!m.artifacts?.length && (
-          <ChatArtifactsPanel
-            artifacts={m.artifacts}
-            userId={userId}
-            onOpenIde={onOpenIde}
-          />
-        )}
         <div className="message-actions">
           {isUser ? (
             <>
@@ -374,7 +347,6 @@ const StreamingMessage = memo(function StreamingMessage({
     () => (progress?.steps ?? []).filter((s) => !isNoiseStage(s)),
     [progress?.steps],
   );
-  const hasTimeline = Boolean(progress?.timeline?.length);
   const showThinking = busy && !hasContent;
 
   return (
@@ -395,29 +367,18 @@ const StreamingMessage = memo(function StreamingMessage({
             </span>
           </div>
         )}
-        {hasTimeline ? (
-          <ExecutionTimeline
-            steps={progress!.timeline!}
-            defaultOpen={false}
-            label="Activity"
-          />
-        ) : (
-          meaningfulSteps.length > 0 && (
-            <details className="run-log">
-              <summary className="run-log-summary">
-                <ChevronRight size={12} className="run-log-chevron" aria-hidden="true" />
-                <span>Activity</span>
-              </summary>
-              <ol>
-                {meaningfulSteps.map((stage, i) => (
-                  <li key={i}>{humanizeStage(stage)}</li>
-                ))}
-              </ol>
-            </details>
-          )
-        )}
-        {!!progress?.logs?.length && (
-          <LiveTerminalPreview logs={progress.logs} />
+        {meaningfulSteps.length > 0 && (
+          <details className="run-log">
+            <summary className="run-log-summary">
+              <ChevronRight size={12} className="run-log-chevron" aria-hidden="true" />
+              <span>Activity</span>
+            </summary>
+            <ol>
+              {meaningfulSteps.map((stage, i) => (
+                <li key={i}>{humanizeStage(stage)}</li>
+              ))}
+            </ol>
+          </details>
         )}
         {progress?.site && (
           <div className="run-log">
@@ -448,18 +409,14 @@ const StreamingMessage = memo(function StreamingMessage({
 
 export const MessageList = memo(function MessageList({
   messages,
-  userId,
   streaming,
   progress,
-  onOpenIde,
   ...actions
 }: Actions & {
   messages: Message[];
-  userId?: string;
   streaming?: boolean;
   progress?: Progress;
   onStop?: () => void;
-  onOpenIde?: (projectId: string, filePath?: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
@@ -469,7 +426,6 @@ export const MessageList = memo(function MessageList({
   const lastMsgId = messages.at(-1)?.id;
   const streamLen = progress?.content?.length ?? 0;
 
-  // Track manual user scroll intent so auto-scroll immediately yields upward.
   useEffect(() => {
     const el = containerRef.current;
     const scroller = el?.closest<HTMLElement>(".chat-feed");
@@ -481,10 +437,8 @@ export const MessageList = memo(function MessageList({
       const top = scroller.scrollTop;
       const distance = scroller.scrollHeight - top - scroller.clientHeight;
       if (top < lastScrollTopRef.current - 4) {
-        // User scrolled upward — immediately stop automatic scrolling.
         autoScrollRef.current = false;
       } else if (distance <= AUTO_SCROLL_THRESHOLD_PX) {
-        // User returned to the bottom — smoothly re-engage auto-scroll.
         autoScrollRef.current = true;
       }
       setShowScrollBottom(distance > 140);
@@ -508,7 +462,6 @@ export const MessageList = memo(function MessageList({
     };
   }, []);
 
-  // Discrete jump when a new message is added (e.g., user sends a prompt).
   useEffect(() => {
     if (!autoScrollRef.current) return;
     const el = containerRef.current;
@@ -529,7 +482,6 @@ export const MessageList = memo(function MessageList({
     }
   }, [lastMsgId]);
 
-  // Frame-synchronized scroll tracking during streaming (zero jitter/shaking).
   useEffect(() => {
     if (!streaming && !progress) return;
     if (!autoScrollRef.current) return;
@@ -566,13 +518,7 @@ export const MessageList = memo(function MessageList({
   return (
     <div ref={containerRef} className="message-stream">
       {messages.map((m) => (
-        <MessageRenderer
-          key={m.id}
-          m={m}
-          userId={userId}
-          onOpenIde={onOpenIde}
-          {...actions}
-        />
+        <MessageRenderer key={m.id} m={m} {...actions} />
       ))}
       {(streaming || progress) && (
         <StreamingMessage busy={Boolean(streaming)} progress={progress} />

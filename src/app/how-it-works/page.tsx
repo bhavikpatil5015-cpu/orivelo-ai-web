@@ -4,39 +4,29 @@ import { MarketingPageShell } from "@/components/marketing/page-shell";
 export const metadata: Metadata = {
   title: "How It Works",
   description:
-    "See how Orivelo Route Engine, Chat, Agent, IDE, CodeGraph, Self-Healing Engine, and QuickJS local execution work together.",
+    "See how Orivelo AI routes requests between Assistant and Agent modes with Qwen 3.8 27B and optional web research.",
 };
 
 const PIPELINE = [
   {
     step: "01",
-    title: "Analyze & Detect Intent",
-    body: "The deterministic Orivelo Route Engine classifies language (English, Hindi, Hinglish, Gujarati), task category, complexity, and whether external research or cloud execution is needed — with zero extra LLM calls.",
+    title: "Understand Intent & Language",
+    body: "Requests are analyzed deterministically across English, Hindi, Hinglish, and Gujarati with zero extra inference overhead.",
   },
   {
     step: "02",
-    title: "Inject Live System Awareness",
-    body: "Each request receives accurate current date, time, weekday, user timezone, active project summary, and verified availability of IDE, local execution, and Research Engine.",
+    title: "Apply Live Context",
+    body: "Each turn includes current date, time, weekday, timezone, optional conversation history, and private TXT/MD/CSV attachments.",
   },
   {
     step: "03",
-    title: "Plan & Index Context",
-    body: "CodeGraph ranks relevant workspace files and dependencies within tight byte budgets so responses stay fast, accurate, and token-efficient.",
+    title: "Research When Needed",
+    body: "When Tavily web search is configured, research queries fetch and deduplicate public sources for cited Markdown excerpts.",
   },
   {
     step: "04",
-    title: "Build, Execute & Test",
-    body: "For development tasks, Orivelo Agent plans, writes, and refines code, syncing changes safely to Orivelo IDE without overwriting unsaved drafts. Run supported scripts locally with QuickJS WebAssembly.",
-  },
-  {
-    step: "05",
-    title: "Self-Heal with Bounds",
-    body: "When a build or test fails, the Self-Healing Engine classifies the error, fingerprints it to prevent infinite retry loops, creates safety checkpoints, and applies targeted repairs.",
-  },
-  {
-    step: "06",
-    title: "Verify & Preview in Chat",
-    body: "Outputs, terminal logs, build/test reports, and live HTTPS preview URLs appear directly inside Chat — with an optional “Open in IDE” button when you want deeper editing.",
+    title: "Process in Assistant or Agent Mode",
+    body: "Assistant answers directly with live streaming. Agent performs sequential analysis, planning, task processing, and verification directly in chat — with no code execution.",
   },
 ];
 
@@ -45,7 +35,7 @@ export default function HowItWorksPage() {
     <MarketingPageShell
       eyebrow="HOW IT WORKS"
       title="Complexity stays inside. Clarity stays with you."
-      lead="Every prompt flows through a transparent, sequential execution lifecycle designed for speed, safety, and honest reporting."
+      lead="A fast, minimal online pipeline built for clarity, reliability, and mobile performance."
     >
       <div className="orv-card-grid-2">
         {PIPELINE.map((item) => (

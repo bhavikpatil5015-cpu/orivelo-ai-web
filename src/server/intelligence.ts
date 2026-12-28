@@ -1,4 +1,4 @@
-import { summarizeConversationHistory } from "../lib/engine/conversation-budget.ts";
+import { summarizeConversationHistory } from "../lib/conversation-budget.ts";
 export type ToolCallRecord = {
   id: string;
   type: "function";

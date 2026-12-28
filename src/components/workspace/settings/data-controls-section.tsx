@@ -1,17 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { Trash2, RotateCcw, HardDrive, MessageSquare, FolderX, Eraser, AlertTriangle } from "lucide-react";
+import { Trash2, RotateCcw, HardDrive, MessageSquare, Eraser, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/cloud";
 import {
   DEFAULT_PREFERENCES,
   clearAllConversationsLocal,
-  clearUserArtifactsLocal,
-  clearUserCacheAndRuntimeLocal,
-  clearUserLinuxRuntimeLocal,
   clearUserLocalCacheLocal,
-  deleteAllUserProjectsLocal,
   onConversationDeletedLocal,
   resetUserPreferencesLocal,
 } from "@/lib/data-controls";
@@ -21,10 +17,8 @@ type ConfirmKind =
   | null
   | { type: "single_chat"; conversation: Conversation }
   | { type: "all_chats" }
-  | { type: "all_projects" }
   | { type: "artifacts" }
   | { type: "cache" }
-  | { type: "linux_runtime" }
   | { type: "preferences" }
   | { type: "all_data" };
 
@@ -34,14 +28,12 @@ export function DataControlsSection({
   update,
   onDeleteConversation,
   onClearConversations,
-  onProjectsDeleted,
 }: {
   user: string;
   state: OriveloState;
   update: Update;
   onDeleteConversation?: (id: string) => void | Promise<void>;
   onClearConversations?: () => void | Promise<void>;
-  onProjectsDeleted?: () => void;
 }) {
   const [confirm, setConfirm] = useState<ConfirmKind>(null);
   const [typedConfirm, setTypedConfirm] = useState("");
@@ -79,43 +71,14 @@ export function DataControlsSection({
           await update((s) => ({ ...s, conversations: [], tasks: [] }));
         }
         setStatus({ kind: "ok", text: "All chat history cleared from cloud and this browser." });
-      } else if (confirm.type === "all_projects") {
-        await api(user, "records?scope=projects", "DELETE", {
-          confirm: "DELETE_ALL_PROJECTS",
-        });
-        await deleteAllUserProjectsLocal(user);
-        onProjectsDeleted?.();
-        setStatus({ kind: "ok", text: "All saved projects deleted from cloud, localStorage, IndexedDB, and OPFS." });
       } else if (confirm.type === "artifacts") {
         await api(user, "records?scope=artifacts", "DELETE", {
           confirm: "CLEAR_EXECUTION_HISTORY",
         });
-        clearUserArtifactsLocal(user);
-        await update((s) => ({
-          ...s,
-          conversations: s.conversations.map((c) => ({
-            ...c,
-            messages: c.messages.map((m) => {
-              const { artifacts: _a, executionTimeline: _t, ...rest } = m;
-              void _a;
-              void _t;
-              return rest;
-            }),
-          })),
-        }));
-        setStatus({ kind: "ok", text: "Generated artifacts and execution history cleared. AI usage quotas are unchanged." });
+        setStatus({ kind: "ok", text: "Agent run reports cleared. AI usage quotas are unchanged." });
       } else if (confirm.type === "cache") {
-        const result = await clearUserLocalCacheLocal(user);
-        setStatus({
-          kind: "ok",
-          text: `Local cache cleared (${result.cachesDeleted ? "asset cache removed" : "no asset cache"} · ${result.idbEntriesRemoved} package cache entries).`,
-        });
-      } else if (confirm.type === "linux_runtime") {
-        const result = await clearUserLinuxRuntimeLocal(user);
-        setStatus({
-          kind: "ok",
-          text: `Linux runtime data cleared (${result.idbEntriesRemoved} IndexedDB, ${result.opfsEntriesRemoved} OPFS entries).`,
-        });
+        clearUserLocalCacheLocal(user);
+        setStatus({ kind: "ok", text: "Local browser cache cleared." });
       } else if (confirm.type === "preferences") {
         resetUserPreferencesLocal(user);
         await update((s) => ({
@@ -131,18 +94,11 @@ export function DataControlsSection({
           setBusy(false);
           return;
         }
-        await Promise.all([
-          api(user, "records?scope=projects", "DELETE", {
-            confirm: "DELETE_ALL_PROJECTS",
-          }),
-          api(user, "records?scope=artifacts", "DELETE", {
-            confirm: "CLEAR_EXECUTION_HISTORY",
-          }),
-        ]);
+        await api(user, "records?scope=artifacts", "DELETE", {
+          confirm: "CLEAR_EXECUTION_HISTORY",
+        });
         clearAllConversationsLocal(user);
-        await deleteAllUserProjectsLocal(user);
-        clearUserArtifactsLocal(user);
-        await clearUserCacheAndRuntimeLocal(user);
+        clearUserLocalCacheLocal(user);
         resetUserPreferencesLocal(user);
         await update((s) => ({
           ...s,
@@ -150,7 +106,6 @@ export function DataControlsSection({
           conversations: [],
           tasks: [],
         }));
-        onProjectsDeleted?.();
         setStatus({
           kind: "ok",
           text: "All application data cleared. Your account remains signed in and AI usage quotas were not reset.",
@@ -173,7 +128,7 @@ export function DataControlsSection({
       <div>
         <h3>Data Controls</h3>
         <p className="muted">
-          Manage saved chats, projects, generated artifacts, and browser storage for this account.
+          Manage saved chats, agent reports, and browser storage for this account.
           Authentication stays active, and clearing data never resets genuine AI usage quotas.
         </p>
       </div>
@@ -207,22 +162,18 @@ export function DataControlsSection({
                 ? `Delete "${confirm.conversation.title}"?`
                 : confirm.type === "all_chats"
                   ? "Clear all chat history?"
-                  : confirm.type === "all_projects"
-                    ? "Delete all saved projects?"
-                    : confirm.type === "artifacts"
-                      ? "Clear generated artifacts and execution history?"
-                      : confirm.type === "cache"
-                        ? "Clear local cache?"
-                        : confirm.type === "linux_runtime"
-                          ? "Clear Linux runtime data?"
-                          : confirm.type === "preferences"
-                            ? "Reset application preferences?"
-                            : "Clear all application data?"}
+                  : confirm.type === "artifacts"
+                    ? "Clear agent run reports?"
+                    : confirm.type === "cache"
+                      ? "Clear local cache?"
+                      : confirm.type === "preferences"
+                        ? "Reset application preferences?"
+                        : "Clear all application data?"}
             </strong>
           </div>
           <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
             {confirm.type === "all_data"
-              ? "This deletes all conversations, saved projects, generated artifacts, execution logs, local caches, and resets preferences for this account only. Your login stays active and AI provider usage quotas remain unchanged. Type CLEAR below to confirm."
+              ? "This deletes all conversations, agent reports, local caches, and resets preferences for this account only. Your login stays active and AI provider usage quotas remain unchanged. Type CLEAR below to confirm."
               : "This action cannot be undone. Deletions apply only to this signed-in account and never reset AI usage quotas."}
           </p>
           {confirm.type === "all_data" && (
@@ -259,7 +210,6 @@ export function DataControlsSection({
         </div>
       )}
 
-      {/* 1. Individual Conversations */}
       <div className="card task-panel" style={{ display: "grid", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
           <div className="settings-row-info">
@@ -272,10 +222,7 @@ export function DataControlsSection({
             No saved conversations.
           </p>
         ) : (
-          <div
-            className="file-list"
-            style={{ maxHeight: 240, overflowY: "auto" }}
-          >
+          <div className="file-list" style={{ maxHeight: 240, overflowY: "auto" }}>
             {state.conversations.map((conv) => (
               <div className="file-row" key={conv.id}>
                 <div className="file-row-meta" style={{ minWidth: 0 }}>
@@ -303,12 +250,11 @@ export function DataControlsSection({
         )}
       </div>
 
-      {/* 2–7. Bulk Data Controls */}
       <div className="card task-panel" style={{ display: "grid", gap: 0 }}>
         <div className="settings-row" style={{ borderTop: 0, paddingTop: 0 }}>
           <div className="settings-row-info">
             <strong>Clear all chat history</strong>
-            <span>Deletes all conversations from Supabase, localStorage, and offline sync snapshots.</span>
+            <span>Deletes all conversations from Supabase and local offline snapshots.</span>
           </div>
           <Button
             variant="danger"
@@ -322,23 +268,8 @@ export function DataControlsSection({
 
         <div className="settings-row">
           <div className="settings-row-info">
-            <strong>Delete all saved projects</strong>
-            <span>Removes IDE projects, Studio snapshots, and cloud project records for this account.</span>
-          </div>
-          <Button
-            variant="danger"
-            size="sm"
-            disabled={busy}
-            onClick={() => openConfirm({ type: "all_projects" })}
-          >
-            <FolderX size={13} /> Delete projects
-          </Button>
-        </div>
-
-        <div className="settings-row">
-          <div className="settings-row-info">
-            <strong>Clear generated artifacts &amp; execution history</strong>
-            <span>Removes execution events, terminal logs, and local artifact caches. Preserves usage quotas.</span>
+            <strong>Clear agent run reports</strong>
+            <span>Removes saved agent stage reports. Preserves usage quotas and run statuses.</span>
           </div>
           <Button
             variant="outline"
@@ -346,14 +277,14 @@ export function DataControlsSection({
             disabled={busy}
             onClick={() => openConfirm({ type: "artifacts" })}
           >
-            <Trash2 size={13} /> Clear history
+            <Trash2 size={13} /> Clear reports
           </Button>
         </div>
 
         <div className="settings-row">
           <div className="settings-row-info">
             <strong>Clear local cache</strong>
-            <span>Clears offline sync snapshot, Linux asset cache, and package download cache for this account.</span>
+            <span>Clears offline sync snapshot and cached browser state for this account.</span>
           </div>
           <Button
             variant="outline"
@@ -367,23 +298,8 @@ export function DataControlsSection({
 
         <div className="settings-row">
           <div className="settings-row-info">
-            <strong>Clear Linux runtime data</strong>
-            <span>Removes browser Linux filesystem, Alpine disk blocks, OPFS snapshots, and session state for this account.</span>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            onClick={() => openConfirm({ type: "linux_runtime" })}
-          >
-            <HardDrive size={13} /> Clear Linux
-          </Button>
-        </div>
-
-        <div className="settings-row">
-          <div className="settings-row-info">
             <strong>Reset application preferences</strong>
-            <span>Restores default theme, language, instructions, context sharing, and local selection.</span>
+            <span>Restores default theme, language, instructions, and context sharing.</span>
           </div>
           <Button
             variant="outline"
@@ -398,7 +314,7 @@ export function DataControlsSection({
         <div className="settings-row">
           <div className="settings-row-info">
             <strong>Clear all application data</strong>
-            <span>Deletes chats, projects, artifacts, and local caches, and resets preferences. Keeps login active.</span>
+            <span>Deletes chats, agent reports, and local caches, and resets preferences. Keeps login active.</span>
           </div>
           <Button
             variant="danger"

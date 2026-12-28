@@ -4,34 +4,32 @@ import { BRAND } from "@/lib/brand";
 
 export const metadata: Metadata = {
   title: "About",
-  description: `Learn about ${BRAND.name}, its mission, architecture principles, and commitment to honest AI engineering.`,
+  description: `Learn about ${BRAND.name}, its mission, and commitment to fast, honest online AI.`,
 };
 
 export default function AboutPage() {
   return (
     <MarketingPageShell
       eyebrow="ABOUT ORIVELO AI"
-      title="A disciplined workspace for people who build seriously."
-      lead="Orivelo AI unifies conversational intelligence, autonomous execution, an integrated web IDE, and real cloud runtime tooling behind one calm, monochrome interface."
+      title="A fast, minimal platform for thinking and research."
+      lead="Orivelo AI brings two focused online modes — Assistant and Agent — together behind one calm, monochrome interface."
     >
       <div className="orv-prose">
         <section>
           <h2>Our Mission</h2>
           <p>
-            Modern AI tools scatter reasoning, code, terminal logs, and previews
-            across disconnected tabs. Orivelo AI brings them together on a single
-            surface so you can move from an idea to a working, tested application
-            without unnecessary context switching.
+            Most AI tools pile on noisy dashboards, unstable runtimes, and unnecessary
+            complexity. Orivelo AI stays focused on what matters: fast streaming answers,
+            grounded web research, and sequential planning directly inside chat.
           </p>
         </section>
 
         <section>
           <h2>Brand Identity</h2>
           <p>
-            <strong>{BRAND.tagline}</strong> We pair refined monochrome restraint
-            with engineering honesty: every button, badge, and status indicator
-            reflects real runtime state rather than simulated animations or vague
-            promises.
+            <strong>{BRAND.tagline}</strong> We pair monochrome restraint with honest
+            engineering — no fake execution, no hidden sandboxes, and clear boundaries
+            around every capability.
           </p>
         </section>
 
@@ -39,26 +37,20 @@ export default function AboutPage() {
           <h2>Core Principles</h2>
           <ul>
             <li>
-              <strong>Truth over theater:</strong> Unconfigured runtimes and
-              unavailable tools are clearly labeled offline. Never fake builds,
-              tests, or connection states.
+              <strong>Truth over theater:</strong> No IDE, shell, or fake execution.
+              Every response accurately reflects what was analyzed or searched.
             </li>
             <li>
-              <strong>Local-first ownership:</strong> IDE projects stay
-              browser-local by default with checkpoints, diffs, and ZIP export.
+              <strong>Two focused modes:</strong> Assistant for fast chat, reasoning,
+              and web search; Agent for sequential planning and structured task reports.
             </li>
             <li>
-              <strong>One AI provider, clearly routed:</strong> Qwen via Cloudflare Workers AI is the sole
-              AI provider, routed deterministically by the Orivelo Route Engine
-              with strict free-only enforcement.
+              <strong>One AI provider:</strong> Qwen 3.8 27B via Cloudflare Workers AI
+              with strict free-tier quota safeguards.
             </li>
             <li>
-              <strong>Multilingual by default:</strong> Built for English, Hindi,
-              Hinglish, and Gujarati — including short messages and everyday typos.
-            </li>
-            <li>
-              <strong>Safety &amp; approvals:</strong> Destructive shell commands
-              and file deletions always require explicit user confirmation.
+              <strong>Multilingual by default:</strong> Natural English, Hindi,
+              Hinglish, and Gujarati support.
             </li>
           </ul>
         </section>

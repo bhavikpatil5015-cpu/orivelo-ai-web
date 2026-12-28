@@ -6,150 +6,73 @@ import {
   Check,
   ChevronRight,
   Circle,
-  Code2,
-  Eye,
-  FileCode2,
-  FileText,
-  FolderOpen,
-  GitCommitHorizontal,
   Layers,
   Pause,
   Play,
   RotateCcw,
   Search,
   Sparkles,
-  Terminal,
 } from "lucide-react";
 
-const MODELS = [
-  { id: "auto", label: "Auto (Free)", meta: "Routes by task complexity" },
-  { id: "reason", label: "Reasoning (Free)", meta: "Deep analysis & planning" },
-  { id: "code", label: "Coding (Free)", meta: "Architecture & diffs" },
-];
-
 const STREAM_REPLY =
-  "QuickJS runs synchronously inside an isolated browser WebAssembly worker — zero server cost, instant startup, and strict memory limits. Remote containers add shell access and package installs, which remain explicitly disabled until an approved sandbox is configured.";
+  "Assistant mode responds directly with live streaming Markdown, dynamic date and timezone context, and optional web search citations — running on Cloudflare Workers AI with Qwen 3.8 27B.";
 
 const AGENT_STEPS = [
   {
-    id: "understand",
-    index: "01",
-    label: "Understand",
-    title: "Interpret user objective & boundaries",
-    detail: "Scoping prompt into a read-only planning & safe refactor workflow. No remote shell invoked.",
-    badge: "Intent locked",
-    output: [
-      "goal: Refine landing navigation contrast & mobile drawer",
-      "constraints: preserve auth, studio, and existing routes",
-      "mode: safe multi-file inspection",
-    ],
-  },
-  {
     id: "analyze",
+    index: "01",
+    label: "Analyze",
+    title: "Clarify objective, scope, and constraints",
+    detail: "Identifies requirements, assumptions, and target language before processing.",
+    badge: "Scoped",
+    output: [
+      "mode: Agent (text-only)",
+      "goal: Research & structure launch strategy",
+      "constraints: verified sources, honest limits",
+    ],
+  },
+  {
+    id: "plan",
     index: "02",
-    label: "Analyze files",
-    title: "Map dependencies with CodeGraph context",
-    detail: "Ranked 4 relevant modules inside the bounded byte budget before proposing any edit.",
-    badge: "4 files indexed",
+    label: "Plan",
+    title: "Decompose request into ordered subtasks",
+    detail: "Builds a clear sequential plan with verifiable criteria.",
+    badge: "3 subtasks",
     output: [
-      "src/components/landing-header.tsx   (rank 0.94)",
-      "src/app/landing.css                 (rank 0.89)",
-      "src/app/page.tsx                    (rank 0.72)",
-      "tests/browser.mjs                   (rank 0.61)",
+      "1. Gather current market & doc context",
+      "2. Synthesize positioning & milestones",
+      "3. Review gaps, risks, and open questions",
     ],
   },
   {
-    id: "tools",
+    id: "process",
     index: "03",
-    label: "Select tools",
-    title: "Activate only the required internal capabilities",
-    detail: "Zero unnecessary agents launched. Static checks, diff engine, and checkpoint tools prepared.",
-    badge: "2 tools selected",
+    label: "Process",
+    title: "Work through each step directly in chat",
+    detail: "Produces thorough reasoning, structured drafts, and cited synthesis without any sandbox or runtime overhead.",
+    badge: "Streaming",
     output: [
-      "activate: context_engine (read-only)",
-      "activate: studio_checkpoint (rollback guard)",
-      "skip:     remote_shell (unavailable in preview)",
+      "✓ Drafted executive summary",
+      "✓ Structured milestone checklist",
+      "✓ Flagged assumptions requiring review",
     ],
   },
   {
-    id: "edit",
+    id: "verify",
     index: "04",
-    label: "Edit code",
-    title: "Apply targeted, reviewable patch with checkpoint",
-    detail: "Creates safety snapshot prior to modifying hairline border states and Escape-key dismissal.",
-    badge: "Checkpoint saved",
+    label: "Verify",
+    title: "Check completeness and deliver report",
+    detail: "Validates against requirements and returns Summary, Deliverables, Verification, and Limitations.",
+    badge: "Report ready",
     output: [
-      "-  border-bottom: 1px solid var(--color-rule);",
-      "+  border-bottom: 1px solid rgba(255,255,255,0.12);",
-      "+  onKeyDown: close drawer on Escape",
-    ],
-  },
-  {
-    id: "validate",
-    index: "05",
-    label: "Validate",
-    title: "Verify syntax, layout overflow, and contracts",
-    detail: "Runs static Cortex checks and local QuickJS assertions where applicable. Results reported honestly.",
-    badge: "Checks passed",
-    output: [
-      "✓ syntax & JSON diagnostics: 0 errors",
-      "✓ keyboard Escape & ARIA expanded: valid",
-      "✓ viewport check (360 / 390 / 768 / 1440): 0px overflow",
+      "✓ All requirements addressed",
+      "✓ No unsupported execution claims",
+      "✓ Final Markdown report delivered in chat",
     ],
   },
 ];
 
-const STUDIO_FILES: Record<
-  string,
-  { path: string; lang: string; lines: string[]; previewTitle: string }
-> = {
-  "src/app.js": {
-    path: "src/app.js",
-    lang: "JavaScript · QuickJS",
-    previewTitle: "Runtime telemetry",
-    lines: [
-      `export function evaluateStatus(ok, latencyMs) {`,
-      `  const state = ok ? "operational" : "degraded";`,
-      `  return { state, latency: \`\${latencyMs}ms\`, mode: "local" };`,
-      `}`,
-      ``,
-      `const result = evaluateStatus(true, 14);`,
-      `console.log(JSON.stringify(result, null, 2));`,
-    ],
-  },
-  "index.html": {
-    path: "index.html",
-    lang: "HTML · Sandboxed",
-    previewTitle: "Document preview",
-    lines: [
-      `<main class="canvas">`,
-      `  <header class="masthead">`,
-      `    <span class="index">ORIVELO / 01</span>`,
-      `    <h1>Intelligence Without Boundaries.</h1>`,
-      `  </header>`,
-      `  <p class="lead">Local QuickJS execution · Sandboxed preview.</p>`,
-      `</main>`,
-    ],
-  },
-  "src/styles.css": {
-    path: "src/styles.css",
-    lang: "CSS · Tokens",
-    previewTitle: "Monochrome scale",
-    lines: [
-      `:root {`,
-      `  --surface: #050506;`,
-      `  --ink: #f5f5f3;`,
-      `  --rule: rgba(255, 255, 255, 0.12);`,
-      `}`,
-      `.canvas {`,
-      `  background: var(--surface); color: var(--ink);`,
-      `}`,
-    ],
-  },
-};
-
 function AssistantDemo() {
-  const [modelId, setModelId] = useState("auto");
   const [contextOn, setContextOn] = useState(true);
   const [showCitations, setShowCitations] = useState(true);
   const [streamLen, setStreamLen] = useState(STREAM_REPLY.length);
@@ -184,8 +107,6 @@ function AssistantDemo() {
     return () => window.clearInterval(timer);
   }, [streaming]);
 
-  const activeModel = MODELS.find((m) => m.id === modelId) ?? MODELS[0];
-
   return (
     <div className="orv-showcase-row">
       <motion.div
@@ -197,18 +118,18 @@ function AssistantDemo() {
       >
         <div className="orv-chapter-meta">
           <span className="orv-index">01</span>
-          <span>ORIVELO ASSISTANT</span>
+          <span>ASSISTANT</span>
           <span className="orv-sim-tag">Simulated demonstration</span>
         </div>
         <h3>Reason clearly. Stream without noise.</h3>
         <p>
-          An uncluttered conversation workspace built for deep research, structured synthesis, and
-          automatic model selection across Orivelo&apos;s Qwen free-tier runtime.
+          A fast, uncluttered online chat workspace for reasoning, writing, research synthesis,
+          and everyday questions powered by Qwen 3.8 27B.
         </p>
         <ul className="orv-detail-list">
-          <li>Real-time SSE streaming with instant cancellation</li>
+          <li>Live token streaming with instant cancellation</li>
           <li>Optional context scoping across thread history &amp; attachments</li>
-          <li>Transparent source citations and model routing labels</li>
+          <li>Grounded web search citations when configured</li>
         </ul>
       </motion.div>
 
@@ -245,15 +166,14 @@ function AssistantDemo() {
 
           <div className="orv-chat-body">
             <div className="orv-msg-user">
-              Compare local QuickJS execution against remote containers for rapid frontend
-              prototyping.
+              How does Assistant mode handle streaming and web search?
             </div>
 
             <div className="orv-msg-ai">
               <div className="orv-msg-head">
                 <Sparkles size={13} aria-hidden="true" />
                 <strong>Orivelo</strong>
-                <span className="orv-muted-mono">{activeModel.label}</span>
+                <span className="orv-muted-mono">Qwen 3.8 27B</span>
               </div>
               <p className="orv-stream-text">
                 {STREAM_REPLY.slice(0, streamLen)}
@@ -271,25 +191,11 @@ function AssistantDemo() {
                 </button>
                 {showCitations && (
                   <div className="orv-cite-list">
-                    <span>[1] quickjs-emscripten-core · WASM worker</span>
-                    <span>[2] Orivelo Execution Matrix · Browser-local policy</span>
+                    <span>[1] Cloudflare Workers AI · Qwen 3.8 27B</span>
+                    <span>[2] Tavily read-only web search · Server-configured</span>
                   </div>
                 )}
               </div>
-            </div>
-
-            <div className="orv-model-bar" role="group" aria-label="Select model">
-              {MODELS.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className={`orv-model-opt ${modelId === m.id ? "is-active" : ""}`}
-                  onClick={() => setModelId(m.id)}
-                >
-                  <span>{m.label}</span>
-                  <small>{m.meta}</small>
-                </button>
-              ))}
             </div>
           </div>
         </div>
@@ -328,18 +234,19 @@ function AgentDemo() {
       >
         <div className="orv-chapter-meta">
           <span className="orv-index">02</span>
-          <span>ORIVELO AGENT</span>
+          <span>AGENT</span>
           <span className="orv-sim-tag">Simulated demonstration</span>
         </div>
-        <h3>Structured execution, step by step.</h3>
+        <h3>Sequential planning, directly in chat.</h3>
         <p>
-          Move from objective to verified change with explicit guardrails: project inspection,
-          selective internal tool activation, safety checkpoints, and honest validation reporting.
+          Break complex research and planning requests into ordered steps, process each part
+          carefully, verify completeness, and receive a clear report — with no code execution or
+          external runtime clutter.
         </p>
         <ul className="orv-detail-list">
-          <li>Dependency-aware context ranking before edits</li>
-          <li>Safety checkpoints and line-level diff inspection</li>
-          <li>Clear separation between static checks and runtime execution</li>
+          <li>Ordered analysis, planning, processing, and verification</li>
+          <li>Honest reporting of assumptions and limitations</li>
+          <li>All results stay inside your conversation history</li>
         </ul>
       </motion.div>
 
@@ -400,7 +307,7 @@ function AgentDemo() {
             <div className="orv-agent-detail" role="tabpanel">
               <div className="orv-agent-detail-head">
                 <span className="orv-badge-mono">{active.badge}</span>
-                <span className="orv-muted-mono">Stage {active.index} / 05</span>
+                <span className="orv-muted-mono">Stage {active.index} / 04</span>
               </div>
               <h4>{active.title}</h4>
               <p>{active.detail}</p>
@@ -415,135 +322,6 @@ function AgentDemo() {
   );
 }
 
-function StudioDemo() {
-  const [activeFile, setActiveFile] = useState<keyof typeof STUDIO_FILES>("src/app.js");
-  const [previewMode, setPreviewMode] = useState<"desktop" | "mobile">("desktop");
-  const file = STUDIO_FILES[activeFile];
-
-  return (
-    <div className="orv-showcase-row">
-      <motion.div
-        className="orv-showcase-copy"
-        initial={{ opacity: 0, x: -24 }}
-        whileInView={{ opacity: 1, x: 0 }}
-        viewport={{ once: true, amount: 0.25 }}
-        transition={{ duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
-      >
-        <div className="orv-chapter-meta">
-          <span className="orv-index">03</span>
-          <span>ORIVELO CODE STUDIO</span>
-          <span className="orv-sim-tag">Interactive representation</span>
-        </div>
-        <h3>Write, inspect, and preview in one instrument.</h3>
-        <p>
-          Powered by CodeMirror 6 in the browser with multi-file tabs, ZIP import/export,
-          checkpoints, diffs, sandboxed HTML/CSS preview, and local QuickJS execution.
-        </p>
-        <ul className="orv-detail-list">
-          <li>Browser-local by default — your code stays yours</li>
-          <li>Isolated QuickJS WebAssembly worker for sync JavaScript</li>
-          <li>Honest capability labels: no remote shell or npm claimed</li>
-        </ul>
-      </motion.div>
-
-      <motion.div
-        className="orv-showcase-stage"
-        initial={{ opacity: 0, y: 30, scale: 0.965 }}
-        whileInView={{ opacity: 1, y: 0, scale: 1 }}
-        viewport={{ once: true, amount: 0.2 }}
-        transition={{ duration: 0.72, ease: [0.22, 1, 0.36, 1] }}
-      >
-        <div className="orv-window orv-studio-window">
-          <div className="orv-window-bar">
-            <span className="orv-window-path">
-              <Code2 size={12} aria-hidden="true" />
-              orivelo / studio / {file.path}
-            </span>
-            <div className="orv-window-controls">
-              <span className="orv-muted-mono">
-                <GitCommitHorizontal size={11} aria-hidden="true" /> checkpoint 2
-              </span>
-              <button
-                type="button"
-                className="orv-chip"
-                onClick={() => setPreviewMode((m) => (m === "desktop" ? "mobile" : "desktop"))}
-              >
-                <Eye size={11} aria-hidden="true" />
-                {previewMode === "desktop" ? "Desktop" : "Mobile"}
-              </button>
-            </div>
-          </div>
-
-          <div className="orv-studio-body">
-            <aside className="orv-studio-tree" aria-label="Explorer">
-              <div className="orv-tree-label">
-                <FolderOpen size={12} aria-hidden="true" />
-                <span>workspace</span>
-              </div>
-              {Object.keys(STUDIO_FILES).map((key) => {
-                const selected = key === activeFile;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    className={`orv-tree-item ${selected ? "is-active" : ""}`}
-                    onClick={() => setActiveFile(key as keyof typeof STUDIO_FILES)}
-                  >
-                    {key.endsWith(".js") ? (
-                      <FileCode2 size={12} aria-hidden="true" />
-                    ) : (
-                      <FileText size={12} aria-hidden="true" />
-                    )}
-                    <span>{key}</span>
-                  </button>
-                );
-              })}
-            </aside>
-
-            <div className="orv-studio-editor">
-              <div className="orv-editor-meta">{file.lang}</div>
-              <pre className="orv-code-view">
-                <code>
-                  {file.lines.map((line, i) => (
-                    <span className="orv-code-line" key={i}>
-                      <span className="orv-line-num">{String(i + 1).padStart(2, "0")}</span>
-                      <span>{line || " "}</span>
-                    </span>
-                  ))}
-                </code>
-              </pre>
-            </div>
-
-            <div className={`orv-studio-preview ${previewMode === "mobile" ? "is-mobile" : ""}`}>
-              <div className="orv-preview-label">Preview · {file.previewTitle}</div>
-              <div className="orv-preview-surface">
-                <span className="orv-preview-eyebrow">ORIVELO / 01</span>
-                <strong>Intelligence Without Boundaries.</strong>
-                <p>
-                  {activeFile === "src/app.js"
-                    ? `{ "state": "operational", "latency": "14ms", "mode": "local" }`
-                    : activeFile === "src/styles.css"
-                      ? "Obsidian #050506 · Crisp #F5F5F3 · Hairline 12%"
-                      : "Sandboxed HTML/CSS rendering active."}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="orv-studio-status">
-            <span>
-              <Terminal size={11} aria-hidden="true" />
-              QuickJS local ready
-            </span>
-            <span>0 syntax errors</span>
-            <span className="orv-status-right">Remote shell offline</span>
-          </div>
-        </div>
-      </motion.div>
-    </div>
-  );
-}
-
 export function ProductShowcase() {
   return (
     <section className="orv-products" id="products" aria-labelledby="products-heading">
@@ -551,20 +329,19 @@ export function ProductShowcase() {
         <div className="orv-section-intro">
           <span className="orv-eyebrow">PRODUCT SUITE</span>
           <h2 id="products-heading">
-            Three instruments.
+            Two modes.
             <br />
-            One unified surface.
+            One focused surface.
           </h2>
           <p>
-            No fragmented dashboards or cluttered toolbars. Switch fluidly between conversation,
-            structured execution, and browser-local development.
+            No cluttered toolbars, no heavy runtimes. Switch effortlessly between fast conversation
+            and sequential planning inside one clean workspace.
           </p>
         </div>
 
         <div className="orv-showcase-stack">
           <AssistantDemo />
           <AgentDemo />
-          <StudioDemo />
         </div>
       </div>
     </section>

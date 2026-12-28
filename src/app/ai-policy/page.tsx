@@ -5,7 +5,7 @@ import { LAST_UPDATED } from "@/lib/site-content";
 
 export const metadata: Metadata = {
   title: "AI Usage & Limitations Policy",
-  description: `How ${BRAND.name} uses AI models via Cloudflare Workers AI, limitations of generated code and answers, and user review responsibilities.`,
+  description: `How ${BRAND.name} uses Qwen 3.8 27B via Cloudflare Workers AI and limitations of generated responses.`,
 };
 
 export default function AiPolicyPage() {
@@ -13,19 +13,17 @@ export default function AiPolicyPage() {
     <MarketingPageShell
       eyebrow="LEGAL · AI POLICY"
       title="AI Usage & Limitations Policy"
-      lead="Plain-language disclosures on how AI-generated responses, plans, code, and autonomous tool calls behave inside Orivelo AI."
+      lead="Plain-language disclosures on how AI-generated responses and research summaries behave inside Orivelo AI."
       updatedAt={LAST_UPDATED}
       showCta={false}
     >
       <div className="orv-prose">
         <section>
-          <h2>1. AI Provider &amp; Routing</h2>
+          <h2>1. AI Provider</h2>
           <p>
-            {BRAND.name} routes inference requests exclusively through{" "}
-            <strong>Cloudflare Workers AI</strong> using the deterministic Orivelo Route Engine.
+            {BRAND.name} runs inference exclusively through{" "}
+            <strong>Cloudflare Workers AI</strong> (<code>@cf/qwen/qwen3.8-27b</code>).
             We do not silently fall back to undisclosed paid providers.
-            Pseudonymous SHA-256 identifiers are sent instead of raw account
-            emails or names.
           </p>
         </section>
 
@@ -33,17 +31,15 @@ export default function AiPolicyPage() {
           <h2>2. Limitations &amp; Accuracy</h2>
           <ul>
             <li>
-              AI-generated answers, diffs, tests, and architecture plans can be
+              AI-generated answers, plans, and research summaries can be
               incomplete, outdated, or factually wrong.
             </li>
             <li>
-              Static checks (CodeGraph / syntax checks) are not equivalent to full
-              runtime verification. Always check whether a result says{" "}
-              <em>runtime-verified</em> or <em>static only</em>.
+              Orivelo AI does not execute code, access private filesystems, or
+              deploy software.
             </li>
             <li>
-              {BRAND.name} does not provide legal, medical, financial, or formal
-              security certification advice.
+              {BRAND.name} does not provide legal, medical, or financial advice.
             </li>
           </ul>
         </section>
@@ -51,16 +47,18 @@ export default function AiPolicyPage() {
         <section>
           <h2>3. Human Oversight &amp; Untrusted Content</h2>
           <p>
-            Untrusted external text (attachments, web research results, tool
-            output) is isolated as data to reduce prompt-injection risk, but no
-            automated defense is infallible. Review all generated code, commands,
-            and diffs carefully before running them or deploying to production.
-            High-risk shell commands require explicit confirmation.
+            Untrusted external text (attachments and web search results) is framed
+            as data to reduce prompt-injection risk, but no automated defense is
+            infallible. Always verify critical facts and suggestions independently.
           </p>
         </section>
 
         <section>
-          <h2>4. Free allocation</h2><p>Inference stops when the free allocation is unavailable. No paid provider is selected.</p>
+          <h2>4. Free Allocation</h2>
+          <p>
+            Inference stops when the free daily allocation is unavailable. No paid
+            provider is selected.
+          </p>
         </section>
       </div>
     </MarketingPageShell>

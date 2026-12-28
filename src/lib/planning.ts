@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { routeIntent } from "./router.ts";
-import type { inspect } from "./cortex.ts";
 
 const line = z.string().trim().min(1).max(512);
 const list = z.array(line).max(12);
@@ -19,35 +18,26 @@ export const planSchema = z.strictObject({
 const domains: [RegExp, string, string][] = [
   [
     /debug|fix|error|crash|bug|ठीक|त्रुटि|बग|theek/i,
-    "Reproduce the failure and isolate the first failing boundary",
-    "Add a regression test that fails before the fix and passes afterwards",
+    "Isolate the root cause and outline targeted corrections",
+    "Verify the proposed fix against the reported symptoms and edge cases",
   ],
   [
-    /mobile|android|ios\b|ऐप|मोबाइल|flutter/i,
-    "Map screen transitions and offline state",
-    "Check permissions, resume and small screens on the target platform",
+    /research|compare|analyze|audit|review/i,
+    "Gather verified facts and separate assumptions from evidence",
+    "Confirm all key claims are supported and limitations are stated",
   ],
   [
-    /website|page|frontend|वेबसाइट|पेज|react|html/i,
-    "Map components, loading and error states",
-    "Check keyboard access and mobile and desktop layouts",
+    /api\b|backend|server|service|database|sql|schema/i,
+    "Specify data flow, validation, and authorization boundaries",
+    "Review success, malformed input, and denied-access cases",
   ],
   [
-    /api\b|backend|server|service|एपीआई|बैकएंड/i,
-    "Specify request, response and authorization boundaries",
-    "Check success, malformed requests and denied access",
-  ],
-  [
-    /database|sql|schema|डेटाबेस|migration/i,
-    "Design schema changes and a rollback path",
-    "Test migration and rollback on disposable data and check owner isolation",
-  ],
-  [
-    /refactor|improve|update|सुधार|बदल/i,
-    "Capture existing public behavior before changing internals",
-    "Compare before and after against existing callers",
+    /plan|roadmap|strategy|launch|workflow/i,
+    "Break the objective into ordered milestones with dependencies",
+    "Check every milestone has clear acceptance criteria",
   ],
 ];
+
 export function understand(prompt: string, previous = "", hasFiles = false) {
   const follow =
     /^(continue|also|and |now |it\b|that |add |ise |isme|aur |फिर|इसे|इसमें|आगे)/i.test(
@@ -67,80 +57,49 @@ export function understand(prompt: string, previous = "", hasFiles = false) {
   return { route, request, parts };
 }
 
-export function preparePlan(
-  request: string,
-  info?: ReturnType<typeof inspect>,
-  notes: string[] = [],
-) {
+export function preparePlan(request: string, notes: string[] = []) {
   const { parts } = understand(request);
   const requirements = parts.slice(0, 8).map((s) => s.slice(0, 500));
-  if (!requirements.length) requirements.push("Clarify the requested change");
+  if (!requirements.length) requirements.push("Clarify the requested task");
   const matches = domains.filter(([pattern]) => pattern.test(request));
-  const files = info?.focus ?? [];
-  const questions = [];
-  const hasStack =
-    /\b(?:react|next(?:\.?js)?|vue|svelte|node|python|typescript|javascript|html|css|sql|postgres|supabase|api|flutter|android|ios|tailwind|cloudflare)\b/i.test(
-      request,
-    );
-  if (!files.length && !hasStack)
-    questions.push("Which existing project or new stack should this target?");
+  const questions: string[] = [];
   if (request.length < 18 && parts.length === 1)
-    questions.push("What observable outcome should change?");
+    questions.push("What specific outcome or format would be most helpful?");
   if (parts.length > 8 || parts.some((s) => s.length > 500))
     questions.push(
-      "Confirm remaining details from the full request before implementation.",
-    );
-  if (/error|bug|crash|बग|त्रुटि/i.test(request) && !/:\d+|stack|trace|at\s+\w+/i.test(request))
-    questions.push(
-      "What input, stack trace and environment reproduce the failure?",
+      "Confirm remaining details from the full request before finalizing.",
     );
   const checks = matches.map((m) => m[2]);
-  const relevantTests = info?.tests.slice(0, 3) ?? [];
-  for (const test of relevantTests)
-    checks.push("Review and explicitly run " + test + " if standalone");
-  const changes = requirements
+  const tasks = requirements
     .slice(0, Math.max(1, 9 - matches.length - notes.slice(0, 2).length))
-    .map(
-      (r, i) =>
-        "Implement " +
-        r.slice(0, 260) +
-        (files[i] ? " · inspect " + files[i] : ""),
-    );
+    .map((r) => "Address: " + r.slice(0, 260));
 
   return planSchema.parse({
     requirements,
     questions,
-    files,
-    dependencies: [
-      ...new Set([
-        ...(info?.frameworks ?? []),
-        ...files.flatMap((f) => info?.graph[f] ?? []),
-      ]),
-    ].slice(0, 12),
+    files: [],
+    dependencies: [],
     risks: [
-      ...(info?.issues ?? []).slice(0, 8),
-      "Check downstream callers for regressions",
-      ...(/auth|login|database|sql/i.test(request)
-        ? ["Check access control and sensitive data handling"]
+      "Note assumptions and uncertainties clearly",
+      ...(/auth|login|database|sql|security/i.test(request)
+        ? ["Flag access control and privacy considerations"]
         : []),
     ],
     steps: [
-      "Confirm scope and baseline" + (files.length ? " in " + files[0] : ""),
+      "Confirm scope, audience, and constraints",
       ...matches.map((m) => m[1]),
-      ...notes.slice(0, 2).map((n) => "Apply project constraint · " + n),
-      ...changes,
-      "Review the diff against acceptance criteria",
+      ...notes.slice(0, 2).map((n) => "Apply constraint · " + n),
+      ...tasks,
+      "Review final response against acceptance criteria",
     ],
-    acceptance: requirements.map((r) => "Demonstrate " + r.slice(0, 495)),
+    acceptance: requirements.map((r) => "Address " + r.slice(0, 495)),
     verification: [
       ...checks,
-      "Review each acceptance criterion against reproducible evidence",
+      "Verify each requirement is answered clearly and honestly",
     ],
     complexity:
-      info?.complexity === "multi-file" || files.length > 2
-        ? "multi-file"
-        : requirements.length > 1 || matches.length > 1 || request.length > 220
-          ? "multi-step"
-          : "focused",
+      requirements.length > 1 || matches.length > 1 || request.length > 220
+        ? "multi-step"
+        : "focused",
   });
 }
