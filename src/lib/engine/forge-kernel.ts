@@ -52,7 +52,9 @@ export class ForgeKernel {
   private active: boolean;
   private processTail: Promise<unknown> = Promise.resolve();
   private booting?: Promise<void>;
+  private hydrated = false;
   private readonly downloaded = new Set<string>();
+  private nextProcessId = 0;
 
   constructor(private readonly options: {
     runtime: Port;
@@ -63,6 +65,7 @@ export class ForgeKernel {
     unsaved: (path: string) => boolean;
     writeLocal: (files: File[]) => WriteResult;
     onPromoted: () => void;
+    onProcess?: (event: { id: number; state: "running" | "finished" | "failed"; exitCode?: number | null }) => void;
   }) { this.active = options.initialGuest; }
   get guestActive() { return this.active; }
 
@@ -72,16 +75,20 @@ export class ForgeKernel {
     const rt = this.options.runtime;
     this.booting = (async () => {
       const state = rt.getSnapshot().state;
+      const entries = this.entries();
       if (state !== "ready" && state !== "running") {
-        const boot = await rt.start({ projectFiles: this.entries() });
+        const boot = await rt.start(entries.length ? { projectFiles: entries } : undefined);
         if (!boot.ok) throw new Error(boot.error || "Linux runtime could not start.");
+        this.hydrated = this.active;
       }
-      if (!this.active) {
-        const entries = this.entries();
+      if (!this.hydrated) {
         if (entries.length) {
           const sync = await rt.syncFilesToGuest(entries);
           if (!sync.ok) throw new Error(sync.error || "Workspace import failed.");
         }
+        this.hydrated = true;
+      }
+      if (!this.active) {
         this.active = true;
         this.options.onPromoted();
       }
@@ -117,7 +124,16 @@ export class ForgeKernel {
     const task = this.processTail.then(async () => {
       this.options.signal.throwIfAborted();
       await this.ensureGuest();
-      return this.options.runtime.exec(command, { ...options, signal: options.signal ? AbortSignal.any([options.signal, this.options.signal]) : this.options.signal });
+      const id = ++this.nextProcessId;
+      this.options.onProcess?.({ id, state: "running" });
+      try {
+        const result = await this.options.runtime.exec(command, { ...options, signal: options.signal ? AbortSignal.any([options.signal, this.options.signal]) : this.options.signal });
+        this.options.onProcess?.({ id, state: result.ok && result.exitCode === 0 ? "finished" : "failed", exitCode: result.exitCode });
+        return result;
+      } catch (error) {
+        this.options.onProcess?.({ id, state: "failed" });
+        throw error;
+      }
     });
     this.processTail = task.catch(() => undefined);
     return task;

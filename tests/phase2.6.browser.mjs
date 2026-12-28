@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 import { startFixture } from "./fixture.mjs";
+import { verifyCompiledWorkspace } from "./evolution31.browser.mjs";
 import { runEvolutionBenchmarks } from "./evolution3.browser.mjs";
 
 const { baseURL, stop } = await startFixture(3457);
@@ -9,6 +10,7 @@ let browser;
 try {
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   await runEvolutionBenchmarks(browser, baseURL);
+  await verifyCompiledWorkspace(browser, baseURL);
   for (const width of [390, 1440]) {
     const context = await browser.newContext({ baseURL, viewport: { width, height: 844 } });
     const page = await context.newPage();

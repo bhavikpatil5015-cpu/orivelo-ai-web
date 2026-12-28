@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState } from "react";
 import dynamic from "next/dynamic";
 import {
   CheckCircle2,
@@ -179,10 +179,7 @@ export function ChatArtifactsPanel({
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
 
-  const activeFileObj = useMemo(
-    () => filesArt?.files.find((f) => f.path === selectedFile) ?? filesArt?.files[0] ?? null,
-    [filesArt, selectedFile],
-  );
+  const activeFileObj = filesArt?.files.find((f) => f.path === selectedFile) ?? filesArt?.files[0] ?? null;
 
   if (!artifacts.length) return null;
 
@@ -431,7 +428,7 @@ export function ChatArtifactsPanel({
           ) : (
             <div className="cloud-preview-empty">
               <p className="cloud-preview-empty-title">
-                {previewError ? "Preview unavailable" : previewStatus === "ready" ? "Preview unavailable" : "Preview stopped"}
+                {previewError || previewStatus === "ready" ? "Preview unavailable" : "Preview stopped"}
               </p>
               <p className="cloud-preview-empty-sub">
                 {previewError ??

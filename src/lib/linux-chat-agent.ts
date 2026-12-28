@@ -359,6 +359,7 @@ export async function runLinuxChatAgent(
       return { ok: !result.skipped.length, synced: result.synced, error: result.skipped.length ? "Workspace file could not be saved" : undefined };
     },
     onPromoted: () => { unifiedRoute.runtime = "linux"; emit("Orivelo Linux ready"); },
+    onProcess: event => emit(`Process ${event.id}: ${event.state}${event.exitCode != null ? " (exit " + event.exitCode + ")" : ""}`),
   });
   let compiledPreview: Array<{ path: string; content: string }> | null = null;
   const autoInstalledAlpine = new Set<string>();
@@ -858,6 +859,8 @@ export async function runLinuxChatAgent(
           }
           delete completedFileHashes[path];
           previewReady = false;
+          compiledPreview = null;
+          buildSucceeded = false;
           persistCheckpoint(null, iter + 1);
           await saveCloud();
           toolResults.push(`[delete_file] OK ${path}`);

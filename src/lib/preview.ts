@@ -395,7 +395,7 @@ export function buildLivePreview(
 
   const inlineScripts = scriptBlocks
     .map((b) => {
-      const safeCode = b.code.replaceAll("</script", "<\\/script");
+      const safeCode = b.code.replace(/<\/script/gi, "<\\/script");
       // Wrap each script in a safe try/catch for clear runtime error reporting.
       if (b.isModule) {
         return `<script type="module">\n${safeCode}\n</script>`;
