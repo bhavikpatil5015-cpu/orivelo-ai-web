@@ -58,6 +58,7 @@ export function researchPlan(input: Job) {
       "Use a short public query without attachments or credentials.",
     );
   if (
+    browser &&
     /\b(?:buy|purchase|pay|book|sign in|log in|login|send|submit|upload|post|delete|subscribe|download|fill|type into)\b/i.test(
       p,
     )
@@ -125,10 +126,35 @@ const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const SEARCH_CACHE_MAX = 64;
 const searchCache = new Map<string, { until: number; results: Evidence[] }>();
 
+export function cleanSearchQuery(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(
+      /^(?:please\s+|can you\s+|could you\s+)?(?:search (?:the )?(?:web|online)(?:\s+for)?|web search(?:\s+for)?|look up(?:\s+the)?|find sources(?:\s+for|\s+on)?|research)\s+/i,
+      "",
+    )
+    .replace(/\s+(?:with citations?|and cite sources?|search karo)\s*[?.!]*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length >= 2 ? cleaned : raw.trim();
+}
+
+export function getCachedSearchResults(
+  query: string,
+  docsOnly = false,
+  now = Date.now(),
+): Evidence[] | null {
+  const cacheKey = JSON.stringify([docsOnly, cleanSearchQuery(query).toLowerCase()]);
+  const hit = searchCache.get(cacheKey);
+  if (hit && hit.until > now) return hit.results;
+  return null;
+}
+
 const SEARCH_RATE_WINDOW_MS = 60 * 60 * 1000;
 const SEARCH_RATE_MAX_PER_ACCOUNT = 20;
 const SEARCH_DAILY_WINDOW_MS = 24 * 60 * 60 * 1000;
 const SEARCH_DAILY_MAX_GLOBAL = 40;
+const SEARCH_MAX_ACCOUNTS = 512;
 const accountSearchLog = new Map<string, number[]>();
 let globalSearchLog: number[] = [];
 
@@ -276,6 +302,18 @@ function enforceSearchQuota(scope: string) {
   recent.push(now);
   accountSearchLog.set(account, recent);
   globalSearchLog.push(now);
+  if (accountSearchLog.size > SEARCH_MAX_ACCOUNTS) {
+    for (const [k, list] of accountSearchLog) {
+      if (!list.length || now - list[list.length - 1] >= SEARCH_RATE_WINDOW_MS) {
+        accountSearchLog.delete(k);
+      }
+      if (accountSearchLog.size <= Math.floor(SEARCH_MAX_ACCOUNTS * 0.75)) break;
+    }
+    if (accountSearchLog.size > SEARCH_MAX_ACCOUNTS) {
+      const oldest = accountSearchLog.keys().next().value;
+      if (oldest !== undefined) accountSearchLog.delete(oldest);
+    }
+  }
 }
 
 export async function search(
@@ -290,7 +328,8 @@ export async function search(
       503,
       "Web search unavailable. No free search key configured.",
     );
-  const cacheKey = JSON.stringify([docsOnly, query.trim().toLowerCase()]);
+  const normalizedQuery = cleanSearchQuery(query);
+  const cacheKey = JSON.stringify([docsOnly, normalizedQuery.toLowerCase()]);
   const now = Date.now();
   const hit = searchCache.get(cacheKey);
   if (hit && hit.until > now) {
@@ -303,7 +342,7 @@ export async function search(
     console.info("[orivelo:research] search_request", {
       attempt,
       docsOnly,
-      queryLength: query.length,
+      queryLength: normalizedQuery.length,
     });
     const reqTimeout = withTimeout(signal, 12000);
     let response: Response;
@@ -317,7 +356,7 @@ export async function search(
           Authorization: "Bearer " + key,
         },
         body: JSON.stringify({
-          query,
+          query: normalizedQuery,
           include_domains: docsOnly ? [...hosts] : undefined,
           max_results: 5,
           search_depth: "basic",
@@ -478,14 +517,40 @@ export async function research(
       after: [],
       run: async () => {
         hits = await cached("search", async () => {
+          const runSearch = tools.search ?? search;
+          const cleaned = cleanSearchQuery(plan.query);
+          const subQueries =
+            plan.compare && !plan.urls.length
+              ? decomposeResearchQuery(cleaned).slice(0, 2)
+              : [cleaned];
+          const allCached =
+            runSearch === search
+              ? subQueries.map((q) => getCachedSearchResults(q, plan.browser))
+              : null;
+          if (allCached && allCached.every(Boolean)) {
+            send({ stage: "Using cached web search results" });
+            return deduplicateEvidence(allCached.flatMap((r) => r ?? []));
+          }
           enforceSearchQuota(scope);
           if (quota) await quota.check();
-          const res = await (tools.search ?? search)(
-            plan.query,
-            signal,
-            send,
-            plan.browser,
-          );
+          let res: Evidence[];
+          if (subQueries.length > 1) {
+            const settled = await Promise.allSettled(
+              subQueries.map((q) => runSearch(q, signal, send, plan.browser)),
+            );
+            const combined = settled.flatMap((s) =>
+              s.status === "fulfilled" ? s.value : [],
+            );
+            if (!combined.length) {
+              const firstErr = settled.find((s) => s.status === "rejected");
+              throw firstErr && firstErr.status === "rejected"
+                ? firstErr.reason
+                : new Problem(422, "No usable public search results.");
+            }
+            res = deduplicateEvidence(combined);
+          } else {
+            res = await runSearch(subQueries[0], signal, send, plan.browser);
+          }
           if (quota) await quota.record();
           return res;
         });
@@ -625,7 +690,7 @@ export async function research(
     if (structured) return JSON.stringify({ evidence });
     const sanitizeText = (value: string) =>
       value
-        .replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
+        .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
         .replace(/[\p{P}\p{S}]/gu, (c) =>
           /^[!-~]$/.test(c) ? "&#" + c.codePointAt(0) + ";" : c,
         );
