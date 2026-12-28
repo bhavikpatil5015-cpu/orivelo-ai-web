@@ -323,7 +323,7 @@ begin
     raise exception 'Invalid worker_id';
   end if;
 
-  select * into v_settings from public.automation_settings where singleton = true;
+  select * into v_settings from public.automation_settings where singleton = true for update;
   if found and v_settings.kill_switch then
     return;
   end if;
