@@ -94,3 +94,20 @@ test("globals.css removes undefined --panel, defines Phase 03/admin styles, and 
   assert.match(css, /Noto Sans Arabic/);
   assert.match(css, /border-inline-start:/);
 });
+
+test("workspace navigation separates chat history from full-width modules and closes the drawer", () => {
+  const layout = fs.readFileSync("src/components/workspace/layout.tsx", "utf8");
+  const sidebar = fs.readFileSync("src/components/workspace/sidebar.tsx", "utf8");
+  const css = fs.readFileSync("src/app/globals.css", "utf8");
+  assert.match(layout, /const isChat = view === "assistant" \|\| view === "agent"/);
+  assert.match(layout, /\{isChat && \(\s*<Sidebar/);
+  assert.match(layout, /setView\(v\);\s*if \(mobile\) closeMenu\(\)/);
+  assert.match(layout, /setView\(c.mode\);\s*if \(mobile\) closeMenu\(\)/);
+  assert.match(layout, /inert=\{mobile\}/);
+  assert.match(layout, /aria-controls="workspace-navigation"/);
+  assert.match(sidebar, /const isCollapsed = collapsed && !mobile/);
+  assert.doesNotMatch(sidebar, /navigate\("(automations|settings|profile)"\)/);
+  assert.match(css, /width: min\(336px, calc\(100vw - 32px\)\)/);
+  assert.match(css, /\.workspace-nav-shell\.mobile-open \{ transform: none; visibility: visible; pointer-events: auto; \}/);
+  assert.match(css, /\.auto-page \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+});
