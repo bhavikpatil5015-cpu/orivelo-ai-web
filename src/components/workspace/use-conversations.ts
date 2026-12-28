@@ -415,7 +415,7 @@ export function useConversations(
         if (signal.aborted) return;
         // Smoothly finish draining buffered content before committing to the message list
         // so there is zero flash, raw-text swap, or component jump on completion.
-        if (!structured && content.trim()) {
+        if (!structured && !ranLinuxAgent && content.trim()) {
           await waitForDrain(content);
           if (signal.aborted) return;
         } else {
@@ -721,3 +721,4 @@ export function useConversations(
   };
 }
 export type Chat = ReturnType<typeof useConversations>;
+

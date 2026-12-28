@@ -295,11 +295,13 @@ export async function runLinuxChatAgent(
     if (!cloud) return;
     try {
       await cloud.save(unifiedRoute.runtime, remaining(), complete, events);
-    } catch {
+      syncWarning = "";
+    } catch (error) {
       options.signal.throwIfAborted();
       syncWarning = "Cloud save failed. Local files retained. Check sync before changing devices.";
       emit(syncWarning);
-      cloud = undefined;
+      // Transient failures must not disable persistence for every remaining file.
+      if ((error as { status?: number }).status === 409) cloud = undefined;
     }
   };
   const priorCheckpoint = loadAgentCheckpoint(options.userId, projectId);
@@ -605,7 +607,7 @@ export async function runLinuxChatAgent(
         options.signal.throwIfAborted();
         if (
           attempt + 1 < maxFetchAttempts &&
-          (err instanceof TypeError || ([502, 503, 504].includes((err as {status?:number})?.status ?? 0) && !/Incomplete response|model stopped before completing|empty response/i.test(String(err)))) &&
+          (err instanceof TypeError || ([502, 503, 504].includes((err as {status?:number})?.status ?? 0) && !/Incomplete response|model stopped before completing|empty response|connection ended before a complete result/i.test(String(err)))) &&
           !turnSignal.aborted
         ) {
           emit(`Reconnecting to model runtime (${attempt + 1}/${maxFetchAttempts - 1})…`);
@@ -618,7 +620,7 @@ export async function runLinuxChatAgent(
         if (err instanceof TypeError) {
           throw new Error("Connection to the model runtime was interrupted. Saved project files are preserved; retry when connected.", { cause: err });
         }
-        if (err instanceof Error && /Incomplete response from Workers AI|model stopped before completing|empty response/i.test(err.message)
+        if (err instanceof Error && /Incomplete response from Workers AI|model stopped before completing|empty response|connection ended before a complete result/i.test(err.message)
             && recoveryAttempts < 4 && iter + 1 < maxIter) {
           recoveryAttempts++;
           recordExecutionEvent(events, "model.recovery", "Incomplete model action");
@@ -632,6 +634,7 @@ export async function runLinuxChatAgent(
       }
     }
     if (!turn) continue;
+    if (turn.ok === false) throw new Error("Model runtime rejected the action. Saved files are preserved.");
     if (turn.modelUsed) lastModelUsed = turn.modelUsed;
     if (turn.text?.trim()) lastText = turn.text.trim();
 
@@ -679,6 +682,7 @@ export async function runLinuxChatAgent(
       options.signal.throwIfAborted();
       const toolName = call.function?.name as LinuxToolName;
       if (!LINUX_TOOL_NAMES.includes(toolName)) {
+        nativeActions = false;
         toolResults.push(`ERROR (${call.function?.name}): Unsupported Linux tool.`);
         continue;
       }
@@ -689,6 +693,7 @@ export async function runLinuxChatAgent(
         if (!validated.success) throw new Error("Arguments did not match the tool schema");
         parsedInput = validated.data as Record<string, unknown>;
       } catch (err) {
+        nativeActions = false;
         toolResults.push(
           `ERROR (${toolName}): Invalid JSON arguments (${err instanceof Error ? err.message : "parse error"}).`,
         );
@@ -735,7 +740,7 @@ export async function runLinuxChatAgent(
         }
         continue;
       }
-      if (kernel.guestActive || ["delete_file", "exec", "install_deps", "run_tests"].includes(toolName) || (toolName === "start_dev_server" && parsedInput.command)) {
+      if (kernel.guestActive || ["exec", "install_deps", "run_tests"].includes(toolName) || (toolName === "start_dev_server" && parsedInput.command)) {
         await kernel.ensureGuest();
       }
       if (toolName === "write_file") {
@@ -845,18 +850,19 @@ export async function runLinuxChatAgent(
           toolResults.push(`[delete_file] ERROR: Unsaved IDE edit on ${path}: save or reconcile before deleting.`);
           continue;
         }
-        const del = await kernel.exec(`rm -f -- ${shellSingleQuote(`/workspace/${path}`)}`, {
+        const useGuest = kernel.guestActive || (rt.getSnapshot().state === "ready" && !fileContents.has(path));
+        const del = useGuest ? await kernel.exec(`rm -f -- ${shellSingleQuote(`/workspace/${path}`)}`, {
           approved: true,
           signal: options.signal,
-        });
+        }) : { ok: true, exitCode: 0, error: undefined };
         if (del.ok && del.exitCode === 0) {
-          fileContents.delete(path);
-          changedFiles.add(path);
           const localDel = deleteLocalProjectFile(options.userId, projectId, path);
           if (!localDel.ok) {
-            toolResults.push(`[delete_file] ERROR: Deleted in Linux, but IDE sync failed: ${localDel.error ?? "storage error"}`);
+            toolResults.push(`[delete_file] ERROR: IDE deletion sync failed: ${localDel.error ?? "storage error"}`);
             continue;
           }
+          fileContents.delete(path);
+          changedFiles.add(path);
           delete completedFileHashes[path];
           previewReady = false;
           compiledPreview = null;
@@ -1117,6 +1123,10 @@ export async function runLinuxChatAgent(
       }
     }
 
+    if (!wc && !kernel.guestActive && !hasPackageJson && previewReady && !remaining().length && !remainingLinks().length && !actionErrors.length &&
+        toolResults.some(result => /^\[(?:preview_url|start_dev_server)\] OK/.test(result)) &&
+        toolResults.every(result => /^\[(?:write_file|patch_file|preview_url|start_dev_server)\] OK/.test(result))) break;
+
     if (toolResults.length > 0) {
       if (!wc && !kernel.guestActive && !hasPackageJson && fileContents.has("index.html") &&
           toolResults.some(result => /^\[(?:write_file|patch_file)\] OK/.test(result))) {
@@ -1136,7 +1146,10 @@ export async function runLinuxChatAgent(
     }
   }
 
-  if (changedFiles.size === 0) {
+  const resumedStatic = Boolean(priorCheckpoint && priorCheckpoint.prompt.trim() === options.prompt.trim() &&
+    !wc && !kernel.guestActive && !hasPackageJson && fileContents.has("index.html") && !remaining().length && !remainingLinks().length &&
+    Object.entries(priorCheckpoint.completedFileHashes).some(([path, hash]) => fileContents.has(path) && hashContentFast(fileContents.get(path)!) === hash));
+  if (changedFiles.size === 0 && !resumedStatic) {
     const errDetail = lastActionErrors.length
       ? ` Action validation error(s): ${lastActionErrors.join("; ")}`
       : "";
@@ -1265,8 +1278,8 @@ export async function runLinuxChatAgent(
   }
 
   const summary =
-    lastText ||
-    `Updated ${changedFiles.size} file(s) in ${kernel.guestActive ? "Orivelo Linux (/workspace) and synced to Orivelo IDE." : "Orivelo IDE."}`;
+    previewReady ? `Project ready in Chat. ${fileContents.size} source file(s), ${changedFiles.size} updated.` :
+    lastText || `Updated ${changedFiles.size} file(s) in the project workspace.`;
 
   taskGraph = transitionTaskNode(taskGraph, "verify", "done", {
     evidence: `${changedFiles.size} file(s), ${commandsExecuted} command(s)`,

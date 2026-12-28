@@ -59,7 +59,7 @@ try {
 
     await composer.fill("Build a static HTML CSS website with a button and title");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
-    await page.getByText("Built the website.", { exact: false }).first().waitFor();
+    await page.getByText("Project ready in Chat.", { exact: false }).first().waitFor();
     await page.getByRole("tab", { name: "Preview" }).click();
     const preview = page.frameLocator(".cloud-artifact-card iframe[title='Project preview']");
     await preview.getByRole("heading", { name: "Orivelo fixture" }).waitFor();
@@ -67,7 +67,7 @@ try {
     await preview.getByRole("heading", { name: "Working" }).waitFor();
     await preview.getByRole("link", { name: "Checkout" }).click();
     await preview.getByRole("heading", { name: "Review cart" }).waitFor();
-    assert.equal(turns, 3);
+    assert.equal(turns, 2);
     assert.equal(vmDownloads, 0);
     await composer.fill("Unsaved chat draft");
     await page.getByRole("button", { name: "Open in IDE" }).click();
@@ -76,7 +76,7 @@ try {
     await page.getByRole("button", { name: "Back to Chat" }).click();
     await composer.waitFor();
     assert.equal(await composer.inputValue(), "Unsaved chat draft");
-    await page.getByText("Built the website.", { exact: false }).first().waitFor();
+    await page.getByText("Project ready in Chat.", { exact: false }).first().waitFor();
     await context.close();
     console.log(`PASS cold static build → interactive chat preview → IDE → restored chat at ${width}px`);
   }

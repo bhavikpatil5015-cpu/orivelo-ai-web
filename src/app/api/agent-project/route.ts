@@ -36,7 +36,7 @@ export const GET = route(async req => {
 });
 
 export const POST = route(async req => {
-  const { client } = await identity(req);
+  const { client, id } = await identity(req);
   const data = await body(req, schema, 2_000_000);
   let revision = data.revision;
   if (Object.keys(data.changes).length) {
@@ -49,6 +49,12 @@ export const POST = route(async req => {
       throw new Problem(503, "Could not save project files.");
     }
     revision = Number(saved.data);
+  } else {
+    // A checkpoint must not announce successful delivery after its files were
+    // deleted or replaced by another session. No data is restored on conflict.
+    const current = await client.from("studio_projects").select("revision").eq("owner_id", id).eq("id", data.project).maybeSingle();
+    if (current.error) throw new Problem(503, "Project storage unavailable.");
+    if (!current.data || Number(current.data.revision) !== revision) throw new Problem(409, "Cloud project changed.");
   }
   const checkpoint = await client.rpc("project_checkpoint_upsert", {
     p_project_id: data.project, p_session_id: data.session, p_runtime: data.runtime,
