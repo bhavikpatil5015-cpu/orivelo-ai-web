@@ -1,3 +1,4 @@
+import type { ExecutionEvent } from "./completion.ts";
 import { detectMissingProjectReferences } from "./task-graph.ts";
 
 export function pendingFiles(files: ReadonlyMap<string, string>, planned: readonly string[]) {
@@ -44,14 +45,14 @@ export async function openAgentProject(
   return {
     restored,
     pending: Array.isArray(snapshot.pending) ? snapshot.pending.filter(p => typeof p === "string" && safe(p)) : [],
-    async save(runtime: string, pending: string[], complete: boolean) {
+    async save(runtime: string, pending: string[], complete: boolean, events?: ExecutionEvent[]) {
       const changes = Object.create(null) as Record<string, string | null>;
       for (const [path, content] of local) {
         if (safe(path) && baseline.get(path) !== content) changes[path] = content;
       }
       for (const path of baseline.keys()) if (!local.has(path)) changes[path] = null;
       const result = await request("/api/agent-project", {
-        project, session, title: snapshot.title || title, revision, runtime, changes, pending, complete,
+        project, session, title: snapshot.title || title, revision, runtime, changes, pending, complete, ...(events?.length ? { events } : {}),
       });
       if (!Number.isSafeInteger(result.revision)) throw new Error("Invalid cloud revision.");
       revision = result.revision;
@@ -102,3 +103,4 @@ export async function checkPreviewStartup(html: string, nonce: string, signal: A
   });
   return true;
 }
+

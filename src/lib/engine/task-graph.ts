@@ -49,6 +49,7 @@ export interface AgentExecutionCheckpoint {
   nodes: AgentTaskNode[];
   completedFileHashes: Record<string, string>;
   pendingFiles?: string[];
+  events?: import("./completion.ts").ExecutionEvent[];
   failedOperation?: {
     phase: AgentPhaseId;
     detail: string;
@@ -266,3 +267,4 @@ export function detectMissingProjectReferences(
 
   return missing;
 }
+
