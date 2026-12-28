@@ -15,7 +15,7 @@
  * - Keeps an isolate-local guard as a fast secondary safeguard (never treated
  *   as an account-wide guarantee on its own)
  * - Computes adaptive output token budgets by task category and remaining free
- *   neuron budget (768 for simple chat up to 4,096 for coding/app generation)
+ *   neuron budget (1,536 for multilingual chat up to 4,096 for code/agent work)
  * - Performs bounded automatic continuation (max 2 hops) on `length` truncation
  *   when safe (non-structured, no pending tool calls, sufficient budget)
  * - Detects Cloudflare free-tier exhaustion codes (4006 / 3036 / HTTP 429)
@@ -225,29 +225,29 @@ export function computeAdaptiveOutputBudget(params: {
     switch (params.taskCategory) {
       case "conversation":
       case "translation":
-        baseCap = 768;
+        // Higher cap avoids mid-answer truncation on Indic/CJK/Arabic scripts
+        // (1.5-3x more tokens than English); short replies still stop at EOS.
+        baseCap = 1536;
         break;
       case "writing":
       case "research":
-        baseCap = 1536;
+        baseCap = 2560;
         break;
       case "math":
       case "reasoning":
       case "image_analysis":
-        baseCap = 2048;
+        baseCap = 3072;
         break;
       case "code_generation":
       case "debugging":
       case "codebase_analysis":
-        baseCap = 3072;
-        break;
       case "software_development":
       case "project_modification":
       case "multi_step_dev":
         baseCap = 4096;
         break;
       default:
-        baseCap = params.inputBytes < 1400 ? 1536 : 3072;
+        baseCap = params.inputBytes < 1400 ? 2048 : 3072;
         break;
     }
   }
@@ -1194,7 +1194,7 @@ async function runSingleWorkersAiHop(params: {
           const visible = thinkFilter.push(event.response);
           if (visible) {
             text += visible;
-            if (text.length > 24_000) throw new Problem(502, "Response too long.");
+            if (text.length > 36_000) throw new Problem(502, "Response too long.");
             params.delta(visible);
           }
         }
@@ -1230,7 +1230,7 @@ async function runSingleWorkersAiHop(params: {
             const visible = thinkFilter.push(choice.delta.content);
             if (visible) {
               text += visible;
-              if (text.length > 24_000) throw new Problem(502, "Response too long.");
+              if (text.length > 36_000) throw new Problem(502, "Response too long.");
               params.delta(visible);
             }
           }
@@ -1268,7 +1268,7 @@ async function runSingleWorkersAiHop(params: {
       const flushed = thinkFilter.flush();
       if (flushed) {
         text += flushed;
-        if (text.length > 24_000) throw new Problem(502, "Response too long.");
+        if (text.length > 36_000) throw new Problem(502, "Response too long.");
         params.delta(flushed);
       }
       if (thinkFilter.reasoning) {
@@ -1310,7 +1310,7 @@ async function runSingleWorkersAiHop(params: {
         const cleaned = stripThinkBlocks(rawText);
         text = cleaned.text;
         if (cleaned.reasoning) reasoning = cleaned.reasoning;
-        if (text.length > 24_000) throw new Problem(502, "Response too long.");
+        if (text.length > 36_000) throw new Problem(502, "Response too long.");
         if (text) params.delta(text);
       }
       if (typeof obj.reasoning_content === "string") {
@@ -1572,7 +1572,7 @@ export async function runWorkersAiCompletion(
       messages: activeMessages,
       signal: combinedSignal,
       delta: (chunk) => {
-        if (hop === 0) {
+        if (hop === 0 || (emptyReasoningRecoveryUsed && !totalText.trim())) {
           delta(chunk);
         }
       },
@@ -1596,7 +1596,6 @@ export async function runWorkersAiCompletion(
       totalText = hopResult.text;
     } else if (emptyReasoningRecoveryUsed && !totalText.trim()) {
       totalText = hopResult.text;
-      if (totalText) delta(totalText);
       continuationsUsed += 1;
     } else {
       const fresh = removePrefixOverlap(totalText, hopResult.text);
@@ -1605,7 +1604,7 @@ export async function runWorkersAiCompletion(
         stillTruncated = true;
         break;
       }
-      if (totalText.length + fresh.length > 24_000) {
+      if (totalText.length + fresh.length > 36_000) {
         stillTruncated = true;
         break;
       }
@@ -1676,7 +1675,7 @@ export async function runWorkersAiCompletion(
     if (
       hop >= totalHopAllowance ||
       finalToolCalls.length > 0 ||
-      totalText.length >= 22_000 ||
+      totalText.length >= 32_000 ||
       remainingNeurons < estimateWorkersAiNeurons(estInputTokens, WORKERS_AI_MIN_OUTPUT_TOKENS)
     ) {
       break;
@@ -1694,11 +1693,21 @@ export async function runWorkersAiCompletion(
   }
 
   const partial = Boolean(options?.actionTurn && stillTruncated && totalText.trim());
+  // Preserve substantial non-structured answers that hit free-tier output/hop
+  // limits instead of discarding streamed work with a 502 error.
   if (stillTruncated && !partial) {
-    throw new Problem(
-      502,
-      "The model stopped before completing the response within the free output budget. Request a smaller or sequential change.",
-    );
+    if (!options?.structured && totalText.trim().length >= 200) {
+      const note =
+        "\n\n*Response paused at the current free-tier output limit. Reply **continue** to keep going.*";
+      totalText += note;
+      delta(note);
+      finishedCleanly = true;
+    } else {
+      throw new Problem(
+        502,
+        "The model stopped before completing the response within the free output budget. Request a smaller or sequential change.",
+      );
+    }
   }
   if ((!finishedCleanly && !partial) || (!totalText.trim() && finalToolCalls.length === 0)) {
     const diagReason =

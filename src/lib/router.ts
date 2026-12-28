@@ -21,12 +21,12 @@ const AGENT_PATTERNS: RegExp[] = [
   /\b(step[\s-]by[\s-]step|plan|roadmap|milestones|checklist|workflow|strategy|architecture\s+plan|break\s+down|decompose|compare|analyze|analyse|audit|review\s+this|summarize\s+the\s+attached|research\s+plan|launch\s+plan|proposal|specification|prd|technical\s+spec)\b/i,
   /\b(plan|roadmap|checklist|steps?|research|analysis|compare|review|summary)\b.*\b(banao|banado|karo|do|chahiye|batao)\b/i,
   /\b(step[\s-]by[\s-]step|detail\s+mein|vistar\s+se|poora\s+plan|pura\s+plan)\b/i,
-  /(योजना|रोडमैप|चरण|चेकलिस्ट|विश्लेषण|तुलना|समीक्षा|रणनीति|प्रस्ताव)/u,
+  /(योजना|रोडमैप|चरण|चेकलिस्ट|विश्लेषण|तुलना|समीक्षा|रणनीति|प्रस्ताव|યોજના|રોડમેપ|વિશ્લેષણ|તુલના|સમીક્ષા|পরিকল্পনা|বিশ্লেষণ|திட்டம்|பகுப்பாய்வு|ప్రణాళిక|విశ్లేషణ|योजने|ആസൂത്രണം)/u,
 ];
 
 const SIMPLE_QA_PATTERNS: RegExp[] = [
-  /^(hi|hello|hey|namaste|नमस्ते|hola|yo|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|shukriya|dhanyawad)[\s!.?]*$/i,
-  /^(what\s+is|what's|who\s+is|why\s+is|when\s+did|define|explain\s+briefly|kya\s+hai|matlab\s+kya)\b/i,
+  /^(hi|hello|hey|namaste|नमस्ते|નમસ્તે|नमस्कार|নমস্কার|வணக்கம்|నమస్కారం|hola|bonjour|hallo|ciao|konnichiwa|annyeong|merhaba|salaam|yo|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|shukriya|dhanyawad|aabhar|આભાર|धन्यवाद)[\s!.?]*$/i,
+  /^(what\s+is|what's|who\s+is|why\s+is|when\s+did|define|explain\s+briefly|kya\s+hai|matlab\s+kya|su\s+che|shu\s+che)\b/i,
 ];
 
 const EXPLICIT_OFFLINE_RE =

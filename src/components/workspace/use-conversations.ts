@@ -497,7 +497,9 @@ export function useConversations(
         createdAt: Date.now(),
         replyTo: meta.promptId,
       };
-      void update((state) => deliver(state, id, partialAnswer));
+      void update((state) => deliver(state, id, partialAnswer), {
+        immediate: true,
+      });
     }
   }, [current, pending, update]);
 

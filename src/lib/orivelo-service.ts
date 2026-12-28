@@ -101,7 +101,7 @@ export async function generateText(
     if (event.reset) content = "";
     if (event.stage) {
       stage = event.stage;
-      steps.push(stage);
+      if (steps.at(-1) !== stage) steps.push(stage);
       if (event.site && event.site !== site) {
         site = event.site;
         image = undefined;

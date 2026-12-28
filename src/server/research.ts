@@ -49,7 +49,7 @@ export function researchPlan(input: Job) {
   if (
     input.files.length ||
     p.length > 500 ||
-    /[@`\n]|(?:password|secret|token|api[ _-]?key|bearer|cookie|credential|private key|sk-|eyJ\w+\.|\d{8}|[\w-]{32,})/i.test(
+    /[@`\n]|(?:password|secret|token|api[ _-]?key|bearer|cookie|credential|private key|sk-|eyJ\w+\.|tvly-|sb_secret_|\b\d{13,19}\b|[\w-]{32,})/i.test(
       p,
     )
   )
@@ -133,7 +133,14 @@ export function cleanSearchQuery(raw: string): string {
       /^(?:please\s+|can you\s+|could you\s+)?(?:search (?:the )?(?:web|online)(?:\s+for)?|web search(?:\s+for)?|look up(?:\s+the)?|find sources(?:\s+for|\s+on)?|research)\s+/i,
       "",
     )
-    .replace(/\s+(?:with citations?|and cite sources?|search karo)\s*[?.!]*$/i, "")
+    .replace(
+      /^(?:वेब\s+पर\s+खोज(?:ो|ें|िए)?|ऑनलाइन\s+खोज(?:ो|ें)?|सर्च\s+करो)\s+/u,
+      "",
+    )
+    .replace(
+      /\s+(?:with citations?|and cite sources?|search karo|वेब\s+पर\s+खोज(?:ो|ें)?|સર્ચ\s+કરો|શોધો)\s*[?.!।]*$/iu,
+      "",
+    )
     .replace(/\s+/g, " ")
     .trim();
   return cleaned.length >= 2 ? cleaned : raw.trim();
@@ -213,27 +220,51 @@ export function fingerprintContent(text: string): string {
   return tokens.join("|");
 }
 
+const AUTHORITATIVE_HOSTS = new Set([
+  "w3.org",
+  "ietf.org",
+  "arxiv.org",
+  "nodejs.org",
+  "typescriptlang.org",
+  "supabase.com",
+  "postgresql.org",
+  "developer.chrome.com",
+  "web.dev",
+  "docs.github.com",
+  "openai.com",
+  "anthropic.com",
+  "huggingface.co",
+  "who.int",
+  "un.org",
+  "nist.gov",
+]);
+
 export function scoreSourceAuthority(url: string, text: string): {
   score: number;
   official: boolean;
   outdatedWarning: string | null;
 } {
   let official = false;
+  let authoritative = false;
   try {
     const host = new URL(url).hostname.toLowerCase();
     official =
       host !== "example.com" &&
       !host.endsWith(".example.com") &&
       [...hosts].some((h) => host === h || host.endsWith("." + h));
+    authoritative =
+      /\.(?:gov|edu)$/i.test(host) ||
+      [...AUTHORITATIVE_HOSTS].some((h) => host === h || host.endsWith("." + h));
   } catch {
     official = false;
   }
   const years = [...text.matchAll(/\b(20\d{2})\b/g)].map((m) => Number(m[1]));
   const newestYear = years.length ? Math.max(...years) : null;
-  const outdated = newestYear !== null && newestYear <= 2022;
+  const staleCutoff = new Date().getUTCFullYear() - 4;
+  const outdated = newestYear !== null && newestYear <= staleCutoff;
   return {
-    score: (official ? 5 : 1) + (outdated ? -2 : 0),
-    official,
+    score: (official ? 5 : authoritative ? 4 : 1) + (outdated ? -2 : 0),
+    official: official || authoritative,
     outdatedWarning: outdated
       ? `Source primarily references ${newestYear}; verify current version docs.`
       : null,
@@ -431,7 +462,7 @@ export async function search(
         if (url && content)
           rawSources.push({
             url,
-            text: content.slice(0, 2000),
+            text: content.slice(0, 2400),
             title: r.title?.trim().slice(0, 140) || undefined,
           });
       }
@@ -460,6 +491,16 @@ export async function search(
 type Plan = NonNullable<ReturnType<typeof researchPlan>>;
 // Short-lived, account- and conversation-bound checkpoints. No credentials or images.
 const checkpoints = new Map<string, { until: number; results: Evidence[] }>();
+const QUERY_STOPWORDS = new Set([
+  "what", "when", "where", "which", "with", "from", "that", "this", "have",
+  "about", "into", "your", "does", "will", "should", "could", "would",
+  "please", "search", "find", "look", "compare", "latest", "current",
+]);
+
+function stripInvisibleChars(value: string): string {
+  return value.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
+}
+
 export async function research(
   plan: Plan,
   scope: string,
@@ -475,6 +516,7 @@ export async function research(
     check: () => Promise<void>;
     record: () => Promise<void>;
   },
+  onEvidence?: (items: Array<{ url: string; title?: string; passage: string }>) => void,
 ) {
   const overall = withTimeout(parent, 35000);
   const signal = overall.signal;
@@ -666,34 +708,37 @@ export async function research(
     if (!sources.length) throw new Problem(422, "No readable sources.");
     if (plan.compare && sources.length < 2)
       throw new Problem(422, "Comparison needs at least two readable sources.");
-    const terms = new Set(plan.query.toLowerCase().match(/[\p{L}\d]{4,}/gu));
+    const terms = new Set(
+      (plan.query.toLowerCase().match(/[\p{L}\p{M}\d]{3,}/gu) ?? []).filter(
+        (w) => !QUERY_STOPWORDS.has(w),
+      ),
+    );
     const evidence = sources.map(({ url, text, title }) => {
-      const sentences = text.replace(/\s+/g, " ").split(/(?<=[.!?]) /);
+      const normalized = stripInvisibleChars(text).replace(/\s+/g, " ").trim();
+      const sentences = normalized.split(/(?<=[.!?।！？])\s+/u);
       const score = (s: string) =>
-        s
-          .toLowerCase()
-          .split(/\W+/)
-          .filter((w) => terms.has(w)).length;
+        (s.toLowerCase().match(/[\p{L}\p{M}\d]{3,}/gu) ?? []).filter((w) =>
+          terms.has(w),
+        ).length;
       const passage = sentences
         .map((s, i) => ({ s, i, rank: score(s) }))
-        .sort((a, b) => b.rank - a.rank)
-        .slice(0, 3)
+        .sort((a, b) => b.rank - a.rank || a.i - b.i)
+        .slice(0, 4)
         .sort((a, b) => a.i - b.i)
         .map((x) => x.s)
         .join(" ")
         .trim()
-        .slice(0, 650);
-      return { url, passage, title };
+        .slice(0, 1000);
+      return { url, passage, title: title ? stripInvisibleChars(title) : undefined };
     });
     if (evidence.some((e) => !e.passage))
       throw new Problem(422, "Empty source excerpt.");
+    onEvidence?.(evidence);
     if (structured) return JSON.stringify({ evidence });
     const sanitizeText = (value: string) =>
-      value
-        .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
-        .replace(/[\p{P}\p{S}]/gu, (c) =>
-          /^[!-~]$/.test(c) ? "&#" + c.codePointAt(0) + ";" : c,
-        );
+      stripInvisibleChars(value).replace(/[\p{P}\p{S}]/gu, (c) =>
+        /^[!-~]$/.test(c) ? "&#" + c.codePointAt(0) + ";" : c,
+      );
     const rows = evidence.map(({ url, passage, title }, i) => {
       const safe = sanitizeText(passage);
       const label = title ? sanitizeText(title) : new URL(url).hostname;

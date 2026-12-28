@@ -25,6 +25,7 @@ export interface DiagnosticEvent {
   model?: string;
   kind?: string;
   durationMs?: number;
+  ttftMs?: number | null;
   inputTokens?: number | null;
   outputTokens?: number | null;
   estimatedInputTokens?: number | null;

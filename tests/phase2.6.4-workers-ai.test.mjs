@@ -441,7 +441,7 @@ test("adaptive output budgets scale by task complexity and remaining free neuron
     freeOnly: true,
   });
   assert.equal(chat.ok, true);
-  assert.equal(chat.maxTokens, 768);
+  assert.equal(chat.maxTokens, 1536);
 
   const code = computeAdaptiveOutputBudget({
     taskCategory: "code_generation",
@@ -451,7 +451,7 @@ test("adaptive output budgets scale by task complexity and remaining free neuron
     freeOnly: true,
   });
   assert.equal(code.ok, true);
-  assert.equal(code.maxTokens, 3072);
+  assert.equal(code.maxTokens, 4096);
 
   const dev = computeAdaptiveOutputBudget({
     taskCategory: "software_development",

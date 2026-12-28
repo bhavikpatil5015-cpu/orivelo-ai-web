@@ -36,6 +36,7 @@ export function orchestrate(
   options?: {
     classification?: PromptClassification;
     toolStatus?: VerifiedToolStatus;
+    preferredLanguage?: string;
   },
 ) {
   const decision = understand(
@@ -82,6 +83,7 @@ export function orchestrate(
       let webMarkdown: string | undefined;
       let webSources: string[] = [];
       if (web) {
+        let cleanEvidence: Array<{ url: string; title?: string; passage: string }> = [];
         const res = await research(
           web,
           scope,
@@ -90,11 +92,28 @@ export function orchestrate(
           send,
           undefined,
           searchQuota,
+          (items) => {
+            cleanEvidence = items;
+          },
         );
         // Structured JSON output returns verified research evidence directly.
         if (input.structured || !boundedFreeTurn) return res;
         webMarkdown = res;
-        webSources = [res];
+        // Pass clean plain-text evidence (no HTML entity escaping like &#46;)
+        // to Qwen for accurate synthesis, while retaining escaped webMarkdown
+        // strictly as the direct fallback if synthesis fails.
+        webSources = cleanEvidence.length
+          ? [
+              JSON.stringify(
+                cleanEvidence.map((e, idx) => ({
+                  source: idx + 1,
+                  title: e.title ?? e.url,
+                  url: e.url,
+                  excerpt: e.passage,
+                })),
+              ),
+            ]
+          : [res];
       }
       if (structuredPlanning && !web) {
         send({ stage: "Understanding requirements and preparing plan" });
@@ -122,6 +141,7 @@ export function orchestrate(
           options?.toolStatus,
           researchContext,
           Boolean(webMarkdown),
+          options?.preferredLanguage,
         );
       } catch (err) {
         // Graceful degradation: if Qwen synthesis fails during web research,
@@ -177,6 +197,7 @@ export async function execute(
   toolStatus?: VerifiedToolStatus,
   extraContext?: string,
   verifiedResearch = false,
+  preferredLanguage?: string,
 ) {
   // Keep Agent mode fast and within free-tier Workers AI quotas by completing
   // sequential plan + task processing + verification in one bounded turn.
@@ -229,6 +250,7 @@ export async function execute(
       mode: input.kind,
       prompt: input.prompt,
       timezone: input.clientContext?.timezone,
+      preferredLanguage,
       tools: toolStatus ?? {
         tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
         browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
@@ -282,7 +304,7 @@ export async function execute(
     if (!last && !trimmedResult) {
       throw new Problem(502, `Agent step "${label}" returned an empty response.`);
     }
-    const stepSummary = label + ": " + result.slice(0, 2200);
+    const stepSummary = label + ": " + trimmedResult.slice(0, 2200);
     if (!shared.some((s) => s.slice(s.indexOf(": ") + 2) === trimmedResult.slice(0, 2200))) {
       shared.push(stepSummary);
     }

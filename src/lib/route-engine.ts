@@ -177,9 +177,9 @@ const IMAGE_PATTERNS: RegExp[] = [
 ];
 
 const TRANSLATION_PATTERNS: RegExp[] = [
-  /\b(?:translate|translation|convert\s+to\s+(?:hindi|english|spanish|french|german|japanese|chinese|arabic|bengali|tamil|marathi|urdu|portuguese|russian))\b/i,
-  /\b(?:hindi\s+mein|english\s+mein|hinglish\s+mein)\s+(?:translate|likho|batao|badlo)\b/i,
-  /(?:अनुवाद|ट्रांसलेट)/u,
+  /\b(?:translate|translation|convert\s+to\s+(?:hindi|english|gujarati|marathi|bengali|tamil|telugu|kannada|malayalam|punjabi|odia|urdu|nepali|spanish|french|german|italian|japanese|korean|chinese|arabic|portuguese|russian|turkish|indonesian|vietnamese|thai))\b/i,
+  /\b(?:hindi|english|hinglish|gujarati|marathi|bengali|tamil|telugu|kannada|malayalam|punjabi|urdu)\s+(?:mein|me|ma|madhe|lo|il)\s+(?:translate|likho|batao|badlo|aapo|bolo|anuvad)\b/i,
+  /(?:अनुवाद|ट्रांसलेट|ભાષાંતર|અનુવાદ|অনুবাদ|மொழிபெயர்|అనువాదం|ಅನುವಾದ|വിവർത്തനം|ترجمہ|ترجمة|翻訳|번역|翻译)/u,
 ];
 
 const MATH_PATTERNS: RegExp[] = [

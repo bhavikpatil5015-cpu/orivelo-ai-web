@@ -51,7 +51,14 @@ function sliceTurnContent(role: "user" | "assistant", text: string, maxChars: nu
   return safeSliceTail(text, maxChars);
 }
 
-export function context(turns: Turn[], budget = 12000, query = "") {
+const utf8Encoder = new TextEncoder();
+
+export function context(
+  turns: Turn[],
+  budget = 12000,
+  query = "",
+  maxBytes = Number.POSITIVE_INFINITY,
+) {
   const cleanTurns = turns.filter(
     (t): t is { role: "user" | "assistant"; content: string } =>
       (t.role === "user" || t.role === "assistant") && Boolean(t.content.trim()),
@@ -75,34 +82,59 @@ export function context(turns: Turn[], budget = 12000, query = "") {
   const selected: Array<{ role: "user" | "assistant"; content: string; i: number }> = [];
   // Reserve room for a compact record of omitted turns. The caller budgets
   // history separately from the current request, attachments and system text.
-  const summaryAllowance = budget >= 1000 ? Math.min(1000, Math.floor(budget * 0.08)) : 0;
+  const hasByteLimit = Number.isFinite(maxBytes);
+  const summaryAllowance =
+    budget >= 1000 ? Math.min(1600, Math.floor(budget * 0.1)) : 0;
+  const summaryByteReserve = hasByteLimit && summaryAllowance > 0
+    ? Math.min(Math.floor(maxBytes * 0.12), summaryAllowance * 3)
+    : 0;
   let remaining = Math.max(0, budget - summaryAllowance);
+  let remainingBytes = hasByteLimit ? Math.max(0, maxBytes - summaryByteReserve) : Number.POSITIVE_INFINITY;
   for (const t of candidates) {
-    if (remaining <= 0) break;
+    if (remaining <= 0 || remainingBytes <= 0) break;
     if (selected.length > 0 && remaining < Math.min(24, t.content.length)) break;
-    const key = t.role + t.content.trim();
+    const key = `${t.role}:${t.content.trim().replace(/\s+/g, " ")}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const content = sliceTurnContent(t.role, t.content, Math.min(t.i >= cleanTurns.length - 6 ? 8000 : 4000, remaining));
+    // Estimate max chars that fit remaining UTF-8 byte budget (conservative per-turn ratio).
+    let charCap = Math.min(t.i >= cleanTurns.length - 6 ? 8000 : 4000, remaining);
+    if (hasByteLimit) {
+      const sampleBytes = utf8Encoder.encode(t.content).length;
+      const bytesPerChar = Math.max(1, sampleBytes / Math.max(1, t.content.length));
+      charCap = Math.min(charCap, Math.floor(remainingBytes / bytesPerChar));
+    }
+    if (charCap <= 0) continue;
+    const content = sliceTurnContent(t.role, t.content, charCap);
     if (!content) continue;
+    const contentBytes = hasByteLimit ? utf8Encoder.encode(content).length : 0;
+    if (hasByteLimit && selected.length > 0 && contentBytes > remainingBytes) continue;
     selected.push({ role: t.role, content, i: t.i });
     remaining -= content.length;
+    if (hasByteLimit) remainingBytes = Math.max(0, remainingBytes - contentBytes);
   }
 
   const ordered = selected
     .sort((a, b) => a.i - b.i)
     .map(({ role, content }) => ({ role, content }));
   const includedIndexes = new Set(selected.map((s) => s.i));
-  const droppedTurns = cleanTurns
-    .filter((_, i) => !includedIndexes.has(i));
+  const droppedTurns = cleanTurns.filter((_, i) => !includedIndexes.has(i));
 
-  if (droppedTurns.length > 0 && budget >= 1000) {
-    const compacted = summarizeDroppedTurns(droppedTurns);
+  if (droppedTurns.length > 0 && budget >= 1000 && summaryAllowance > 0) {
+    const compacted = summarizeDroppedTurns(droppedTurns, 10, summaryAllowance);
     if (compacted.summary) {
-      return [
-        { role: "user" as const, content: Array.from(compacted.summary).slice(0, summaryAllowance).join("") },
-        ...ordered,
-      ];
+      let summaryText = compacted.summary;
+      if (hasByteLimit) {
+        const maxSummaryBytes = Math.max(0, maxBytes - selected.reduce((n, s) => n + utf8Encoder.encode(s.content).length, 0));
+        while (summaryText && utf8Encoder.encode(summaryText).length > maxSummaryBytes) {
+          summaryText = Array.from(summaryText).slice(0, Math.floor(summaryText.length * 0.85)).join("");
+        }
+      }
+      if (summaryText) {
+        return [
+          { role: "user" as const, content: Array.from(summaryText).slice(0, summaryAllowance).join("") },
+          ...ordered,
+        ];
+      }
     }
   }
   return ordered;

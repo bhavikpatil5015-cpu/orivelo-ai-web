@@ -94,10 +94,22 @@ export const POST = route(async (req) => {
   let history: Turn[] = [];
   if (state.shareContext !== false) {
     projectLabel = chat.project ?? "";
-    // Leave room in the free Workers AI input window for the current prompt,
-    // system instructions, and the maximum attachment excerpts.
-    const historyBudget = Math.max(4000, 20000 - input.prompt.length - (input.files.length ? 10000 : 0));
-    history = context(chat.messages.slice(0, index), historyBudget, input.prompt);
+    // Byte-aware history budget inside the free Workers AI input window
+    // (24K est tokens = ~72 KB JSON). Gives English chats up to 48K chars
+    // while preventing Indic/CJK/Arabic (3 bytes/char) from hitting HTTP 413.
+    const promptBytes = new TextEncoder().encode(input.prompt).length;
+    const attachmentBytesReserve = input.files.length ? 30_000 : 0;
+    const availableHistoryBytes = Math.max(
+      4_000,
+      68_000 - promptBytes - 6_000 - attachmentBytesReserve,
+    );
+    const historyBudget = Math.max(4_000, Math.min(48_000, availableHistoryBytes));
+    history = context(
+      chat.messages.slice(0, index),
+      historyBudget,
+      input.prompt,
+      availableHistoryBytes,
+    );
   }
 
   let historyChars = 0;
@@ -122,6 +134,7 @@ export const POST = route(async (req) => {
   const pipeline = orchestrate(input, history, {
     classification: routeDecision.classification,
     toolStatus,
+    preferredLanguage: state.language,
   });
   const autoCommand =
     !input.structured && input.files.length === 0
@@ -358,10 +371,12 @@ export const POST = route(async (req) => {
               } | null = null;
               let stageUsageRecorded = false;
               let streamedLength = 0;
+              let firstTokenAt: number | null = null;
               const liveStream = last && !input.structured;
               const onDelta = liveStream
                 ? (chunk: string) => {
                     if (!chunk) return;
+                    if (firstTokenAt === null) firstTokenAt = Date.now();
                     streamedLength += chunk.length;
                     send({ delta: chunk });
                   }
@@ -467,6 +482,7 @@ export const POST = route(async (req) => {
                 provider: usedProvider,
                 model: usedModelId,
                 durationMs: Date.now() - stageStartedAt,
+                ttftMs: firstTokenAt === null ? null : firstTokenAt - runStartedAt,
                 inputTokens: answer.input,
                 outputTokens: answer.output,
                 estimatedInputTokens: answer.estimatedInput ?? null,
