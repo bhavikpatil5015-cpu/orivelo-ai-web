@@ -56,6 +56,7 @@ export function NavRail({
               aria-current={active ? "page" : undefined}
             >
               <Icon size={17} strokeWidth={active ? 2.1 : 1.75} />
+              <span className="rail-label">{label}</span>
             </button>
           );
         })}
@@ -71,6 +72,7 @@ export function NavRail({
           aria-current={view === "settings" ? "page" : undefined}
         >
           <Settings size={17} strokeWidth={1.75} />
+          <span className="rail-label">Settings</span>
         </button>
         <button
           type="button"
@@ -92,6 +94,7 @@ export function NavRail({
           ) : (
             <User size={16} strokeWidth={1.75} />
           )}
+          <span className="rail-label">Profile</span>
         </button>
       </div>
     </nav>
