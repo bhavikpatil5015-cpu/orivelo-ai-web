@@ -12,9 +12,6 @@ import {
   Trash2,
   Check,
   X,
-  Workflow,
-  Settings,
-  User,
 } from "lucide-react";
 import { BRAND } from "@/lib/brand";
 import {
@@ -83,6 +80,7 @@ export const Sidebar = memo(function Sidebar({
       return false;
     }
   });
+  const isCollapsed = collapsed && !mobile;
   const [openProjects, setOpenProjects] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -335,17 +333,17 @@ export const Sidebar = memo(function Sidebar({
 
   return (
     <aside
-      className={`sidebar ${collapsed ? "collapsed" : ""} ${mobile ? "mobile-open" : ""}`}
+      className={`sidebar ${isCollapsed ? "collapsed" : ""} ${mobile ? "mobile-open" : ""}`}
       aria-label="Conversation history"
     >
       <div className="side-head">
-        {!collapsed && (
+        {!isCollapsed && (
           <div className="side-brand">
             <span className="side-mode-title">{BRAND.name}</span>
           </div>
         )}
         <div className="side-head-actions">
-          {!collapsed && (
+          {!isCollapsed && (
             <>
               <button
                 type="button"
@@ -375,24 +373,24 @@ export const Sidebar = memo(function Sidebar({
               </button>
             </>
           )}
-          <button
+          {!mobile && <button
             type="button"
             className="iconbtn side-mini-btn"
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            aria-expanded={!collapsed}
-            title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!isCollapsed}
+            title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
             onClick={toggleCollapsed}
           >
-            {collapsed ? (
+            {isCollapsed ? (
               <PanelLeftOpen size={15} />
             ) : (
               <PanelLeftClose size={15} />
             )}
-          </button>
+          </button>}
         </div>
       </div>
 
-      {!collapsed && (
+      {!isCollapsed && (
         <>
           <div className="side-primary-nav">
             <button
@@ -404,16 +402,6 @@ export const Sidebar = memo(function Sidebar({
             >
               <SquarePen size={14} />
               <span>New {mode === "agent" ? "agent task" : "chat"}</span>
-            </button>
-            <button
-              type="button"
-              aria-label="Automations"
-              className={`side-link ${view === "automations" ? "active-soft" : ""}`}
-              onClick={() => navigate("automations")}
-              title="Automations"
-            >
-              <Workflow size={14} />
-              <span>Automations</span>
             </button>
           </div>
 
@@ -549,24 +537,7 @@ export const Sidebar = memo(function Sidebar({
             ) : null}
           </div>
 
-          <div className="side-bottom-nav">
-            <button
-              type="button"
-              className={`side-link ${view === "settings" ? "active-soft" : ""}`}
-              onClick={() => navigate("settings")}
-            >
-              <Settings size={14} />
-              <span>Settings</span>
-            </button>
-            <button
-              type="button"
-              className={`side-link ${view === "profile" ? "active-soft" : ""}`}
-              onClick={() => navigate("profile")}
-            >
-              <User size={14} />
-              <span className="thread-title">{state.name || "Profile"}</span>
-            </button>
-          </div>
+
         </>
       )}
     </aside>
