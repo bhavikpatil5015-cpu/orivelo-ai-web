@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { formatConversationTitle, initialState } from "../src/lib/workspace.ts";
+import { formatConversationTitle, formatWelcomeGreeting, initialState } from "../src/lib/workspace.ts";
 import { DEFAULT_PREFERENCES } from "../src/lib/data-controls.ts";
 
 test("formatConversationTitle strips markdown, collapses whitespace, and preserves word boundaries", () => {
@@ -110,4 +110,30 @@ test("workspace navigation separates chat history from full-width modules and cl
   assert.match(css, /width: min\(336px, calc\(100vw - 32px\)\)/);
   assert.match(css, /\.workspace-nav-shell\.mobile-open \{ transform: none; visibility: visible; pointer-events: auto; \}/);
   assert.match(css, /\.auto-page \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+});
+
+
+test("welcome greeting respects local daypart and does not display guest names or email addresses", () => {
+  assert.equal(formatWelcomeGreeting("Bhavik Patil", 9), "Good morning, Bhavik.");
+  assert.equal(formatWelcomeGreeting("  ભાવીક પટેલ ", 14), "Good afternoon, ભાવીક.");
+  assert.equal(formatWelcomeGreeting("Guest", 19), "Good evening.");
+  assert.equal(formatWelcomeGreeting("user@example.com", 2), "Hello.");
+  assert.equal(formatWelcomeGreeting(undefined, 12), "Good afternoon.");
+});
+
+test("welcome artwork is empty-chat only and suggestions prefill without sending", () => {
+  const chat = fs.readFileSync("src/components/workspace/chat-workspace.tsx", "utf8");
+  const composer = fs.readFileSync("src/components/workspace/composer.tsx", "utf8");
+  const layout = fs.readFileSync("src/components/workspace/layout.tsx", "utf8");
+  const css = fs.readFileSync("src/app/globals.css", "utf8");
+  assert.match(chat, /if \(isEmpty\) \{[\s\S]*?\{welcome\}[\s\S]*?className="welcome-suggestions"/);
+  assert.match(chat, /chat\.edit\(\{ text: prompt \}\)/);
+  assert.match(chat, /if \(chat\.draft\.text\.trim\(\)\) return/);
+  assert.match(chat, /disabled=\{hasDraft\}/);
+  assert.doesNotMatch(chat, /handleSend/);
+  assert.match(composer, /const textareaRef = inputRef \?\? localTextareaRef/);
+  assert.match(layout, /displayName=\{state\.name\}/);
+  assert.match(css, /@keyframes welcome-orbit-in/);
+  assert.match(css, /\.welcome-intro, \.welcome-suggestions, \.welcome-orbit, \.welcome-symbol-core \{ animation: none; \}/);
+  assert.match(css, /\.kb-open \.welcome-symbol/);
 });

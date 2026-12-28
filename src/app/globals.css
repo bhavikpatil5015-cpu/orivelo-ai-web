@@ -4279,3 +4279,141 @@ details.run-log[open] .run-log-chevron {
 @media (prefers-reduced-motion: reduce) {
   .workspace-nav-shell { transition: none; }
 }
+
+
+/* Orivelo welcome: short orbital brand motion and actionable prompts. */
+.chat-shell.is-empty .chat-empty-stage {
+  width: min(100%, 680px);
+  margin-inline: auto;
+  gap: clamp(12px, 2.5vh, 22px);
+  padding-block: clamp(16px, 4vh, 36px);
+  min-width: 0;
+}
+.welcome-intro {
+  gap: 6px;
+  padding: 0 8px;
+  animation: welcome-enter 420ms var(--ease-out) both;
+}
+.welcome-symbol {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: clamp(104px, 18vw, 144px);
+  aspect-ratio: 1;
+  margin-bottom: clamp(8px, 2vh, 18px);
+  color: var(--color-ink);
+}
+.welcome-orbits { width: 100%; height: 100%; overflow: visible; }
+.welcome-guide { stroke: currentColor; stroke-width: .7; opacity: .12; stroke-dasharray: 2 6; }
+.welcome-orbit {
+  color: var(--color-ink);
+  stroke: currentColor;
+  stroke-width: .85;
+  opacity: .58;
+  transform-origin: 72px 72px;
+  animation: welcome-orbit-in 4.5s cubic-bezier(.16,1,.3,1) both;
+}
+.welcome-orbit-b { opacity: .3; animation-name: welcome-orbit-in-reverse; }
+.welcome-orbit-dot { fill: currentColor; stroke: none; }
+.welcome-symbol-core {
+  position: absolute;
+  inset: 27%;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--color-rule-strong);
+  border-radius: 50%;
+  background: var(--color-paper-2);
+  box-shadow: 0 8px 30px color-mix(in srgb, var(--color-ink) 6%, transparent);
+  animation: welcome-core-in 1.4s var(--ease-out) both;
+}
+.welcome-symbol-core svg { width: 73%; height: 73%; }
+.welcome-greeting { margin: 0; font-size: clamp(13px, 2vw, 15px); font-weight: 500; color: var(--color-muted); overflow-wrap: anywhere; }
+.empty-chat.welcome-intro h1 {
+  margin: 0;
+  font-size: clamp(25px, 4vw, 38px);
+  line-height: 1.16;
+  font-weight: 600;
+  letter-spacing: -.04em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.welcome-subtitle { margin: 2px 0 0; font-size: 13px; color: var(--color-muted); text-wrap: balance; }
+.chat-shell.is-empty .composer { width: 100%; padding-inline: 0; padding-top: 0; }
+.chat-shell.is-empty .cmp-unified {
+  min-height: 104px;
+  padding: 12px 14px 10px;
+  border-radius: 20px;
+  gap: 12px;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.chat-shell.is-empty .cmp-unified:focus-within {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ink) 6%, transparent);
+}
+.chat-shell.is-empty .cmp-unified textarea { font-size: 16px; min-height: 38px; }
+.chat-shell.is-empty .cmp-toolbar { min-height: 38px; }
+.chat-shell.is-empty .cmp-toolbar .composer-send-btn { width: 40px; height: 40px; min-width: 40px; min-height: 40px; }
+.chat-shell.is-empty .cmp-mode-btn { min-height: 34px; padding-inline: 10px; font-size: 12px; }
+.chat-shell.is-empty .cmp-icon-btn { min-width: 36px; min-height: 36px; }
+.welcome-suggestions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  animation: welcome-enter 440ms 90ms var(--ease-out) both;
+}
+.welcome-suggestion {
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--color-rule);
+  border-radius: 11px;
+  background: var(--color-paper);
+  color: var(--color-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background 160ms ease, border-color 160ms ease, transform 160ms ease;
+}
+.welcome-suggestion span { min-width: 0; overflow-wrap: anywhere; text-align: start; }
+.welcome-suggestion svg { flex: none; }
+.welcome-suggestion-arrow { margin-inline-start: auto; color: var(--color-muted); }
+.welcome-suggestion:hover:not(:disabled) { background: var(--color-paper-2); border-color: var(--color-rule-strong); transform: translateY(-2px); }
+.welcome-suggestion:active:not(:disabled) { transform: scale(.98); }
+.welcome-suggestion:disabled { opacity: .5; cursor: default; }
+
+@keyframes welcome-enter { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes welcome-orbit-in { from { transform: rotate(-100deg); } to { transform: rotate(0); } }
+@keyframes welcome-orbit-in-reverse { from { transform: rotate(100deg); } to { transform: rotate(0); } }
+@keyframes welcome-core-in { from { transform: scale(.86); opacity: .55; } to { transform: scale(1); opacity: 1; } }
+
+@media (max-width: 640px) {
+  .chat-shell.is-empty { padding-inline: 12px; }
+  .chat-shell.is-empty .chat-empty-stage { gap: 14px; }
+  .welcome-symbol { width: 112px; }
+  .welcome-suggestions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+  .welcome-suggestion { padding: 8px 10px; max-width: 100%; }
+  .welcome-suggestion-arrow { display: none; }
+  .chat-shell.is-empty .cmp-unified { padding-inline: 11px; }
+  .chat-shell.is-empty .cmp-toolbar .composer-send-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .chat-shell.is-empty .cmp-mode-btn { min-height: 36px; padding-inline: 8px; }
+  .chat-shell.is-empty .cmp-icon-btn { min-width: 40px; min-height: 40px; }
+}
+@media (max-width: 360px) {
+  .chat-shell.is-empty .cmp-toolbar { gap: 3px; }
+  .chat-shell.is-empty .cmp-left { gap: 3px; }
+  .chat-shell.is-empty .cmp-mode-btn { padding-inline: 6px; font-size: 11px; }
+}
+@media (max-height: 520px) {
+  .chat-shell.is-empty .chat-empty-stage { margin-block: 0; padding-block: 10px; gap: 10px; }
+  .welcome-symbol { width: 76px; margin-bottom: 4px; }
+}
+.kb-open .chat-shell.is-empty .chat-empty-stage { margin-block: auto; padding-block: 6px; gap: 8px; }
+.kb-open .welcome-symbol, .kb-open .welcome-subtitle, .kb-open .welcome-suggestions { display: none; }
+.kb-open .empty-chat.welcome-intro h1 { font-size: 22px; }
+@media (prefers-reduced-motion: reduce) {
+  .welcome-intro, .welcome-suggestions, .welcome-orbit, .welcome-symbol-core { animation: none; }
+  .welcome-suggestion, .chat-shell.is-empty .cmp-unified { transition: none; }
+  .welcome-suggestion:hover:not(:disabled), .welcome-suggestion:active:not(:disabled) { transform: none; }
+}
