@@ -8,7 +8,16 @@
 export type DiagnosticLevel = "info" | "warn" | "error";
 
 export interface DiagnosticEvent {
-  scope: "run" | "usage" | "inference" | "records" | "route" | "auth" | "research";
+  scope:
+    | "run"
+    | "usage"
+    | "inference"
+    | "records"
+    | "route"
+    | "auth"
+    | "research"
+    | "automations"
+    | "db";
   event: string;
   requestId?: string;
   sessionId?: string;

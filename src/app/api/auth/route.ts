@@ -54,15 +54,33 @@ export const POST = route(async (req) => {
     );
   }
 
+  const failed = new Problem(
+    400,
+    "Authentication failed. Check your credentials or request a fresh link.",
+  );
+
+  if (form.action === "delete") {
+    const { client, id } = await identity(req);
+    if (req.headers.get("x-confirm-delete") !== "DELETE") throw failed;
+    await privileged(client, id, {
+      action: "delete-account",
+      confirm: "DELETE",
+    });
+    await client.auth.signOut({ scope: "local" });
+    return { url: "/auth" };
+  }
+
+  if (form.action === "logout") {
+    const { client } = await identity(req);
+    if ((await client.auth.signOut({ scope: "local" })).error) throw failed;
+    return { url: "/auth" };
+  }
+
   const { auth } = await authClient();
   const origin = normalizeOrigin(process.env.APP_ORIGIN);
   if (!origin)
     throw new Problem(503, "Web authentication is not configured.");
   const callback = origin + "/auth/callback";
-  const failed = new Problem(
-    400,
-    "Authentication failed. Check your credentials or request a fresh link.",
-  );
 
   if (form.action === "google") {
     const { data, error } = await auth.signInWithOAuth({
@@ -101,6 +119,7 @@ export const POST = route(async (req) => {
       throw new Problem(
         error.status === 429 ? 429 : 400,
         "Registration or confirmation email request failed. Please try again later.",
+        error.status === 429 ? { code: "rate_limit", retryAfterSeconds: 60 } : undefined,
       );
     if (data.session && data.user?.email_confirmed_at)
       return { url: "/workspace" };
@@ -129,6 +148,7 @@ export const POST = route(async (req) => {
       throw new Problem(
         error.status === 429 ? 429 : 400,
         "Recovery request failed. Please try again later.",
+        error.status === 429 ? { code: "rate_limit", retryAfterSeconds: 60 } : undefined,
       );
     return {
       message:
@@ -138,23 +158,18 @@ export const POST = route(async (req) => {
 
   if (form.action === "reset") {
     const { data, error } = await auth.getUser();
-    if (error || !data.user?.email_confirmed_at) throw failed;
+    const provider = data.user?.app_metadata?.provider;
+    if (
+      error ||
+      !data.user?.email_confirmed_at ||
+      data.user.is_anonymous ||
+      (provider && provider !== "email" && provider !== "google")
+    )
+      throw failed;
     if ((await auth.updateUser({ password: form.password })).error)
       throw failed;
     return { url: "/workspace" };
   }
 
-  if (form.action === "delete") {
-    const { client, id } = await identity(req);
-    if (req.headers.get("x-confirm-delete") !== "DELETE") throw failed;
-    await privileged(client, id, {
-      action: "delete-account",
-      confirm: "DELETE",
-    });
-    await client.auth.signOut({ scope: "local" });
-  } else {
-    const { client } = await identity(req);
-    if ((await client.auth.signOut({ scope: "local" })).error) throw failed;
-  }
-  return { url: "/auth" };
+  throw failed;
 });

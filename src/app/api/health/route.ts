@@ -49,6 +49,7 @@ export async function GET() {
       headers: {
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "X-Content-Type-Options": "nosniff",
+        "X-Request-Id": crypto.randomUUID(),
       },
     },
   );

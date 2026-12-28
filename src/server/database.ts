@@ -1,6 +1,7 @@
 import { serverConfig } from "./supabase-config";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@supabase/supabase-js";
+import { logDiagnosticEvent } from "./diagnostics";
 import { Problem } from "./security";
 let cachedDb: {
   url: string;
@@ -27,11 +28,23 @@ export function database() {
   return client;
 }
 export function checked<T>({ error, data }: { error: unknown; data: T }) {
-  if (error)
+  if (error) {
+    const errObj =
+      typeof error === "object" && error !== null
+        ? (error as { code?: unknown; message?: unknown })
+        : {};
+    logDiagnosticEvent("error", {
+      scope: "db",
+      event: "query_failed",
+      errorCode: typeof errObj.code === "string" ? errObj.code : null,
+      errorCategory:
+        typeof errObj.message === "string" ? errObj.message : "db_error",
+    });
     throw new Problem(
       503,
       "Database operation failed. Check the web migration and retry.",
     );
+  }
   return data;
 }
 export const tables = [

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { logDiagnosticEvent } from "@/server/diagnostics";
 import {
   bytes,
   checkDistributedRateLimit,
@@ -15,8 +16,15 @@ import { ingestWebhookEvent } from "@/server/automations/orchestrator";
  * per-automation revocable bearer token hash.
  */
 export async function POST(req: Request) {
-  const requestId = crypto.randomUUID();
-  const headers = { ...privateHeaders, "X-Request-Id": requestId };
+  const rawId = req.headers.get("x-request-id")?.trim();
+  const requestId =
+    rawId && /^[a-zA-Z0-9._:-]{6,80}$/.test(rawId)
+      ? rawId
+      : crypto.randomUUID();
+  const headers: Record<string, string> = {
+    ...privateHeaders,
+    "X-Request-Id": requestId,
+  };
   try {
     const parts = new URL(req.url).pathname.split("/").filter(Boolean);
     const idRaw = parts[parts.length - 1] ?? "";
@@ -64,10 +72,22 @@ export async function POST(req: Request) {
     });
     return Response.json({ ...result, requestId }, { headers });
   } catch (err) {
+    if (!(err instanceof Problem)) {
+      logDiagnosticEvent("error", {
+        scope: "automations",
+        event: "webhook_unhandled_error",
+        requestId,
+        errorCategory: err instanceof Error ? err.name : "UnknownError",
+        errorCode: err instanceof Error ? err.message : "webhook_error",
+      });
+    }
     const error =
       err instanceof Problem
         ? err
         : new Problem(503, "Webhook processing unavailable.");
+    if (error.status === 429 && error.retryAfterSeconds) {
+      headers["Retry-After"] = String(Math.ceil(error.retryAfterSeconds));
+    }
     return Response.json(
       {
         error: error.message,

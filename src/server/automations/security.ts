@@ -216,8 +216,26 @@ export async function safeMonitorFetch(
       if (!location || hop === maxRedirects) {
         throw new Problem(502, "Redirect limit exceeded or missing Location header.");
       }
-      current = new URL(location, check.url).toString();
+      try {
+        current = new URL(location, check.url).toString();
+      } catch {
+        throw new Problem(502, "Invalid redirect Location header.");
+      }
       continue;
+    }
+
+    if (res.status === 204 || res.status === 304) {
+      await res.body?.cancel().catch(() => {});
+      return {
+        status: res.status,
+        ok: res.ok,
+        latencyMs: Date.now() - started,
+        finalUrl: check.url.toString(),
+        bodyText: "",
+        headers: {
+          "content-type": res.headers.get("content-type") ?? "",
+        },
+      };
     }
 
     if (!res.body && (options.method ?? "GET") === "GET") {
@@ -304,6 +322,15 @@ export function timingSafeEqual(a: string, b: string): boolean {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
+}
+
+/**
+ * Constant-time comparison for variable-length secrets by comparing their
+ * fixed-length SHA-256 digests so secret length is never leaked via timing.
+ */
+export async function timingSafeEqualSecret(a: string, b: string): Promise<boolean> {
+  const [hashA, hashB] = await Promise.all([sha256Hex(a), sha256Hex(b)]);
+  return timingSafeEqual(hashA, hashB);
 }
 
 /**

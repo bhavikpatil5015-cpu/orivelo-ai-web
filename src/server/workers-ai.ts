@@ -408,7 +408,7 @@ let quotaCache: {
   freeOnly: boolean;
   result: AccountQuotaCheckResult;
 } | null = null;
-let quotaInFlight: Promise<AccountQuotaCheckResult> | null = null;
+const quotaInFlightByMode = new Map<boolean, Promise<AccountQuotaCheckResult>>();
 const QUOTA_MICRO_CACHE_MS = 2_000;
 
 export function invalidateWorkersAiQuotaCache() {
@@ -422,7 +422,7 @@ export function setWorkersAiBindingForTests(binding: WorkersAiBinding | null | u
   bindingOverride = binding;
   lastKnownBindingState = Boolean(binding && typeof binding.run === "function");
   quotaCache = null;
-  quotaInFlight = null;
+  quotaInFlightByMode.clear();
 }
 
 function isValidBinding(candidate: unknown): candidate is WorkersAiBinding {
@@ -451,8 +451,9 @@ export async function checkAccountWideWorkersAiQuota(
   ) {
     return quotaCache.result;
   }
-  if (quotaInFlight) {
-    return quotaInFlight;
+  const inFlight = quotaInFlightByMode.get(freeOnly);
+  if (inFlight) {
+    return inFlight;
   }
   const pending = fetchAccountWideWorkersAiQuota(now, freeOnly).then((res) => {
     if (res.verified && res.remainingNeurons > 0) {
@@ -465,10 +466,13 @@ export async function checkAccountWideWorkersAiQuota(
     }
     return res;
   });
-  quotaInFlight = pending.finally(() => {
-    if (quotaInFlight === pending) quotaInFlight = null;
+  const tracked = pending.finally(() => {
+    if (quotaInFlightByMode.get(freeOnly) === tracked) {
+      quotaInFlightByMode.delete(freeOnly);
+    }
   });
-  return quotaInFlight;
+  quotaInFlightByMode.set(freeOnly, tracked);
+  return tracked;
 }
 
 async function fetchAccountWideWorkersAiQuota(
@@ -654,6 +658,55 @@ export async function recordUsageRecord(record: {
     return fallback;
   }
   throw new Problem(503, "Usage recording failed.");
+}
+
+/**
+ * Meters background/automation Qwen Workers AI calls into `agent_tasks`
+ * (kind="workflow") and `usage_records` so they always count toward the
+ * account-wide UTC-daily free neuron ceiling without blocking interactive
+ * chat concurrency slots.
+ */
+export async function meterBackgroundWorkersAiCall(params: {
+  userId: string;
+  inputTokens: number;
+  outputTokens: number;
+  modelId?: string;
+  status?: "done" | "failed";
+}): Promise<void> {
+  if (!params.userId) return;
+  try {
+    const { database } = await import("./database.ts");
+    const db = database();
+    const taskId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const taskInsert = await db.from("agent_tasks").insert({
+      user_id: params.userId,
+      id: taskId,
+      kind: "workflow",
+      status: params.status ?? "done",
+      finished_at: nowIso,
+    });
+    if (taskInsert.error) {
+      console.warn("[orivelo:usage] bg_task_record_failed", {
+        code: taskInsert.error.code ?? null,
+      });
+      return;
+    }
+    await recordUsageRecord({
+      user_id: params.userId,
+      task_id: taskId,
+      step: 0,
+      input_tokens: Math.max(0, Math.round(params.inputTokens)),
+      output_tokens: Math.max(0, Math.round(params.outputTokens)),
+      provider: WORKERS_AI_PROVIDER_ID,
+      model_id: params.modelId ?? WORKERS_AI_MODEL_ID,
+    });
+    invalidateWorkersAiQuotaCache();
+  } catch (err) {
+    console.warn("[orivelo:usage] bg_usage_record_failed", {
+      detail: err instanceof Error ? err.name : "unknown",
+    });
+  }
 }
 
 /**

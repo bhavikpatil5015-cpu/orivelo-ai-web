@@ -209,6 +209,19 @@ insert into storage.objects values('forge-private','${a}/file');`);
     assert.equal(rl2.ok, true);
     assert.equal(rl3.ok, false);
     assert.ok(rl3.retry_after >= 1);
+
+    // Phase 01 hardening: authenticated cannot read webhook_token_hash directly.
+    await db.exec(`set role authenticated; set test.uid='${a}'`);
+    assert.equal(await scalar("select count(*) from public.automations"), 0);
+    await assert.rejects(
+      db.exec("select webhook_token_hash from public.automations"),
+      /permission denied/,
+    );
+    await db.exec("set role service_role");
+    const hasTavilyIdx = await scalar(
+      "select count(*) from pg_indexes where schemaname='public' and indexname='idx_agent_execution_events_tavily_created'",
+    );
+    assert.equal(Number(hasTavilyIdx), 1);
   } finally {
     await db.close();
   }

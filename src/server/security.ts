@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { logDiagnosticEvent } from "./diagnostics.ts";
 
 export interface ProblemMeta {
   code?: string;
@@ -350,6 +351,15 @@ export function route(handler: (req: Request) => Promise<unknown>) {
       }
       return Response.json(result, { headers: baseHeaders });
     } catch (err) {
+      if (!(err instanceof Problem)) {
+        logDiagnosticEvent("error", {
+          scope: "route",
+          event: "unhandled_error",
+          requestId,
+          errorCategory: err instanceof Error ? err.name : "UnknownError",
+          errorCode: err instanceof Error ? err.message : "unhandled",
+        });
+      }
       const error =
         err instanceof Problem
           ? err

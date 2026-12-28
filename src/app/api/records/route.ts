@@ -18,6 +18,7 @@ export const GET = route(async (req) => {
             .from("agent_execution_events")
             .select("task_id,step,label,result")
             .eq("user_id", id)
+            .gte("step", 0)
             .in(
               "task_id",
               runs.map((r) => r.id),
@@ -31,9 +32,10 @@ export const GET = route(async (req) => {
     const result: Record<string, unknown> = {
       workspace: await readWorkspace(client, id),
     };
+    const MAX_EXPORT_PAGES = 200;
     for (const table of tables) {
       const items: unknown[] = [];
-      for (let n = 0; ; n++) {
+      for (let n = 0; n < MAX_EXPORT_PAGES; n++) {
         const batch = await rows(client, id, table, n);
         items.push(...batch);
         if (batch.length < 49) break;

@@ -1,4 +1,5 @@
 import { database, checked } from "./database";
+import { logDiagnosticEvent } from "./diagnostics";
 import { Problem } from "./security";
 export interface AccountQuotaStatus {
   dailyUsed: number;
@@ -282,7 +283,13 @@ export async function checkSearchQuota(userId: string) {
   ]);
 
   if (userHour.error || globalDay.error || globalMonth.error) {
-    console.warn("[orivelo:research] quota_check_unavailable");
+    const firstErr = userHour.error ?? globalDay.error ?? globalMonth.error;
+    logDiagnosticEvent("warn", {
+      scope: "research",
+      event: "quota_check_unavailable",
+      errorCode: firstErr?.code ?? null,
+      errorCategory: firstErr?.message ?? "db_error",
+    });
     return;
   }
   if ((userHour.count ?? 0) >= SEARCH_HOURLY_PER_USER) {
@@ -306,19 +313,27 @@ export async function checkSearchQuota(userId: string) {
 }
 
 export async function recordSearchUsage(userId: string, requestId: string) {
+  // Use sentinel step -1 so web-search quota markers never collide with
+  // Agent execution step 0 under primary key (user_id, task_id, step).
   const { error } = await database()
     .from("agent_execution_events")
     .upsert(
       {
         user_id: userId,
         task_id: requestId,
-        step: 0,
+        step: -1,
         label: "tavily_search",
         result: "ok",
       },
       { onConflict: "user_id,task_id,step", ignoreDuplicates: true },
     );
   if (error) {
-    console.warn("[orivelo:research] quota_record_failed");
+    logDiagnosticEvent("warn", {
+      scope: "research",
+      event: "quota_record_failed",
+      requestId,
+      errorCode: error.code ?? null,
+      errorCategory: error.message ?? "db_error",
+    });
   }
 }

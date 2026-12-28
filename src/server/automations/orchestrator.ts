@@ -25,7 +25,11 @@ import { database } from "../database.ts";
 import { complete } from "../intelligence.ts";
 import { logDiagnosticEvent } from "../diagnostics.ts";
 import { Problem } from "../security.ts";
-import { checkAccountWideWorkersAiQuota, isWorkersAiAvailable } from "../workers-ai.ts";
+import {
+  checkAccountWideWorkersAiQuota,
+  isWorkersAiAvailable,
+  meterBackgroundWorkersAiCall,
+} from "../workers-ai.ts";
 import { executeAutomation, type AutomationRow } from "./handlers.ts";
 import {
   deriveWebhookSigningSecret,
@@ -290,6 +294,7 @@ export async function interpretAutomationPrompt(
   defaultTimezone = "UTC",
   useAiFallback = true,
   signal?: AbortSignal,
+  userId?: string,
 ): Promise<ParsedAutomationDraft> {
   const base = parseAutomationPrompt(prompt, defaultTimezone);
   if (!useAiFallback || base.confidence === "high" || !signal) {
@@ -318,6 +323,14 @@ export async function interpretAutomationPrompt(
       undefined,
       { taskCategory: "conversation", allowContinuation: false },
     );
+    if (userId) {
+      await meterBackgroundWorkersAiCall({
+        userId,
+        inputTokens: res.input ?? res.estimatedInput ?? Math.ceil(prompt.length / 3.5),
+        outputTokens: res.output ?? res.estimatedOutput ?? Math.ceil((res.text || out).length / 3.5),
+        status: "done",
+      });
+    }
     const parsed = z
       .object({
         name: z.string().min(1).max(120).optional(),
@@ -745,7 +758,7 @@ async function processClaimedRun(params: {
   const finalStatus = String(finalStatusRes.data ?? result.outcome);
 
   if (result.shouldNotify || finalStatus === "dead_letter") {
-    await db.from("automation_notifications").insert({
+    const notifRes = await db.from("automation_notifications").insert({
       user_id: params.automation.user_id,
       automation_id: params.automation.id,
       run_id: params.runId,
@@ -761,6 +774,15 @@ async function processClaimedRun(params: {
       body: result.summary.slice(0, 1800),
       meta: { status: finalStatus, neurons: result.neuronsEstimated },
     });
+    if (notifRes.error) {
+      logDiagnosticEvent("warn", {
+        scope: "automations",
+        event: "notification_insert_failed",
+        requestId: params.runId,
+        errorCode: notifRes.error.code ?? null,
+        errorCategory: notifRes.error.message ?? "db_error",
+      });
+    }
   }
 
   logDiagnosticEvent(finalStatus === "failed" || finalStatus === "dead_letter" ? "warn" : "info", {
@@ -851,15 +873,29 @@ export async function runAutomationNow(
     return { run: enqueued.run, deduplicated: false };
   }
 
-  const processed = await processClaimedRun({
-    workerId,
-    runId: enqueued.run.id,
-    automation,
-    inputPayload: options.inputPayload ?? {},
-    attempt: 1,
-    approved: options.approved,
-    signal: options.signal,
-  });
+  let processed: Awaited<ReturnType<typeof processClaimedRun>>;
+  try {
+    processed = await processClaimedRun({
+      workerId,
+      runId: enqueued.run.id,
+      automation,
+      inputPayload: options.inputPayload ?? {},
+      attempt: 1,
+      approved: options.approved,
+      signal: options.signal,
+    });
+  } catch (err) {
+    // Release lease immediately on unexpected exceptions so user slots aren't stuck for 90s.
+    await db
+      .rpc("automation_complete_run", {
+        p_worker_id: workerId,
+        p_run_id: enqueued.run.id,
+        p_outcome: "failed",
+        p_error: err instanceof Error ? err.message.slice(0, 500) : "Unexpected execution error.",
+      })
+      .then(() => {}, () => {});
+    throw err;
+  }
 
   await writeAuditLog({
     userId,
@@ -959,11 +995,20 @@ export async function controlAutomationRun(
     .select("*")
     .eq("user_id", userId)
     .eq("id", run.automation_id)
-    .single();
+    .maybeSingle();
   dbError(autoRes.error, "Unable to load parent automation.");
+  if (!autoRes.data) throw new Problem(404, "Parent automation not found.");
   const automation = autoRes.data as AutomationRow;
 
   if (action === "approve") {
+    const settings = await getAutomationSettings();
+    if (settings.killSwitch) {
+      throw new Problem(
+        503,
+        settings.killSwitchReason || "Automations are temporarily paused by the emergency kill switch.",
+        { code: "kill_switch" },
+      );
+    }
     if (run.status !== "awaiting_approval") {
       throw new Problem(409, "Run is not awaiting approval.");
     }
@@ -985,16 +1030,29 @@ export async function controlAutomationRun(
     if (!claimed.data) {
       throw new Problem(409, "Run was already approved or changed state.");
     }
-    const out = await processClaimedRun({
-      workerId,
-      runId,
-      automation,
-      inputPayload: (run.input_payload ?? {}) as Record<string, unknown>,
-      attempt: Math.max(1, Number(run.attempt ?? 1)),
-      checkpoint: (run.checkpoint ?? {}) as Record<string, unknown>,
-      approved: true,
-      signal,
-    });
+    let out: Awaited<ReturnType<typeof processClaimedRun>>;
+    try {
+      out = await processClaimedRun({
+        workerId,
+        runId,
+        automation,
+        inputPayload: (run.input_payload ?? {}) as Record<string, unknown>,
+        attempt: Math.max(1, Number(run.attempt ?? 1)),
+        checkpoint: (run.checkpoint ?? {}) as Record<string, unknown>,
+        approved: true,
+        signal,
+      });
+    } catch (err) {
+      await db
+        .rpc("automation_complete_run", {
+          p_worker_id: workerId,
+          p_run_id: runId,
+          p_outcome: "failed",
+          p_error: err instanceof Error ? err.message.slice(0, 500) : "Unexpected execution error.",
+        })
+        .then(() => {}, () => {});
+      throw err;
+    }
     await writeAuditLog({ userId, automationId: run.automation_id, runId, actor: "user", action: "approve_run", detail: { status: out.status } });
     return { ok: true, status: out.status };
   }
@@ -1038,7 +1096,8 @@ export async function ingestWebhookEvent(params: {
     .select("*")
     .eq("id", params.automationId)
     .maybeSingle();
-  if (autoRes.error || !autoRes.data) {
+  dbError(autoRes.error, "Unable to verify webhook endpoint.");
+  if (!autoRes.data) {
     throw new Problem(404, "Webhook endpoint not found.");
   }
   const automation = autoRes.data as AutomationRow;
@@ -1106,12 +1165,25 @@ export async function ingestWebhookEvent(params: {
     };
   }
 
-  const enqueued = await enqueueRun({
-    automation,
-    triggerSource: "webhook",
-    idempotencyKey: `wh:${rawEventId}`,
-    inputPayload: params.payload,
-  });
+  let enqueued: Awaited<ReturnType<typeof enqueueRun>>;
+  try {
+    enqueued = await enqueueRun({
+      automation,
+      triggerSource: "webhook",
+      idempotencyKey: `wh:${rawEventId}`,
+      inputPayload: params.payload,
+    });
+  } catch (err) {
+    // Roll back accepted event row so legitimate webhook retries are not permanently deduplicated.
+    if (eventInsert.data?.id) {
+      await db
+        .from("automation_events")
+        .delete()
+        .eq("id", eventInsert.data.id)
+        .then(() => {}, () => {});
+    }
+    throw err;
+  }
 
   if (eventInsert.data?.id && enqueued.run?.id) {
     await db
@@ -1163,7 +1235,14 @@ export async function dispatchDueAutomations(options: {
     .order("next_run_at", { ascending: true })
     .limit(10);
 
-  if (!dueRes.error && Array.isArray(dueRes.data)) {
+  if (dueRes.error) {
+    logDiagnosticEvent("error", {
+      scope: "automations",
+      event: "dispatch_due_query_failed",
+      errorCode: dueRes.error.code ?? null,
+      errorCategory: dueRes.error.message ?? "db_error",
+    });
+  } else if (Array.isArray(dueRes.data)) {
     for (const row of dueRes.data as AutomationRow[]) {
       const dueAt = row.next_run_at!;
       const schedule = row.schedule_config as ScheduleConfig;
@@ -1198,8 +1277,26 @@ export async function dispatchDueAutomations(options: {
         });
         materialized += 1;
       } catch (err) {
+        const isTransient =
+          !(err instanceof Problem) ||
+          (err.status !== 429 && err.code !== "kill_switch");
+        if (isTransient) {
+          // Restore due slot on transient DB/enqueue failures so the run is not silently dropped.
+          const rollbackQuery = db
+            .from("automations")
+            .update({
+              next_run_at: dueAt,
+              ...(row.trigger_type === "once" ? { status: "active" } : {}),
+              updated_at: new Date().toISOString(),
+            })
+            .eq("id", row.id);
+          await (next
+            ? rollbackQuery.eq("next_run_at", next.toISOString())
+            : rollbackQuery.is("next_run_at", null)
+          ).then(() => {}, () => {});
+        }
         logDiagnosticEvent("warn", {
-          scope: "run",
+          scope: "automations",
           event: "automation_schedule_skipped",
           requestId: row.id,
           errorCategory: err instanceof Problem ? (err.code ?? `http_${err.status}`) : "enqueue_failed",

@@ -10,11 +10,15 @@ import { readWorkspace, saveSchema } from "@/server/conversations";
 import { decode } from "@/lib/storage";
 export const GET = route(async (req) => {
   const { id, user, client } = await identity(req);
-  const known = Number(new URL(req.url).searchParams.get("revision") ?? -1);
+  const rawRevision = new URL(req.url).searchParams.get("revision");
+  const known =
+    rawRevision !== null && rawRevision.trim() !== ""
+      ? Number(rawRevision)
+      : -1;
   return readWorkspace(
     client,
     id,
-    Number.isSafeInteger(known) ? known : -1,
+    Number.isSafeInteger(known) && known >= -1 ? known : -1,
     String(
       user.user_metadata.display_name ??
         user.user_metadata.full_name ??

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { checked } from "./database";
+import { Problem } from "./security";
 import { initialState, type OriveloState } from "@/lib/workspace";
 const id = z.string().min(1).max(128);
 const message = z.object({
@@ -58,7 +59,8 @@ export async function readWorkspace(
       state: data.state,
       importing: false,
     });
-    if (!parsed.success) throw new Error("Invalid workspace records");
+    if (!parsed.success)
+      throw new Problem(502, "Saved workspace records could not be validated.");
     data.state = parsed.data.state;
   }
   return (data ?? {

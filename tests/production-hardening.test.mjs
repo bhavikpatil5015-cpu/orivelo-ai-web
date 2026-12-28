@@ -12,6 +12,10 @@ import {
 } from "../src/server/security.ts";
 import { redactSensitiveText } from "../src/server/diagnostics.ts";
 import { verify } from "../src/server/verification.ts";
+import {
+  safeMonitorFetch,
+  timingSafeEqualSecret,
+} from "../src/server/automations/security.ts";
 import { researchIntent } from "../src/lib/router.ts";
 import {
   buildOriveloSystemPrompt,
@@ -207,4 +211,40 @@ test("Assistant intelligence guards: multilingual override, research precision, 
   assert.throws(() => verify("I edited src/app.ts and pushed the commit."));
   assert.throws(() => verify("I ran the build script."));
   assert.throws(() => verify("मैंने कोड चलाया और फाइल बदल दी।"));
+});
+
+test("Phase 01: recordSearchUsage avoids Agent step 0 PK collision and records history filters step >= 0", () => {
+  const usageSrc = fs.readFileSync("src/server/usage.ts", "utf8");
+  assert.match(usageSrc, /label:\s*"tavily_search"/);
+  assert.match(usageSrc, /step:\s*-1/);
+  const recordsSrc = fs.readFileSync("src/app/api/records/route.ts", "utf8");
+  assert.match(recordsSrc, /\.gte\("step",\s*0\)/);
+  assert.match(recordsSrc, /MAX_EXPORT_PAGES/);
+});
+
+test("Phase 01: timingSafeEqualSecret handles variable-length secrets and safeMonitorFetch handles 204/bad redirects", async () => {
+  assert.equal(await timingSafeEqualSecret("secret-value-12345", "secret-value-12345"), true);
+  assert.equal(await timingSafeEqualSecret("short", "much-longer-secret-value"), false);
+  assert.equal(await timingSafeEqualSecret("secret-value-12345", "secret-value-12346"), false);
+
+  // Malformed Location header returns Problem(502), never raw TypeError.
+  await assert.rejects(
+    () =>
+      safeMonitorFetch("https://example.com/health", {
+        fetchImpl: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: "http://[::invalid" },
+          }),
+      }),
+    (err) => err && err.status === 502,
+  );
+
+  // HTTP 204 returns cleanly with empty bodyText.
+  const noContent = await safeMonitorFetch("https://example.com/ping", {
+    fetchImpl: async () => new Response(null, { status: 204 }),
+  });
+  assert.equal(noContent.status, 204);
+  assert.equal(noContent.ok, true);
+  assert.equal(noContent.bodyText, "");
 });

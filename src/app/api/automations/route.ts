@@ -70,11 +70,27 @@ export const POST = route(async (req) => {
   }
   const input = await body(req, postSchema, 32768);
   if (input.action === "interpret") {
+    if (input.useAi) {
+      const interpretRl = await checkDistributedRateLimit(
+        "automations:interpret",
+        id,
+        15,
+        60,
+      );
+      if (!interpretRl.ok) {
+        throw new Problem(
+          429,
+          `Too many AI interpretation requests. Wait ${interpretRl.retryAfterSeconds}s and retry.`,
+          { code: "rate_limit", retryAfterSeconds: interpretRl.retryAfterSeconds },
+        );
+      }
+    }
     return interpretAutomationPrompt(
       input.prompt,
       input.timezone,
       input.useAi,
       req.signal,
+      id,
     );
   }
   if (input.action === "mark_notifications_read") {
