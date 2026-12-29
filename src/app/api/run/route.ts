@@ -59,7 +59,9 @@ export const POST = route(async (req) => {
   // Allow up to 160 KiB JSON so multi-byte UTF-8 prompts up to 48K chars reach
   // our byte-aware context budget check instead of failing with a raw HTTP 413.
   const input = await body(req, job, 160 * 1024);
-  const promptValidation = bloodValidateText(input.prompt, 62_000, {
+  const promptEncoded = new TextEncoder().encode(input.prompt);
+  const promptBytes = promptEncoded.length;
+  const promptValidation = bloodValidateText(promptEncoded, 62_000, {
     rejectEmpty: true,
     rejectControlChars: true,
   });
