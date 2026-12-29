@@ -13,7 +13,9 @@ import {
   MessageSquare,
   Minimize2,
   PanelLeft,
+  Pencil,
   Plus,
+  RefreshCw,
   Save,
   Search,
   Trash2,
@@ -68,6 +70,7 @@ export interface EditorPanelProps {
   onSetTab: (tab: "editor" | "files") => void;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, template: ProjectTemplateId, description?: string) => Promise<void>;
+  onRenameProject?: (projectId: string, newName: string) => Promise<boolean>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onSelectFile: (path: string) => void;
   onCloseFile: (path: string) => void;
@@ -76,6 +79,10 @@ export interface EditorPanelProps {
   onCreateEntry: (path: string, kind: "file" | "folder") => Promise<unknown>;
   onRenamePath: (oldPath: string, newPath: string) => Promise<unknown>;
   onDeletePath: (path: string) => Promise<unknown>;
+  onDuplicatePath?: (path: string) => Promise<string | null>;
+  onCopyPathTo?: (sourcePath: string, targetFolder: string) => Promise<string | null>;
+  onResolveConflictLoadCloud?: (path: string) => Promise<boolean>;
+  onResolveConflictOverwriteCloud?: (path: string) => Promise<boolean>;
   onImportZip: (file: File) => Promise<void>;
   onImportProjectZip?: (file: File) => Promise<void>;
   onExportZip: () => Promise<void>;
@@ -112,6 +119,7 @@ export function EditorPanel({
   onSetTab,
   onSelectProject,
   onCreateProject,
+  onRenameProject,
   onDeleteProject,
   onSelectFile,
   onCloseFile,
@@ -120,6 +128,10 @@ export function EditorPanel({
   onCreateEntry,
   onRenamePath,
   onDeletePath,
+  onDuplicatePath,
+  onCopyPathTo,
+  onResolveConflictLoadCloud,
+  onResolveConflictOverwriteCloud,
   onImportZip,
   onImportProjectZip,
   onExportZip,
@@ -141,9 +153,16 @@ export function EditorPanel({
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectTemplate, setNewProjectTemplate] = useState<ProjectTemplateId>("typescript");
   const [creatingProject, setCreatingProject] = useState(false);
+  const [renamingProject, setRenamingProject] = useState<{ id: string; name: string } | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
+  const [confirmCloseDirtyTab, setConfirmCloseDirtyTab] = useState<string | null>(null);
   const [historyOpenKey, setHistoryOpenKey] = useState<string | null>(null);
-  const [cursor, setCursor] = useState<CursorStatus>({ line: 1, column: 1, selectedChars: 0 });
+  const [cursor, setCursor] = useState<CursorStatus>({
+    line: 1,
+    column: 1,
+    selectedChars: 0,
+    lineCount: 1,
+  });
   const [importingZip, setImportingZip] = useState(false);
   const [zipError, setZipError] = useState("");
   const [openPickerHint, setOpenPickerHint] = useState(false);
@@ -242,18 +261,25 @@ export function EditorPanel({
     recentSectionRef.current?.querySelector<HTMLButtonElement>(".ed-recent-item")?.focus();
   }
 
+  const hasConflict = useMemo(
+    () => syncMode === "conflict" || files.some((f) => f.syncStatus === "conflict"),
+    [syncMode, files],
+  );
+
   const syncLabel =
-    syncMode === "syncing"
-      ? "Saving…"
-      : hasDirtyFiles
-        ? "Unsaved"
-        : syncMode === "cloud"
-          ? "Saved"
-          : syncMode === "local"
-            ? "Local"
-            : syncMode === "offline"
-              ? "Offline"
-              : "Sync error";
+    hasConflict
+      ? "Conflict"
+      : syncMode === "syncing"
+        ? "Saving…"
+        : hasDirtyFiles
+          ? "Unsaved"
+          : syncMode === "cloud"
+            ? "Synced"
+            : syncMode === "local"
+              ? "Local"
+              : syncMode === "offline"
+                ? "Offline"
+                : "Sync error";
 
   const isFileAttached = Boolean(
     activeFile && attachedRefs.some((r) => r.filePath === activeFile.path),
@@ -325,6 +351,19 @@ export function EditorPanel({
           >
             <Plus size={15} />
           </button>
+          {activeProject && onRenameProject && (
+            <button
+              type="button"
+              className="iconbtn ed-top-btn"
+              title="Rename project"
+              aria-label="Rename project"
+              onClick={() =>
+                setRenamingProject({ id: activeProject.id, name: activeProject.name })
+              }
+            >
+              <Pencil size={13} />
+            </button>
+          )}
           {activeProject && onSetProjectHubOpen && (
             <button
               type="button"
@@ -341,7 +380,7 @@ export function EditorPanel({
 
         <div className="ed-topbar-right">
           <span
-            className={`ed-sync-pill is-${hasDirtyFiles ? "dirty" : syncMode}`}
+            className={`ed-sync-pill is-${hasConflict ? "error" : hasDirtyFiles ? "dirty" : syncMode}`}
             title={cloudNotice || syncLabel}
             aria-live="polite"
           >
@@ -515,6 +554,50 @@ export function EditorPanel({
         </form>
       )}
 
+      {/* Inline Rename Project Sheet */}
+      {renamingProject && onRenameProject && (
+        <form
+          className="ed-new-project-bar"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const clean = renamingProject.name.trim();
+            if (!clean) return;
+            const ok = await onRenameProject(renamingProject.id, clean);
+            if (ok) setRenamingProject(null);
+          }}
+        >
+          <input
+            type="text"
+            className="field ed-np-input"
+            aria-label="Rename project"
+            placeholder="Project name"
+            maxLength={120}
+            autoFocus
+            value={renamingProject.name}
+            onChange={(e) =>
+              setRenamingProject({ ...renamingProject, name: e.target.value })
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setRenamingProject(null);
+            }}
+          />
+          <button
+            type="submit"
+            className="btn btn-sm btn-accent"
+            disabled={!renamingProject.name.trim()}
+          >
+            Rename
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setRenamingProject(null)}
+          >
+            Cancel
+          </button>
+        </form>
+      )}
+
       {(zipError || cloudNotice) && (
         <div className={`ed-notice-bar ${zipError ? "is-error" : ""}`} role="status">
           <span>{zipError || cloudNotice}</span>
@@ -621,7 +704,7 @@ export function EditorPanel({
                 {recentProjects.slice(0, 8).map((p) => {
                   const isCurrent = p.id === activeProject?.id;
                   return (
-                    <li key={p.id}>
+                    <li key={p.id} className="ed-recent-row">
                       <button
                         type="button"
                         className={`ed-recent-item ${isCurrent ? "is-current" : ""}`}
@@ -634,12 +717,26 @@ export function EditorPanel({
                         <span className="ed-recent-meta">
                           <strong>{p.name}</strong>
                           <span>
-                            {new Date(p.updatedAt || p.createdAt).toLocaleDateString()}
+                            {new Date(p.updatedAt || p.createdAt).toLocaleString(undefined, {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            })}
                             {p.localOnly ? " · Local" : ""}
                             {isCurrent ? " · Active" : ""}
                           </span>
                         </span>
                       </button>
+                      {onRenameProject && (
+                        <button
+                          type="button"
+                          className="iconbtn ed-mini-btn ed-recent-rename"
+                          title={`Rename ${p.name}`}
+                          aria-label={`Rename ${p.name}`}
+                          onClick={() => setRenamingProject({ id: p.id, name: p.name })}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                      )}
                     </li>
                   );
                 })}
@@ -683,6 +780,8 @@ export function EditorPanel({
                 onCreateEntry={onCreateEntry}
                 onRenamePath={onRenamePath}
                 onDeletePath={onDeletePath}
+                onDuplicatePath={onDuplicatePath}
+                onCopyPathTo={onCopyPathTo}
               />
             </div>
           )}
@@ -701,6 +800,8 @@ export function EditorPanel({
                 onCreateEntry={onCreateEntry}
                 onRenamePath={onRenamePath}
                 onDeletePath={onDeletePath}
+                onDuplicatePath={onDuplicatePath}
+                onCopyPathTo={onCopyPathTo}
               />
             </div>
           )}
@@ -719,6 +820,8 @@ export function EditorPanel({
                 onCreateEntry={onCreateEntry}
                 onRenamePath={onRenamePath}
                 onDeletePath={onDeletePath}
+                onDuplicatePath={onDuplicatePath}
+                onCopyPathTo={onCopyPathTo}
               />
             </div>
           ) : (
@@ -751,7 +854,13 @@ export function EditorPanel({
                         type="button"
                         className="iconbtn ed-tab-close"
                         aria-label={`Close ${baseName(path)}`}
-                        onClick={() => onCloseFile(path)}
+                        onClick={() => {
+                          if (entry?.dirty) {
+                            setConfirmCloseDirtyTab(path);
+                          } else {
+                            onCloseFile(path);
+                          }
+                        }}
                       >
                         <X size={11} />
                       </button>
@@ -875,6 +984,36 @@ export function EditorPanel({
                 </div>
               )}
 
+              {/* Conflict Resolution Banner */}
+              {activeFile?.syncStatus === "conflict" && (
+                <div className="ed-conflict-bar" role="alert">
+                  <span>
+                    Revision conflict on <strong>{baseName(activeFile.path)}</strong> — modified elsewhere.
+                  </span>
+                  <div className="ed-conflict-actions">
+                    {onResolveConflictLoadCloud && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        onClick={() => void onResolveConflictLoadCloud(activeFile.path)}
+                      >
+                        <RefreshCw size={12} aria-hidden="true" />
+                        <span>Load Cloud</span>
+                      </button>
+                    )}
+                    {onResolveConflictOverwriteCloud && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-accent"
+                        onClick={() => void onResolveConflictOverwriteCloud(activeFile.path)}
+                      >
+                        <span>Overwrite Cloud</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* CodeMirror 6 Host */}
               <div className="ed-editor-stage">
                 {activeFile ? (
@@ -922,6 +1061,7 @@ export function EditorPanel({
                       <span>
                         Ln {cursor.line}, Col {cursor.column}
                       </span>
+                      <span>{cursor.lineCount} {cursor.lineCount === 1 ? "line" : "lines"}</span>
                       {cursor.selectedChars > 0 && (
                         <span>({cursor.selectedChars} sel)</span>
                       )}
@@ -929,6 +1069,7 @@ export function EditorPanel({
                   )}
                 </div>
                 <div className="ed-status-right">
+                  <span className="ed-status-sync">{syncLabel}</span>
                   {activeFile && <span>{formatBytes(activeFile.byteSize)}</span>}
                   {activeFile && activeFile.revision > 0 && (
                     <span>r{activeFile.revision}</span>
@@ -951,6 +1092,21 @@ export function EditorPanel({
         onConfirm={async () => {
           setConfirmDeleteProject(false);
           if (activeProject) await onDeleteProject(activeProject.id);
+        }}
+      />
+      <ConfirmDialog
+        open={Boolean(confirmCloseDirtyTab)}
+        title="Unsaved changes"
+        description={`"${confirmCloseDirtyTab ? baseName(confirmCloseDirtyTab) : ""}" has unsaved changes. Save before closing, or discard?`}
+        confirmLabel="Save & Close"
+        onCancel={() => setConfirmCloseDirtyTab(null)}
+        onConfirm={async () => {
+          const path = confirmCloseDirtyTab;
+          setConfirmCloseDirtyTab(null);
+          if (path) {
+            onSaveFile(path);
+            onCloseFile(path);
+          }
         }}
       />
     </aside>

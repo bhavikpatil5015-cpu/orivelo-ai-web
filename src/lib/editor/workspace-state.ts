@@ -13,6 +13,7 @@ import type {
   EditorPanelTab,
   EditorScrollPosition,
   EditorTaskIntent,
+  ProjectTabSnapshot,
   WorkspaceLayoutMode,
   WorkspacePanelState,
 } from "./types.ts";
@@ -38,6 +39,7 @@ export const initialWorkspacePanelState: WorkspacePanelState = {
   lastIntent: "general_chat",
   manualOverride: null,
   scrollPositions: {},
+  projectTabs: {},
 };
 
 export type WorkspacePanelAction =
@@ -54,6 +56,7 @@ export type WorkspacePanelAction =
   | { type: "SET_EXPLORER_WIDTH"; width: number }
   | { type: "SET_TAB"; tab: EditorPanelTab }
   | { type: "SET_PROJECT"; projectId: string | null }
+  | { type: "REPLACE_PROJECT_ID"; oldId: string; newId: string }
   | { type: "OPEN_FILE"; path: string; openPanel?: boolean }
   | { type: "CLOSE_FILE"; path: string }
   | { type: "RENAME_PATH"; oldPath: string; newPath: string }
@@ -113,6 +116,39 @@ export function workspacePanelReducer(
           s.manualOverride === "opened" || s.manualOverride === "closed"
             ? s.manualOverride
             : null,
+        projectTabs:
+          s.projectTabs && typeof s.projectTabs === "object"
+            ? Object.fromEntries(
+                Object.entries(s.projectTabs)
+                  .slice(0, 15)
+                  .filter(
+                    (entry): entry is [string, ProjectTabSnapshot] =>
+                      typeof entry[0] === "string" &&
+                      Boolean(entry[1]) &&
+                      typeof entry[1] === "object",
+                  )
+                  .map(([pid, snap]) => [
+                    pid,
+                    {
+                      openFilePaths: Array.isArray(snap.openFilePaths)
+                        ? snap.openFilePaths
+                            .filter((p): p is string => typeof p === "string")
+                            .slice(0, 30)
+                        : [],
+                      activeFilePath:
+                        typeof snap.activeFilePath === "string" ||
+                        snap.activeFilePath === null
+                          ? snap.activeFilePath
+                          : null,
+                      scrollPositions:
+                        snap.scrollPositions &&
+                        typeof snap.scrollPositions === "object"
+                          ? snap.scrollPositions
+                          : {},
+                    },
+                  ]),
+              )
+            : state.projectTabs,
       };
     }
     case "SET_OPEN":
@@ -165,12 +201,42 @@ export function workspacePanelReducer(
       return { ...state, activeTab: action.tab };
     case "SET_PROJECT": {
       if (state.activeProjectId === action.projectId) return state;
+      const nextProjectTabs = { ...state.projectTabs };
+      if (state.activeProjectId) {
+        nextProjectTabs[state.activeProjectId] = {
+          openFilePaths: state.openFilePaths.slice(0, 30),
+          activeFilePath: state.activeFilePath,
+          scrollPositions: state.scrollPositions,
+        };
+      }
+      // Keep at most 15 project snapshots
+      const keys = Object.keys(nextProjectTabs);
+      if (keys.length > 15) {
+        for (const k of keys.slice(0, keys.length - 15)) {
+          if (k !== action.projectId) delete nextProjectTabs[k];
+        }
+      }
+      const restored = action.projectId ? nextProjectTabs[action.projectId] : undefined;
       return {
         ...state,
         activeProjectId: action.projectId,
-        openFilePaths: [],
-        activeFilePath: null,
-        scrollPositions: {},
+        openFilePaths: restored ? restored.openFilePaths : [],
+        activeFilePath: restored ? restored.activeFilePath : null,
+        scrollPositions: restored ? restored.scrollPositions : {},
+        projectTabs: nextProjectTabs,
+      };
+    }
+    case "REPLACE_PROJECT_ID": {
+      const nextProjectTabs = { ...state.projectTabs };
+      if (nextProjectTabs[action.oldId]) {
+        nextProjectTabs[action.newId] = nextProjectTabs[action.oldId];
+        delete nextProjectTabs[action.oldId];
+      }
+      return {
+        ...state,
+        activeProjectId:
+          state.activeProjectId === action.oldId ? action.newId : state.activeProjectId,
+        projectTabs: nextProjectTabs,
       };
     }
     case "OPEN_FILE": {
@@ -324,6 +390,7 @@ export function savePersistedWorkspaceLayout(
       openFilePaths: state.openFilePaths.slice(0, 30),
       activeFilePath: state.activeFilePath,
       manualOverride: state.manualOverride,
+      projectTabs: state.projectTabs,
     };
     localStorage.setItem(workspaceStateStorageKey(userId), JSON.stringify(payload));
   } catch {

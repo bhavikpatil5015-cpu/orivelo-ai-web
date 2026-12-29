@@ -124,6 +124,12 @@ export interface EditorScrollPosition {
   cursorPos: number;
 }
 
+export interface ProjectTabSnapshot {
+  openFilePaths: string[];
+  activeFilePath: string | null;
+  scrollPositions: Record<string, EditorScrollPosition>;
+}
+
 export interface WorkspacePanelState {
   panelOpen: boolean;
   panelWidth: number;
@@ -138,6 +144,7 @@ export interface WorkspacePanelState {
   lastIntent: EditorTaskIntent;
   manualOverride: "opened" | "closed" | null;
   scrollPositions: Record<string, EditorScrollPosition>;
+  projectTabs: Record<string, ProjectTabSnapshot>;
 }
 
 // ============================================================================

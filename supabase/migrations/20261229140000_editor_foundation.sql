@@ -173,15 +173,44 @@ as $$
 declare
   v_file_count integer;
   v_total_bytes bigint;
+  v_first_proj uuid;
+  v_second_proj uuid;
 begin
-  -- Serialize concurrent writes to the same project
-  perform 1
-  from public.editor_projects p
-  where p.id = new.project_id and p.user_id = new.user_id
-  for update;
+  if tg_op = 'UPDATE' and new.user_id <> old.user_id then
+    raise exception 'editor_unauthorized' using errcode = '42501';
+  end if;
 
-  if not found then
-    raise exception 'editor_project_not_found' using errcode = '42501';
+  -- Serialize concurrent writes to the same project (or both projects in deterministic order on move)
+  if tg_op = 'UPDATE' and new.project_id <> old.project_id then
+    v_first_proj := least(old.project_id, new.project_id);
+    v_second_proj := greatest(old.project_id, new.project_id);
+
+    perform 1
+    from public.editor_projects p
+    where p.id = v_first_proj and p.user_id = new.user_id
+    for update;
+
+    if not found then
+      raise exception 'editor_project_not_found' using errcode = '42501';
+    end if;
+
+    perform 1
+    from public.editor_projects p
+    where p.id = v_second_proj and p.user_id = new.user_id
+    for update;
+
+    if not found then
+      raise exception 'editor_project_not_found' using errcode = '42501';
+    end if;
+  else
+    perform 1
+    from public.editor_projects p
+    where p.id = new.project_id and p.user_id = new.user_id
+    for update;
+
+    if not found then
+      raise exception 'editor_project_not_found' using errcode = '42501';
+    end if;
   end if;
 
   if tg_op = 'INSERT' then
@@ -197,7 +226,21 @@ begin
       raise exception 'editor_project_size_limit' using errcode = '54000';
     end if;
   elsif tg_op = 'UPDATE' then
-    if new.byte_size > coalesce(old.byte_size, 0) or new.project_id <> old.project_id then
+    if new.project_id <> old.project_id then
+      select count(*), coalesce(sum(f.byte_size), 0)
+        into v_file_count, v_total_bytes
+      from public.editor_files f
+      where f.project_id = new.project_id
+        and f.user_id = new.user_id
+        and f.id <> old.id;
+
+      if v_file_count >= 500 then
+        raise exception 'editor_project_file_limit' using errcode = '54000';
+      end if;
+      if v_total_bytes + new.byte_size > 20971520 then
+        raise exception 'editor_project_size_limit' using errcode = '54000';
+      end if;
+    elsif new.byte_size > coalesce(old.byte_size, 0) then
       select coalesce(sum(f.byte_size), 0)
         into v_total_bytes
       from public.editor_files f
@@ -382,6 +425,10 @@ begin
     where f.id = v_existing.id and f.user_id = v_uid
     returning f.id into v_file_id;
   else
+    if p_expected_revision is not null then
+      raise exception 'editor_revision_conflict' using errcode = '40001';
+    end if;
+
     select count(*), coalesce(sum(f.byte_size), 0)
       into v_file_count, v_total_bytes
     from public.editor_files f

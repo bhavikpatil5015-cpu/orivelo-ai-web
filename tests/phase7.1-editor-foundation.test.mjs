@@ -512,3 +512,140 @@ test("nav rail exposes AI Code Editor below Automations with shared controller a
   assert.match(css, /\.thread-list\s*\{[^}]*minmax\(0,\s*1fr\)/);
   assert.match(css, /\.thread-row\s*\{[^}]*min-width:\s*0/);
 });
+
+test("Phase 7.1.2: SQL migration blocks 500-file quota bypass on cross-project UPDATE and stale resurrection", async () => {
+  const db = new PGlite();
+  await db.exec(`
+    create schema if not exists auth;
+    create role anon;
+    create role authenticated;
+    create table auth.users (id uuid primary key);
+    insert into auth.users values ('00000000-0000-4000-8000-00000000000a');
+    create or replace function auth.uid() returns uuid language sql stable as $$
+      select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+    $$;
+    grant usage on schema auth to anon, authenticated;
+    grant usage on schema public to anon, authenticated;
+    grant execute on function auth.uid() to anon, authenticated;
+  `);
+
+  const sql = fs.readFileSync(
+    "supabase/migrations/20261229140000_editor_foundation.sql",
+    "utf8",
+  );
+  await db.exec(sql);
+  await db.exec(`
+    set role authenticated;
+    set request.jwt.claim.sub = '00000000-0000-4000-8000-00000000000a';
+  `);
+
+  const projA = (
+    await db.query(
+      `insert into public.editor_projects (user_id, name) values (auth.uid(), 'ProjA') returning id`,
+    )
+  ).rows[0].id;
+  const projB = (
+    await db.query(
+      `insert into public.editor_projects (user_id, name) values (auth.uid(), 'ProjB') returning id`,
+    )
+  ).rows[0].id;
+
+  // Fill ProjB to 500 files
+  await db.query(
+    `insert into public.editor_files (project_id, user_id, path, kind, language, content, byte_size, content_hash)
+     select $1, auth.uid(), 'f_' || i || '.ts', 'file', 'typescript', '', 0, ''
+     from generate_series(1, 500) as i`,
+    [projB],
+  );
+
+  // Create 1 file in ProjA (with no revisions) and try to move it to full ProjB via direct UPDATE
+  const fileA = (
+    await db.query(
+      `insert into public.editor_files (project_id, user_id, path, kind, language, content, byte_size, content_hash)
+       values ($1, auth.uid(), 'extra.ts', 'file', 'typescript', 'x', 1, 'h') returning id`,
+      [projA],
+    )
+  ).rows[0].id;
+
+  await assert.rejects(
+    () =>
+      db.query(`update public.editor_files set project_id = $1 where id = $2`, [
+        projB,
+        fileA,
+      ]),
+    /editor_project_file_limit/,
+  );
+
+  // Stale expected_revision on non-existent/deleted file must fail with conflict
+  await assert.rejects(
+    () =>
+      db.query(
+        `select * from public.editor_save_file($1, 'deleted.ts', 'file', 'x', 'typescript', 'h', 2, '')`,
+        [projA],
+      ),
+    /editor_revision_conflict/,
+  );
+});
+
+test("Phase 7.1.2: workspace state preserves per-project tabs, scroll positions, and migrates local project IDs", () => {
+  let state = initialWorkspacePanelState;
+  state = workspacePanelReducer(state, { type: "SET_PROJECT", projectId: "proj-a" });
+  state = workspacePanelReducer(state, { type: "OPEN_FILE", path: "src/a.ts" });
+  state = workspacePanelReducer(state, { type: "OPEN_FILE", path: "src/b.ts" });
+  state = workspacePanelReducer(state, {
+    type: "SET_SCROLL",
+    path: "src/b.ts",
+    position: { scrollTop: 120, scrollLeft: 0, cursorPos: 45 },
+  });
+
+  // Switch to proj-b
+  state = workspacePanelReducer(state, { type: "SET_PROJECT", projectId: "proj-b" });
+  assert.deepEqual(state.openFilePaths, []);
+  assert.equal(state.activeFilePath, null);
+  state = workspacePanelReducer(state, { type: "OPEN_FILE", path: "main.py" });
+
+  // Switch back to proj-a — open tabs, active file, and scroll position must be preserved!
+  state = workspacePanelReducer(state, { type: "SET_PROJECT", projectId: "proj-a" });
+  assert.deepEqual(state.openFilePaths, ["src/a.ts", "src/b.ts"]);
+  assert.equal(state.activeFilePath, "src/b.ts");
+  assert.deepEqual(state.scrollPositions["src/b.ts"], {
+    scrollTop: 120,
+    scrollLeft: 0,
+    cursorPos: 45,
+  });
+
+  // Replace local project ID with cloud UUID
+  state = workspacePanelReducer(state, {
+    type: "REPLACE_PROJECT_ID",
+    oldId: "proj-a",
+    newId: "cloud-uuid-a",
+  });
+  assert.equal(state.activeProjectId, "cloud-uuid-a");
+});
+
+test("Phase 7.1.2: file management, project rename, conflict resolution, and status bar polish are wired", () => {
+  const store = fs.readFileSync("src/components/workspace/editor/use-editor-store.ts", "utf8");
+  const explorer = fs.readFileSync("src/components/workspace/editor/file-explorer.tsx", "utf8");
+  const panel = fs.readFileSync("src/components/workspace/editor/editor-panel.tsx", "utf8");
+
+  assert.match(store, /renameProject/);
+  assert.match(store, /duplicateEntry/);
+  assert.match(store, /copyEntryTo/);
+  assert.match(store, /resolveConflictLoadCloud/);
+  assert.match(store, /resolveConflictOverwriteCloud/);
+  assert.match(store, /syncLocalProjectToCloud/);
+  assert.match(store, /dirtyCacheRef/);
+
+  assert.match(explorer, /onContextMenu/);
+  assert.match(explorer, /ed-context-menu/);
+  assert.match(explorer, /ed-tree-more-btn/);
+  assert.match(explorer, /Move to…/);
+  assert.match(explorer, /Duplicate/);
+  assert.match(explorer, /Paste Here/);
+
+  assert.match(panel, /ed-conflict-bar/);
+  assert.match(panel, /Load Cloud/);
+  assert.match(panel, /Overwrite Cloud/);
+  assert.match(panel, /lineCount/);
+  assert.match(panel, /confirmCloseDirtyTab/);
+});

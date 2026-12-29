@@ -126,8 +126,15 @@ export function Workspace({
   }, []);
 
   const flashRef = useRef<(text: string) => void>(() => {});
-  const editor = useEditorStore(userId, layout.activeProjectId, (msg) =>
-    flashRef.current(msg),
+  const editor = useEditorStore(
+    userId,
+    layout.activeProjectId,
+    (msg) => flashRef.current(msg),
+    {
+      enabled: layout.panelOpen || Boolean(layout.activeProjectId),
+      onProjectIdReplaced: (oldId, newId) =>
+        dispatchLayout({ type: "REPLACE_PROJECT_ID", oldId, newId }),
+    },
   );
 
   const activeProject = useMemo(
@@ -1058,6 +1065,7 @@ export function Workspace({
                   dispatchLayout({ type: "SET_PROJECT", projectId });
                 }}
                 onCreateProject={handleCreateProject}
+                onRenameProject={editor.renameProject}
                 onDeleteProject={handleDeleteProject}
                 onSelectFile={handleSelectFile}
                 onCloseFile={(path) => dispatchLayout({ type: "CLOSE_FILE", path })}
@@ -1090,6 +1098,22 @@ export function Workspace({
                   setAttachedFileRefs((prev) =>
                     prev.filter((r) => r.filePath !== path && !r.filePath.startsWith(`${path}/`)),
                   );
+                }}
+                onDuplicatePath={async (path) => {
+                  if (!layout.activeProjectId) return null;
+                  return editor.duplicateEntry(layout.activeProjectId, path);
+                }}
+                onCopyPathTo={async (sourcePath, targetFolder) => {
+                  if (!layout.activeProjectId) return null;
+                  return editor.copyEntryTo(layout.activeProjectId, sourcePath, targetFolder);
+                }}
+                onResolveConflictLoadCloud={async (path) => {
+                  if (!layout.activeProjectId) return false;
+                  return editor.resolveConflictLoadCloud(layout.activeProjectId, path);
+                }}
+                onResolveConflictOverwriteCloud={async (path) => {
+                  if (!layout.activeProjectId) return false;
+                  return editor.resolveConflictOverwriteCloud(layout.activeProjectId, path);
                 }}
                 onImportZip={async (file) => {
                   if (!layout.activeProjectId) return;

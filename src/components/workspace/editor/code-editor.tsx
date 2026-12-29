@@ -43,6 +43,7 @@ export interface CursorStatus {
   line: number;
   column: number;
   selectedChars: number;
+  lineCount: number;
 }
 
 export interface CodeEditorHandle {
@@ -139,6 +140,7 @@ export function CodeEditor({
           line: lineObj.number,
           column: sel.head - lineObj.from + 1,
           selectedChars: Math.abs(sel.to - sel.from),
+          lineCount: update.state.doc.lines,
         });
         if (callbacksRef.current.onSelectionChange) {
           if (sel.empty) {
@@ -213,6 +215,15 @@ export function CodeEditor({
     const view = new EditorView({ state, parent });
     viewRef.current = view;
     let destroyed = false;
+
+    const initSel = view.state.selection.main;
+    const initLine = view.state.doc.lineAt(initSel.head);
+    callbacksRef.current.onCursorChange?.({
+      line: initLine.number,
+      column: initSel.head - initLine.from + 1,
+      selectedChars: Math.abs(initSel.to - initSel.from),
+      lineCount: view.state.doc.lines,
+    });
 
     if (initialScroll && (initialScroll.scrollTop > 0 || initialScroll.scrollLeft > 0)) {
       requestAnimationFrame(() => {
