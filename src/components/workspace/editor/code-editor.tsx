@@ -93,6 +93,7 @@ export function CodeEditor({
     language,
   });
   const suppressChangeRef = useRef(false);
+  const hadSelectionRef = useRef(false);
 
   useEffect(() => {
     callbacksRef.current = {
@@ -141,8 +142,12 @@ export function CodeEditor({
         });
         if (callbacksRef.current.onSelectionChange) {
           if (sel.empty) {
-            callbacksRef.current.onSelectionChange(null);
+            if (hadSelectionRef.current) {
+              hadSelectionRef.current = false;
+              callbacksRef.current.onSelectionChange(null);
+            }
           } else {
+            hadSelectionRef.current = true;
             const startLine = update.state.doc.lineAt(sel.from).number;
             const endLine = update.state.doc.lineAt(sel.to).number;
             const rawText = update.state.sliceDoc(

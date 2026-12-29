@@ -432,9 +432,19 @@ export function EditorPanel({
         </div>
       </div>
 
-      {/* Mobile Portrait Instant Switcher */}
+      {/* Mobile Portrait Instant 3-Way Fullscreen Switcher */}
       {isMobilePortrait && activeProject && !showProjectHub && (
-        <div className="ed-mobile-tabs" role="tablist" aria-label="Editor views">
+        <div className="ed-mobile-tabs" role="tablist" aria-label="Workspace views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={false}
+            className="ed-mobile-tab"
+            onClick={onClose}
+          >
+            <MessageSquare size={14} aria-hidden="true" />
+            <span>Chat</span>
+          </button>
           <button
             type="button"
             role="tab"
@@ -453,7 +463,9 @@ export function EditorPanel({
             onClick={() => onSetTab("editor")}
           >
             <Code2 size={14} aria-hidden="true" />
-            <span>{activeFile ? baseName(activeFile.path) : "Editor"}</span>
+            <span className="ed-mobile-tab-label">
+              {activeFile ? baseName(activeFile.path) : "Editor"}
+            </span>
           </button>
         </div>
       )}

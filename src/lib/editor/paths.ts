@@ -178,11 +178,13 @@ export function languageDisplayLabel(lang: EditorLanguage): string {
   }
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
 /**
  * Computes UTF-8 byte length safely in both browser and Node runtimes.
  */
 export function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).byteLength;
+  return TEXT_ENCODER.encode(text).byteLength;
 }
 
 /**
@@ -190,7 +192,7 @@ export function utf8ByteLength(text: string): number {
  */
 export async function computeContentHash(text: string): Promise<string> {
   if (!text) return "e3b0c44298fc1c149afbf4c8996fb924";
-  const bytes = new TextEncoder().encode(text);
+  const bytes = TEXT_ENCODER.encode(text);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest).subarray(0, 16))
     .map((b) => b.toString(16).padStart(2, "0"))

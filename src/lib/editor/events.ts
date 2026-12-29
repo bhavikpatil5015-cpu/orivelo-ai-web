@@ -23,27 +23,87 @@ const openFileEventSchema = z.object({
   path: safePathSchema,
   line: z.int().min(1).max(1_000_000).optional(),
   summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
 });
 
 const createProjectEventSchema = z.object({
   type: z.literal("create_project"),
+  projectId: z.string().uuid().optional(),
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(500).optional(),
   template: z
     .enum(["empty", "typescript", "python", "web", "sql-notes"])
     .optional(),
   summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const openProjectEventSchema = z.object({
+  type: z.literal("open_project"),
+  projectId: z.string().uuid().optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const listFilesEventSchema = z.object({
+  type: z.literal("list_files"),
+  projectId: z.string().uuid().optional(),
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const createFileEventSchema = z.object({
+  type: z.literal("create_file"),
+  projectId: z.string().uuid().optional(),
+  path: safePathSchema,
+  kind: z.enum(["file", "folder"]).optional(),
+  content: z.string().max(524_288).optional(),
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const readFileEventSchema = z.object({
+  type: z.literal("read_file"),
+  projectId: z.string().uuid().optional(),
+  path: safePathSchema,
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const editFileEventSchema = z.object({
+  type: z.literal("edit_file"),
+  projectId: z.string().uuid().optional(),
+  path: safePathSchema,
+  content: z.string().max(524_288).optional(),
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const saveFileEventSchema = z.object({
+  type: z.literal("save_file"),
+  projectId: z.string().uuid().optional(),
+  path: safePathSchema.optional(),
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
 });
 
 const navigatePanelEventSchema = z.object({
   type: z.literal("navigate_panel"),
   panel: z.enum(["editor", "files", "fullscreen", "chat"]),
   summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
 });
 
 export const editorEventSchema = z.discriminatedUnion("type", [
   openFileEventSchema,
   createProjectEventSchema,
+  openProjectEventSchema,
+  listFilesEventSchema,
+  createFileEventSchema,
+  readFileEventSchema,
+  editFileEventSchema,
+  saveFileEventSchema,
   navigatePanelEventSchema,
 ]);
 
@@ -54,7 +114,7 @@ export type EditorEvent = z.infer<typeof editorEventSchema>;
  * Returns null if malformed or violating schema/path rules.
  */
 export function parseEditorEvent(rawJson: string): EditorEvent | null {
-  if (!rawJson || rawJson.length > 8_192) return null;
+  if (!rawJson || rawJson.length > 532_480) return null;
   try {
     const parsed: unknown = JSON.parse(rawJson);
     const checked = editorEventSchema.safeParse(parsed);

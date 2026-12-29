@@ -23,6 +23,7 @@ export function useWorkspaceLayout(userId: string) {
   );
   const hydratedRef = useRef(false);
   const [layoutMode, setLayoutMode] = useState<WorkspaceLayoutMode>("desktop");
+  const [viewportWidth, setViewportWidth] = useState<number>(1280);
   const [isResizing, setIsResizing] = useState(false);
   const draggingRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
@@ -47,6 +48,7 @@ export function useWorkspaceLayout(userId: string) {
       const vv = window.visualViewport;
       const width = vv ? Math.round(vv.width) : window.innerWidth;
       const height = vv ? Math.round(vv.height) : window.innerHeight;
+      setViewportWidth(width);
       setLayoutMode(computeLayoutMode(width, height));
     };
     measure();
@@ -64,10 +66,9 @@ export function useWorkspaceLayout(userId: string) {
   const effectivePanelWidth = (() => {
     if (layoutMode === "mobile-portrait") return "100%";
     if (state.panelFullscreen) return "100%";
-    if (typeof window === "undefined") return `${state.panelWidth}px`;
     const maxAllowed = Math.max(
       PANEL_MIN_WIDTH,
-      Math.min(PANEL_MAX_WIDTH, Math.floor(window.innerWidth * 0.62)),
+      Math.min(PANEL_MAX_WIDTH, Math.floor(viewportWidth * 0.62)),
     );
     return `${Math.min(state.panelWidth, maxAllowed)}px`;
   })();

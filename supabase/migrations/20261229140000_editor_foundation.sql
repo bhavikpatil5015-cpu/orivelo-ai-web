@@ -52,12 +52,14 @@ create table if not exists public.editor_files (
   updated_at timestamptz not null default now(),
   foreign key (user_id, project_id) references public.editor_projects(user_id, id) on delete cascade,
   unique (project_id, path),
+  unique (user_id, project_id, id),
+  constraint editor_files_byte_size_matches check (byte_size = octet_length(content)),
   constraint editor_files_folder_empty check (kind = 'file' or (content = '' and byte_size = 0))
 );
 
 create table if not exists public.editor_file_revisions (
   id uuid primary key default gen_random_uuid(),
-  file_id uuid not null references public.editor_files(id) on delete cascade,
+  file_id uuid not null,
   project_id uuid not null,
   user_id uuid not null,
   revision integer not null check (revision >= 1),
@@ -67,6 +69,8 @@ create table if not exists public.editor_file_revisions (
   summary text not null default '' check (char_length(summary) <= 200),
   created_at timestamptz not null default now(),
   foreign key (user_id, project_id) references public.editor_projects(user_id, id) on delete cascade,
+  foreign key (user_id, project_id, file_id) references public.editor_files(user_id, project_id, id) on delete cascade,
+  constraint editor_file_revisions_byte_size_matches check (byte_size = octet_length(content)),
   constraint editor_file_revisions_file_id_revision_key unique (file_id, revision)
 );
 
@@ -131,6 +135,119 @@ create policy editor_file_revisions_insert_own on public.editor_file_revisions
 drop policy if exists editor_file_revisions_delete_own on public.editor_file_revisions;
 create policy editor_file_revisions_delete_own on public.editor_file_revisions
   for delete to authenticated using (user_id = (select auth.uid()));
+
+-- Enforce per-user project quota even on direct inserts (max 30 projects)
+create or replace function public.editor_enforce_project_quota()
+returns trigger
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  v_count integer;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('editor_projects:' || new.user_id::text, 0));
+  select count(*) into v_count
+  from public.editor_projects p
+  where p.user_id = new.user_id;
+
+  if v_count >= 30 then
+    raise exception 'editor_project_count_limit' using errcode = '54000';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_editor_projects_quota on public.editor_projects;
+create trigger trg_editor_projects_quota
+  before insert on public.editor_projects
+  for each row execute function public.editor_enforce_project_quota();
+
+-- Enforce per-project file count (500) and byte quota (20 MiB) on ALL inserts & updates
+create or replace function public.editor_enforce_file_quota()
+returns trigger
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  v_file_count integer;
+  v_total_bytes bigint;
+begin
+  -- Serialize concurrent writes to the same project
+  perform 1
+  from public.editor_projects p
+  where p.id = new.project_id and p.user_id = new.user_id
+  for update;
+
+  if not found then
+    raise exception 'editor_project_not_found' using errcode = '42501';
+  end if;
+
+  if tg_op = 'INSERT' then
+    select count(*), coalesce(sum(f.byte_size), 0)
+      into v_file_count, v_total_bytes
+    from public.editor_files f
+    where f.project_id = new.project_id and f.user_id = new.user_id;
+
+    if v_file_count >= 500 then
+      raise exception 'editor_project_file_limit' using errcode = '54000';
+    end if;
+    if v_total_bytes + new.byte_size > 20971520 then
+      raise exception 'editor_project_size_limit' using errcode = '54000';
+    end if;
+  elsif tg_op = 'UPDATE' then
+    if new.byte_size > coalesce(old.byte_size, 0) or new.project_id <> old.project_id then
+      select coalesce(sum(f.byte_size), 0)
+        into v_total_bytes
+      from public.editor_files f
+      where f.project_id = new.project_id
+        and f.user_id = new.user_id
+        and f.id <> old.id;
+
+      if v_total_bytes + new.byte_size > 20971520 then
+        raise exception 'editor_project_size_limit' using errcode = '54000';
+      end if;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_editor_files_quota on public.editor_files;
+create trigger trg_editor_files_quota
+  before insert or update on public.editor_files
+  for each row execute function public.editor_enforce_file_quota();
+
+-- Bound revision history to 20 snapshots per file even on direct inserts
+create or replace function public.editor_prune_file_revisions()
+returns trigger
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+begin
+  delete from public.editor_file_revisions r
+  where r.file_id = new.file_id
+    and r.project_id = new.project_id
+    and r.user_id = new.user_id
+    and r.revision not in (
+      select r2.revision from public.editor_file_revisions r2
+      where r2.file_id = new.file_id
+        and r2.project_id = new.project_id
+        and r2.user_id = new.user_id
+      order by r2.revision desc
+      limit 20
+    );
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_editor_file_revisions_prune on public.editor_file_revisions;
+create trigger trg_editor_file_revisions_prune
+  after insert on public.editor_file_revisions
+  for each row execute function public.editor_prune_file_revisions();
 
 -- Atomic file upsert with optimistic concurrency & bounded revision history.
 create or replace function public.editor_save_file(
@@ -215,6 +332,18 @@ begin
 
     if v_existing.kind <> p_kind then
       raise exception 'editor_kind_mismatch' using errcode = '22023';
+    end if;
+
+    -- Enforce project storage quota on UPDATE as well (prevents grow-in-place bypass)
+    select coalesce(sum(f.byte_size), 0)
+      into v_total_bytes
+    from public.editor_files f
+    where f.project_id = p_project_id
+      and f.user_id = v_uid
+      and f.id <> v_existing.id;
+
+    if v_total_bytes + v_bytes > 20971520 then
+      raise exception 'editor_project_size_limit' using errcode = '54000';
     end if;
 
     -- Save previous version snapshot for files when content actually changed
@@ -308,6 +437,10 @@ declare
 begin
   if v_uid is null then
     raise exception 'editor_unauthorized' using errcode = '42501';
+  end if;
+
+  if p_old_path is null or char_length(p_old_path) not between 1 and 240 then
+    raise exception 'editor_invalid_path' using errcode = '22023';
   end if;
 
   if p_new_path is null or char_length(p_new_path) not between 1 and 240

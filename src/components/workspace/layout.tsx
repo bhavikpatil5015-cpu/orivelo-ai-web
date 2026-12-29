@@ -9,6 +9,11 @@ import {
   type View,
 } from "@/lib/workspace";
 import {
+  formatEditorEventBlock,
+  parseEditorCommand,
+  type EditorToolCall,
+} from "@/lib/editor/agent-tools";
+import {
   detectEditorIntent,
   shouldAutoOpenEditor,
   type EditorEvent,
@@ -154,9 +159,338 @@ export function Workspace({
     [applyIntent],
   );
 
+  const runEditorTool = useCallback(
+    async (call: EditorToolCall): Promise<{ ok: boolean; markdown: string }> => {
+      switch (call.tool) {
+        case "create_project": {
+          const tpl = call.template ?? "typescript";
+          const created = await editor.createProject(
+            call.name,
+            tpl,
+            call.description ?? "",
+          );
+          if (!created?.project?.id) {
+            return {
+              ok: false,
+              markdown: `Could not create project **${call.name}**. Please check your storage quota or try again.\n\n${formatEditorEventBlock(
+                {
+                  type: "create_project",
+                  name: call.name,
+                  template: tpl,
+                  status: "failed",
+                  summary: "Project creation could not be verified.",
+                },
+              )}`,
+            };
+          }
+          setAttachedFileRefs([]);
+          setAttachedSelection(null);
+          setProjectHubOpen(false);
+          dispatchLayout({ type: "SET_PROJECT", projectId: created.project.id });
+          dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+          if (created.initialFile) {
+            dispatchLayout({
+              type: "OPEN_FILE",
+              path: created.initialFile,
+              openPanel: true,
+            });
+          } else {
+            dispatchLayout({ type: "SET_TAB", tab: "editor" });
+          }
+          const storageLabel = created.project.localOnly
+            ? "local browser storage"
+            : "cloud storage";
+          const openedNote = created.initialFile
+            ? ` Opened \`${created.initialFile}\` in the editor.`
+            : " Opened the project in the editor.";
+          return {
+            ok: true,
+            markdown: `Created project **${created.project.name}** in ${storageLabel} (${tpl} template).${openedNote}\n\n${formatEditorEventBlock(
+              {
+                type: "create_project",
+                projectId: created.project.id,
+                name: created.project.name,
+                template: tpl,
+                status: "verified",
+                summary: `Saved to ${storageLabel}${created.initialFile ? ` · ${created.initialFile}` : ""}`,
+              },
+            )}`,
+          };
+        }
+        case "open_project": {
+          const target = editor.projects.find((p) =>
+            call.projectId
+              ? p.id === call.projectId
+              : call.name
+                ? p.name.toLowerCase() === call.name.toLowerCase()
+                : false,
+          );
+          if (!target) {
+            const label = call.name ?? call.projectId ?? "requested project";
+            return {
+              ok: false,
+              markdown: `Project **${label}** was not found. Use the Projects hub or ask to create it.\n\n${formatEditorEventBlock(
+                {
+                  type: "open_project",
+                  name: label,
+                  status: "failed",
+                  summary: "Project not found.",
+                },
+              )}`,
+            };
+          }
+          setAttachedFileRefs([]);
+          setAttachedSelection(null);
+          setProjectHubOpen(false);
+          dispatchLayout({ type: "SET_PROJECT", projectId: target.id });
+          dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+          dispatchLayout({ type: "SET_TAB", tab: "files" });
+          return {
+            ok: true,
+            markdown: `Opened project **${target.name}** in the editor.\n\n${formatEditorEventBlock(
+              {
+                type: "open_project",
+                projectId: target.id,
+                name: target.name,
+                status: "verified",
+                summary: target.localOnly ? "Local project" : "Cloud synced project",
+              },
+            )}`,
+          };
+        }
+        case "list_files": {
+          const pid = call.projectId ?? layout.activeProjectId;
+          const proj = editor.projects.find((p) => p.id === pid) ?? null;
+          if (!proj) {
+            return {
+              ok: false,
+              markdown: "No project is currently open. Create or open a project first.",
+            };
+          }
+          const entries = editor.files.filter((f) => f.projectId === proj.id);
+          dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+          dispatchLayout({ type: "SET_TAB", tab: "files" });
+          const list =
+            entries.length === 0
+              ? "_No files in this project yet._"
+              : entries
+                  .map((e) => `- \`${e.path}\`${e.kind === "folder" ? " (folder)" : ""}`)
+                  .join("\n");
+          return {
+            ok: true,
+            markdown: `Files in **${proj.name}** (${entries.length}):\n\n${list}\n\n${formatEditorEventBlock(
+              {
+                type: "list_files",
+                projectId: proj.id,
+                status: "verified",
+                summary: `${entries.length} item${entries.length === 1 ? "" : "s"} in ${proj.name}`,
+              },
+            )}`,
+          };
+        }
+        case "create_file": {
+          if (!layout.activeProjectId) {
+            return {
+              ok: false,
+              markdown: "No project is currently open. Create or open a project before creating files.",
+            };
+          }
+          const created = await editor.createEntry(
+            layout.activeProjectId,
+            call.path,
+            call.kind ?? "file",
+            call.content ?? "",
+          );
+          if (!created) {
+            return {
+              ok: false,
+              markdown: `Could not create \`${call.path}\`. Check the path or whether it already exists.\n\n${formatEditorEventBlock(
+                {
+                  type: "create_file",
+                  path: call.path,
+                  status: "failed",
+                  summary: "File creation failed.",
+                },
+              )}`,
+            };
+          }
+          setProjectHubOpen(false);
+          if (created.kind === "file") {
+            dispatchLayout({ type: "OPEN_FILE", path: created.path, openPanel: true });
+          } else {
+            dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+            dispatchLayout({ type: "SET_TAB", tab: "files" });
+          }
+          return {
+            ok: true,
+            markdown: `Created ${created.kind} \`${created.path}\` and opened it in the editor.\n\n${formatEditorEventBlock(
+              {
+                type: "create_file",
+                projectId: created.projectId,
+                path: created.path,
+                kind: created.kind,
+                status: "verified",
+                summary: created.syncStatus === "synced" ? "Saved to cloud" : "Saved locally",
+              },
+            )}`,
+          };
+        }
+        case "read_file": {
+          if (!layout.activeProjectId) {
+            return {
+              ok: false,
+              markdown: "No project is currently open. Create or open a project first.",
+            };
+          }
+          const loaded = await editor.ensureFileLoaded(layout.activeProjectId, call.path);
+          if (!loaded || loaded.kind === "folder") {
+            return {
+              ok: false,
+              markdown: `File \`${call.path}\` was not found in the active project.`,
+            };
+          }
+          setProjectHubOpen(false);
+          dispatchLayout({ type: "OPEN_FILE", path: loaded.path, openPanel: true });
+          const preview = loaded.content.slice(0, 6000);
+          const truncated = loaded.content.length > 6000 ? "\n…(truncated)" : "";
+          return {
+            ok: true,
+            markdown: `Opened \`${loaded.path}\` (r${loaded.revision}, ${loaded.byteSize} bytes):\n\n\`\`\`${loaded.language}\n${preview}${truncated}\n\`\`\`\n\n${formatEditorEventBlock(
+              {
+                type: "open_file",
+                projectId: loaded.projectId,
+                path: loaded.path,
+                status: "verified",
+                summary: `Read r${loaded.revision}`,
+              },
+            )}`,
+          };
+        }
+        case "edit_file": {
+          if (!layout.activeProjectId) {
+            return {
+              ok: false,
+              markdown: "No project is currently open. Create or open a project first.",
+            };
+          }
+          const existing = await editor.ensureFileLoaded(layout.activeProjectId, call.path);
+          if (!existing || existing.kind === "folder") {
+            const created = await editor.createEntry(
+              layout.activeProjectId,
+              call.path,
+              "file",
+              call.content,
+            );
+            if (!created) {
+              return {
+                ok: false,
+                markdown: `Could not update or create \`${call.path}\`.`,
+              };
+            }
+            setProjectHubOpen(false);
+            dispatchLayout({ type: "OPEN_FILE", path: created.path, openPanel: true });
+            return {
+              ok: true,
+              markdown: `Created and saved \`${created.path}\`.\n\n${formatEditorEventBlock({
+                type: "edit_file",
+                projectId: created.projectId,
+                path: created.path,
+                status: "verified",
+                summary: `Saved r${created.revision}`,
+              })}`,
+            };
+          }
+          editor.updateFileContent(layout.activeProjectId, call.path, call.content);
+          const saved = await editor.persistFileNow(layout.activeProjectId, call.path);
+          if (!saved.ok) {
+            return {
+              ok: false,
+              markdown: `Updated \`${call.path}\` locally, but could not verify save: ${saved.error ?? "unknown error"}.`,
+            };
+          }
+          setProjectHubOpen(false);
+          dispatchLayout({ type: "OPEN_FILE", path: call.path, openPanel: true });
+          return {
+            ok: true,
+            markdown: `Updated and saved \`${call.path}\` (${saved.mode === "cloud" ? "cloud" : "local"} r${saved.file?.revision ?? existing.revision}).\n\n${formatEditorEventBlock(
+              {
+                type: "edit_file",
+                projectId: layout.activeProjectId,
+                path: call.path,
+                status: "verified",
+                summary: `Saved to ${saved.mode ?? "local"} storage`,
+              },
+            )}`,
+          };
+        }
+        case "save_file": {
+          if (!layout.activeProjectId) {
+            return {
+              ok: false,
+              markdown: "No project is currently open.",
+            };
+          }
+          if (call.path) {
+            const res = await editor.persistFileNow(layout.activeProjectId, call.path);
+            if (!res.ok) {
+              return {
+                ok: false,
+                markdown: `Could not save \`${call.path}\`: ${res.error ?? "unknown error"}.`,
+              };
+            }
+            return {
+              ok: true,
+              markdown: `Saved \`${call.path}\` to ${res.mode === "cloud" ? "cloud" : "local"} storage.\n\n${formatEditorEventBlock(
+                {
+                  type: "save_file",
+                  projectId: layout.activeProjectId,
+                  path: call.path,
+                  status: "verified",
+                  summary: `Saved r${res.file?.revision ?? 1}`,
+                },
+              )}`,
+            };
+          }
+          const flush = await editor.flushAllDirty();
+          if (!flush.ok) {
+            return {
+              ok: false,
+              markdown: `Some files failed to save:\n${flush.errors.map((e) => `- ${e}`).join("\n")}`,
+            };
+          }
+          return {
+            ok: true,
+            markdown:
+              flush.savedPaths.length === 0
+                ? "All files are already saved."
+                : `Saved ${flush.savedPaths.length} file${flush.savedPaths.length === 1 ? "" : "s"}: ${flush.savedPaths.map((p) => `\`${p}\``).join(", ")}.\n\n${formatEditorEventBlock(
+                    {
+                      type: "save_file",
+                      projectId: layout.activeProjectId,
+                      status: "verified",
+                      summary: `Saved ${flush.savedPaths.length} file(s)`,
+                    },
+                  )}`,
+          };
+        }
+      }
+    },
+    [editor, layout.activeProjectId, dispatchLayout],
+  );
+
+  const executeEditorCommand = useCallback(
+    async (promptText: string): Promise<string | null> => {
+      const command = parseEditorCommand(promptText);
+      if (!command) return null;
+      const result = await runEditorTool(command);
+      return result.markdown;
+    },
+    [runEditorTool],
+  );
+
   const editorHooks = useMemo(
-    () => ({ getEditorContext, onPromptIntent }),
-    [getEditorContext, onPromptIntent],
+    () => ({ getEditorContext, onPromptIntent, executeEditorCommand }),
+    [getEditorContext, onPromptIntent, executeEditorCommand],
   );
 
   const chat = useConversations(
@@ -372,11 +706,52 @@ export function Workspace({
         return;
       }
       if (event.type === "create_project") {
-        void handleCreateProject(
-          event.name,
-          event.template ?? "typescript",
-          event.description ?? "",
-        );
+        void runEditorTool({
+          tool: "create_project",
+          name: event.name,
+          template: event.template ?? "typescript",
+          description: event.description ?? "",
+        });
+        return;
+      }
+      if (event.type === "open_project") {
+        void runEditorTool({
+          tool: "open_project",
+          projectId: event.projectId,
+          name: event.name,
+        });
+        return;
+      }
+      if (event.type === "list_files") {
+        void runEditorTool({
+          tool: "list_files",
+          projectId: event.projectId,
+        });
+        return;
+      }
+      if (event.type === "create_file") {
+        void runEditorTool({
+          tool: "create_file",
+          path: event.path,
+          kind: event.kind ?? "file",
+          content: event.content ?? "",
+        });
+        return;
+      }
+      if (event.type === "read_file") {
+        void runEditorTool({ tool: "read_file", path: event.path });
+        return;
+      }
+      if (event.type === "edit_file" && typeof event.content === "string") {
+        void runEditorTool({
+          tool: "edit_file",
+          path: event.path,
+          content: event.content,
+        });
+        return;
+      }
+      if (event.type === "save_file") {
+        void runEditorTool({ tool: "save_file", path: event.path });
         return;
       }
       if (event.type === "open_file") {
@@ -384,6 +759,7 @@ export function Workspace({
         if (event.projectId && event.projectId !== layout.activeProjectId) {
           dispatchLayout({ type: "SET_PROJECT", projectId: event.projectId });
         }
+        setProjectHubOpen(false);
         dispatchLayout({ type: "OPEN_FILE", path: event.path, openPanel: true });
         if (targetProject) {
           void editor.ensureFileLoaded(targetProject, event.path);
@@ -393,7 +769,7 @@ export function Workspace({
         }
       }
     },
-    [dispatchLayout, handleCreateProject, layout.activeProjectId, editor],
+    [dispatchLayout, runEditorTool, layout.activeProjectId, editor],
   );
 
   // Sync activeProjectId to first available project when panel opens with none selected
@@ -485,6 +861,7 @@ export function Workspace({
           navigate={navigate}
           editorOpen={showEditorPanel}
           onOpenEditor={openEditorFromRail}
+          onCloseMobile={() => setMobile(false)}
           avatarUrl={avatarUrl}
           name={state.name}
         />

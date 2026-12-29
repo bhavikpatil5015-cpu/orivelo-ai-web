@@ -24,6 +24,7 @@ export function NavRail({
   navigate,
   editorOpen = false,
   onOpenEditor,
+  onCloseMobile,
   avatarUrl = null,
   name = "Account",
 }: {
@@ -31,6 +32,7 @@ export function NavRail({
   navigate: (v: View, fresh?: boolean) => void;
   editorOpen?: boolean;
   onOpenEditor?: () => void;
+  onCloseMobile?: () => void;
   avatarUrl?: string | null;
   name?: string;
 }) {
@@ -43,6 +45,7 @@ export function NavRail({
         className="rail-brand"
         title={`${BRAND.name} Home`}
         aria-label={`${BRAND.name} Home`}
+        onClick={() => onCloseMobile?.()}
       >
         <OriveloLogo size={26} />
       </Link>

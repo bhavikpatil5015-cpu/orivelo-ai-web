@@ -47,8 +47,10 @@ export function useEditorStore(
   const [revisions, setRevisions] = useState<EditorFileRevision[]>([]);
   const [loadingRevisions, setLoadingRevisions] = useState(false);
   const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const draftTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const filesRef = useRef<EditorFileEntry[]>([]);
   const projectsRef = useRef<EditorProject[]>([]);
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
   const cloudAvailableRef = useRef<boolean | null>(null);
 
   useEffect(() => {
@@ -58,6 +60,10 @@ export function useEditorStore(
   useEffect(() => {
     projectsRef.current = projects;
   }, [projects]);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
 
   const headers = useMemo(
     () => ({
@@ -124,9 +130,12 @@ export function useEditorStore(
     async (projectId: string) => {
       setLoadingFiles(true);
       const localFiles = await idbListFiles(userId, projectId);
+      if (activeProjectIdRef.current !== projectId) return;
       if (localFiles.length > 0) {
+        filesRef.current = localFiles;
         setFiles(localFiles);
       } else {
+        filesRef.current = [];
         setFiles([]);
       }
 
@@ -140,11 +149,13 @@ export function useEditorStore(
         const res = await fetch(`/api/editor/projects/${projectId}`, {
           headers: { "x-forge-user": userId },
         });
+        if (activeProjectIdRef.current !== projectId) return;
         if (res.ok) {
           const data = (await res.json()) as {
             project: EditorProject;
             files: EditorFileEntry[];
           };
+          if (activeProjectIdRef.current !== projectId) return;
           cloudAvailableRef.current = true;
           setSyncMode("cloud");
           setCloudNotice("");
@@ -171,6 +182,7 @@ export function useEditorStore(
               merged.push(df);
             }
           }
+          filesRef.current = merged;
           setFiles(merged);
           await idbPutProject(data.project);
           await idbPutFiles(userId, merged);
@@ -178,7 +190,9 @@ export function useEditorStore(
       } catch {
         setSyncMode("offline");
       } finally {
-        setLoadingFiles(false);
+        if (activeProjectIdRef.current === projectId) {
+          setLoadingFiles(false);
+        }
       }
     },
     [userId],
@@ -235,20 +249,34 @@ export function useEditorStore(
   );
 
   const persistFileNow = useCallback(
-    async (projectId: string, path: string) => {
+    async (
+      projectId: string,
+      path: string,
+    ): Promise<{
+      ok: boolean;
+      file?: EditorFileEntry;
+      mode?: "cloud" | "local";
+      error?: string;
+    }> => {
       const timerKey = `${projectId}::${path}`;
       const existingTimer = saveTimersRef.current.get(timerKey);
       if (existingTimer) {
         clearTimeout(existingTimer);
         saveTimersRef.current.delete(timerKey);
       }
+      const existingDraftTimer = draftTimersRef.current.get(timerKey);
+      if (existingDraftTimer) {
+        clearTimeout(existingDraftTimer);
+        draftTimersRef.current.delete(timerKey);
+      }
       const target = filesRef.current.find(
         (f) => f.projectId === projectId && f.path === path,
       );
-      if (!target) return;
+      if (!target) {
+        return { ok: false, error: `File "${path}" not found.` };
+      }
 
-      const project = projectsRef.current.find((p) => p.id === projectId);
-      if (project?.localOnly || cloudAvailableRef.current === false) {
+      const saveLocalCopy = async (nextSyncStatus: EditorFileEntry["syncStatus"] = "local") => {
         const hash =
           target.kind === "folder" ? "" : await computeContentHash(target.content);
         const savedLocal: EditorFileEntry = {
@@ -257,14 +285,24 @@ export function useEditorStore(
           contentHash: hash,
           revision: target.revision + (target.dirty ? 1 : 0),
           dirty: false,
-          syncStatus: "local",
+          loaded: true,
+          syncStatus: nextSyncStatus,
           updatedAt: new Date().toISOString(),
         };
+        filesRef.current = filesRef.current.map((f) =>
+          f.projectId === projectId && f.path === path ? savedLocal : f,
+        );
         setFiles((prev) =>
           prev.map((f) => (f.projectId === projectId && f.path === path ? savedLocal : f)),
         );
         await idbPutFile(userId, savedLocal);
-        return;
+        return savedLocal;
+      };
+
+      const project = projectsRef.current.find((p) => p.id === projectId);
+      if (project?.localOnly || cloudAvailableRef.current === false) {
+        const savedLocal = await saveLocalCopy("local");
+        return { ok: true, file: savedLocal, mode: "local" };
       }
 
       setFiles((prev) =>
@@ -310,6 +348,13 @@ export function useEditorStore(
             loaded: true,
             syncStatus: "synced",
           };
+          filesRef.current = filesRef.current.map((f) =>
+            f.projectId === projectId && f.path === path
+              ? f.content === target.content
+                ? synced
+                : { ...f, id: synced.id, revision: synced.revision }
+              : f,
+          );
           setFiles((prev) =>
             prev.map((f) =>
               f.projectId === projectId && f.path === path
@@ -328,6 +373,7 @@ export function useEditorStore(
           );
           setSyncMode("cloud");
           await idbPutFile(userId, synced);
+          return { ok: true, file: synced, mode: "cloud" };
         } else {
           const body = (await res.json().catch(() => ({}))) as {
             code?: string;
@@ -342,18 +388,15 @@ export function useEditorStore(
               ),
             );
             setSyncMode("error");
-            onFlash?.("File changed elsewhere. Refresh before overwriting.");
+            const msg = "File changed elsewhere. Refresh before overwriting.";
+            onFlash?.(msg);
+            return { ok: false, error: msg };
           } else if (body.code === "migration_pending") {
             cloudAvailableRef.current = false;
             setSyncMode("local");
             setCloudNotice("Local mode — database migration pending.");
-            setFiles((prev) =>
-              prev.map((f) =>
-                f.projectId === projectId && f.path === path
-                  ? { ...f, dirty: false, syncStatus: "local" }
-                  : f,
-              ),
-            );
+            const savedLocal = await saveLocalCopy("local");
+            return { ok: true, file: savedLocal, mode: "local" };
           } else {
             setSyncMode("error");
             setFiles((prev) =>
@@ -363,7 +406,9 @@ export function useEditorStore(
                   : f,
               ),
             );
-            onFlash?.(body.error || "Could not save file to cloud. Kept locally.");
+            const msg = body.error || "Could not save file to cloud. Kept locally.";
+            onFlash?.(msg);
+            return { ok: false, error: msg };
           }
         }
       } catch {
@@ -375,6 +420,7 @@ export function useEditorStore(
               : f,
           ),
         );
+        return { ok: false, error: "Offline — changes kept in local browser storage." };
       }
     },
     [headers, userId, onFlash],
@@ -388,25 +434,40 @@ export function useEditorStore(
         return;
       }
       let updatedEntry: EditorFileEntry | null = null;
-      setFiles((prev) =>
-        prev.map((f) => {
-          if (f.projectId !== projectId || f.path !== path) return f;
-          updatedEntry = {
-            ...f,
-            content,
-            byteSize,
-            dirty: true,
-            loaded: true,
-            syncStatus: "dirty",
-            updatedAt: new Date().toISOString(),
-          };
-          return updatedEntry;
-        }),
-      );
+      filesRef.current = filesRef.current.map((f) => {
+        if (f.projectId !== projectId || f.path !== path) return f;
+        updatedEntry = {
+          ...f,
+          content,
+          byteSize,
+          dirty: true,
+          loaded: true,
+          syncStatus: "dirty",
+          updatedAt: new Date().toISOString(),
+        };
+        return updatedEntry;
+      });
       if (updatedEntry) {
-        void idbPutFile(userId, updatedEntry);
+        const entryToRender = updatedEntry;
+        setFiles((prev) =>
+          prev.map((f) =>
+            f.projectId === projectId && f.path === path ? entryToRender : f,
+          ),
+        );
       }
       const timerKey = `${projectId}::${path}`;
+      const oldDraft = draftTimersRef.current.get(timerKey);
+      if (oldDraft) clearTimeout(oldDraft);
+      if (updatedEntry) {
+        const draftSnapshot = updatedEntry;
+        draftTimersRef.current.set(
+          timerKey,
+          setTimeout(() => {
+            draftTimersRef.current.delete(timerKey);
+            void idbPutFile(userId, draftSnapshot);
+          }, 250),
+        );
+      }
       const old = saveTimersRef.current.get(timerKey);
       if (old) clearTimeout(old);
       saveTimersRef.current.set(
@@ -577,10 +638,11 @@ export function useEditorStore(
         loaded: true,
         syncStatus: "dirty",
       };
+      filesRef.current = [...filesRef.current, entry];
       setFiles((prev) => [...prev, entry]);
       await idbPutFile(userId, entry);
-      await persistFileNow(projectId, check.path);
-      return entry;
+      const saved = await persistFileNow(projectId, check.path);
+      return saved.ok && saved.file ? saved.file : entry;
     },
     [userId, onFlash, persistFileNow],
   );
@@ -895,17 +957,25 @@ export function useEditorStore(
   // Cleanup timers on unmount
   useEffect(() => {
     const timers = saveTimersRef.current;
+    const draftTimers = draftTimersRef.current;
     return () => {
       for (const t of timers.values()) clearTimeout(t);
       timers.clear();
+      for (const t of draftTimers.values()) clearTimeout(t);
+      draftTimers.clear();
     };
   }, []);
 
   const flushAllDirty = useCallback(async () => {
     const dirty = filesRef.current.filter((f) => f.dirty);
+    const savedPaths: string[] = [];
+    const errors: string[] = [];
     for (const f of dirty) {
-      await persistFileNow(f.projectId, f.path);
+      const res = await persistFileNow(f.projectId, f.path);
+      if (res.ok) savedPaths.push(f.path);
+      else if (res.error) errors.push(`${f.path}: ${res.error}`);
     }
+    return { savedPaths, errors, ok: errors.length === 0 };
   }, [persistFileNow]);
 
   return {

@@ -27,6 +27,7 @@ import {
 import { buildTemplateFiles } from "../src/lib/editor/templates.ts";
 import { buildOriveloSystemPrompt } from "../src/lib/system-context.ts";
 import { execute } from "../src/server/agent.ts";
+import { parseEditorCommand } from "../src/lib/editor/agent-tools.ts";
 
 test("validateEditorPath blocks traversal, unsafe chars, reserved names, and excessive depth", () => {
   assert.deepEqual(validateEditorPath("src/index.ts"), { ok: true, path: "src/index.ts" });
@@ -265,6 +266,139 @@ test("editor SQL migration enforces strict per-user RLS, ownership, revisions, r
     [projectId],
   );
   assert.equal(deleted.rows[0].deleted_count, 2);
+
+  // --- Cross-user revision ownership & quota bypass tests ---
+  const ownerFile = await db.query(
+    `select * from public.editor_save_file($1, 'secret.txt', 'file', 'owner data', 'plaintext', 'ho1', null, 'init')`,
+    [projectId],
+  );
+  const ownerFileId = ownerFile.rows[0].file_id;
+
+  // Act as User B with User B's own project, attempt to attach a revision to User A's file_id
+  await db.exec(`set request.jwt.claim.sub = '00000000-0000-4000-8000-00000000000b';`);
+  const projB = await db.query(
+    `insert into public.editor_projects (user_id, name) values (auth.uid(), 'Beta') returning id`,
+  );
+  const projectBId = projB.rows[0].id;
+
+  await assert.rejects(
+    () =>
+      db.query(
+        `insert into public.editor_file_revisions (file_id, project_id, user_id, revision, content, byte_size, content_hash, summary)
+         values ($1, $2, auth.uid(), 99, 'spoofed', 7, 'bad', 'cross-user')`,
+        [ownerFileId, projectBId],
+      ),
+    /foreign key|violates/i,
+  );
+
+  // Spoofed byte_size must be blocked by CHECK constraint
+  await assert.rejects(
+    () =>
+      db.query(
+        `insert into public.editor_files (project_id, user_id, path, kind, language, content, byte_size)
+         values ($1, auth.uid(), 'spoof.txt', 'file', 'plaintext', 'hello world', 0)`,
+        [projectBId],
+      ),
+    /byte_size|check/i,
+  );
+
+  // Project storage quota bypass via UPDATE growing files past 20 MiB MUST fail
+  const chunk = "a".repeat(524288); // 512 KiB
+  for (let i = 0; i < 40; i++) {
+    await db.query(
+      `select * from public.editor_save_file($1, $2, 'file', 'x', 'plaintext', 'hx', null, '')`,
+      [projectBId, `f${i}.txt`],
+    );
+  }
+  await db.query(
+    `select * from public.editor_save_file($1, 'overflow.txt', 'file', 'x', 'plaintext', 'hx', null, '')`,
+    [projectBId],
+  );
+  for (let i = 0; i < 39; i++) {
+    await db.query(
+      `select * from public.editor_save_file($1, $2, 'file', $3, 'plaintext', 'hc', 1, 'grow')`,
+      [projectBId, `f${i}.txt`, chunk],
+    );
+  }
+  // 40th full 512 KiB file plus existing bytes exceeds 20 MiB (20,971,520 bytes)
+  await assert.rejects(
+    () =>
+      db.query(
+        `select * from public.editor_save_file($1, 'f39.txt', 'file', $2, 'plaintext', 'hc', 1, 'grow')`,
+        [projectBId, chunk],
+      ),
+    /editor_project_size_limit/,
+  );
+
+  // Revision pruning trigger bounds revisions to max 20 even on direct inserts
+  const revTestFile = await db.query(
+    `select * from public.editor_save_file($1, 'hist.txt', 'file', 'v0', 'plaintext', 'h0', null, '')`,
+    [projectBId],
+  );
+  const revTestFileId = revTestFile.rows[0].file_id;
+  for (let r = 1; r <= 25; r++) {
+    const content = `v${r}`;
+    await db.query(
+      `insert into public.editor_file_revisions (file_id, project_id, user_id, revision, content, byte_size, content_hash, summary)
+       values ($1, $2, auth.uid(), $3, $4, octet_length($4), 'hr', 'direct')`,
+      [revTestFileId, projectBId, r, content],
+    );
+  }
+  const revCount = await db.query(
+    `select count(*)::int as cnt from public.editor_file_revisions where file_id = $1`,
+    [revTestFileId],
+  );
+  assert.equal(revCount.rows[0].cnt, 20);
+});
+
+test("parseEditorCommand handles all 7 validated agent tools and ignores tutorials", () => {
+  assert.deepEqual(parseEditorCommand("Create project name is hello"), {
+    tool: "create_project",
+    name: "hello",
+    template: "typescript",
+  });
+  assert.deepEqual(parseEditorCommand("create a new python project named data-lab"), {
+    tool: "create_project",
+    name: "data-lab",
+    template: "python",
+  });
+  assert.deepEqual(parseEditorCommand("open project hello"), {
+    tool: "open_project",
+    name: "hello",
+  });
+  assert.deepEqual(parseEditorCommand("list files"), { tool: "list_files" });
+  assert.deepEqual(parseEditorCommand("create file src/utils.ts"), {
+    tool: "create_file",
+    path: "src/utils.ts",
+    kind: "file",
+    content: "",
+  });
+  assert.deepEqual(parseEditorCommand("read file src/index.ts"), {
+    tool: "read_file",
+    path: "src/index.ts",
+  });
+  assert.deepEqual(
+    parseEditorCommand("edit file src/index.ts\n```ts\nexport const ok = true;\n```"),
+    {
+      tool: "edit_file",
+      path: "src/index.ts",
+      content: "export const ok = true;\n",
+    },
+  );
+  assert.deepEqual(parseEditorCommand("save changes"), { tool: "save_file" });
+  assert.deepEqual(parseEditorCommand("save file src/index.ts"), {
+    tool: "save_file",
+    path: "src/index.ts",
+  });
+
+  // Path traversal MUST be rejected
+  assert.equal(parseEditorCommand("create file ../secret.txt"), null);
+  assert.equal(parseEditorCommand("read file /etc/passwd"), null);
+
+  // Tutorials & general questions MUST NOT be intercepted
+  assert.equal(parseEditorCommand("How do I create a project in TypeScript?"), null);
+  assert.equal(parseEditorCommand("Explain what a project structure is"), null);
+  assert.equal(parseEditorCommand("What is the capital of France?"), null);
 });
 
 test("chat integration preserves honest baseline prompt and attaches editor context safely", async () => {

@@ -32,6 +32,7 @@ export function useConversations(
   editorHooks?: {
     getEditorContext?: () => EditorChatContext | undefined;
     onPromptIntent?: (promptText: string) => void;
+    executeEditorCommand?: (promptText: string) => Promise<string | null>;
   },
 ) {
   const [streams, setStreams] = useState<Record<string, Progress>>({});
@@ -233,6 +234,25 @@ export function useConversations(
 
         await saved;
         signal.throwIfAborted();
+
+        // Execute real, validated editor commands directly through the shared
+        // controller instead of burning an LLM turn or returning tutorials.
+        if (files.length === 0 && !original && editorHooks?.executeEditorCommand) {
+          const directResult = await editorHooks.executeEditorCommand(prompt.content);
+          if (signal.aborted) return;
+          if (directResult !== null) {
+            const answer: Message = {
+              id: makeId(),
+              role: "assistant",
+              content: directResult,
+              createdAt: Date.now(),
+              replyTo: prompt.id,
+            };
+            delivered = true;
+            await update((state) => deliver(state, id, answer), { immediate: true });
+            return;
+          }
+        }
 
         const fileIds = prompt.fileIds?.slice() ?? [];
         for (const file of files) {

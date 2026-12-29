@@ -1,7 +1,18 @@
 "use client";
 
 import { memo, useMemo } from "react";
-import { Code2, FileCode2, FolderPlus, PanelRightOpen } from "lucide-react";
+import {
+  CheckCircle2,
+  Code2,
+  FileCode2,
+  FilePlus2,
+  FolderOpen,
+  FolderPlus,
+  ListTree,
+  PanelRightOpen,
+  Save,
+  AlertCircle,
+} from "lucide-react";
 import { parseEditorEvent, type EditorEvent } from "@/lib/editor/events";
 
 export const EditorEventCard = memo(function EditorEventCard({
@@ -14,31 +25,91 @@ export const EditorEventCard = memo(function EditorEventCard({
   const event = useMemo(() => parseEditorEvent(rawJson), [rawJson]);
   if (!event) return null;
 
-  const icon =
-    event.type === "create_project" ? (
-      <FolderPlus size={14} aria-hidden="true" />
-    ) : event.type === "open_file" ? (
-      <FileCode2 size={14} aria-hidden="true" />
-    ) : (
-      <PanelRightOpen size={14} aria-hidden="true" />
-    );
+  const isVerified = event.status === "verified";
+  const isFailed = event.status === "failed";
 
-  const title =
-    event.type === "create_project"
-      ? `Create project: ${event.name}`
-      : event.type === "open_file"
-        ? `Open ${event.path}${event.line ? `:${event.line}` : ""}`
-        : `Switch to ${event.panel} view`;
+  const icon = isVerified ? (
+    <CheckCircle2 size={14} aria-hidden="true" />
+  ) : isFailed ? (
+    <AlertCircle size={14} aria-hidden="true" />
+  ) : event.type === "create_project" ? (
+    <FolderPlus size={14} aria-hidden="true" />
+  ) : event.type === "open_project" ? (
+    <FolderOpen size={14} aria-hidden="true" />
+  ) : event.type === "list_files" ? (
+    <ListTree size={14} aria-hidden="true" />
+  ) : event.type === "create_file" ? (
+    <FilePlus2 size={14} aria-hidden="true" />
+  ) : event.type === "save_file" ? (
+    <Save size={14} aria-hidden="true" />
+  ) : event.type === "open_file" || event.type === "read_file" || event.type === "edit_file" ? (
+    <FileCode2 size={14} aria-hidden="true" />
+  ) : (
+    <PanelRightOpen size={14} aria-hidden="true" />
+  );
 
-  const cta =
-    event.type === "create_project"
-      ? "Create in Editor"
-      : event.type === "open_file"
-        ? "Open File"
-        : "Open Panel";
+  const title = (() => {
+    switch (event.type) {
+      case "create_project":
+        return isVerified ? `Project created: ${event.name}` : `Create project: ${event.name}`;
+      case "open_project":
+        return `Open project: ${event.name ?? event.projectId ?? "selected"}`;
+      case "list_files":
+        return "Project files";
+      case "create_file":
+        return isVerified ? `Created ${event.path}` : `Create ${event.path}`;
+      case "read_file":
+        return `Read ${event.path}`;
+      case "edit_file":
+        return isVerified ? `Updated ${event.path}` : `Edit ${event.path}`;
+      case "save_file":
+        return isVerified
+          ? `Saved ${event.path ?? "changes"}`
+          : `Save ${event.path ?? "changes"}`;
+      case "open_file":
+        return `Open ${event.path}${event.line ? `:${event.line}` : ""}`;
+      case "navigate_panel":
+        return `Switch to ${event.panel} view`;
+    }
+  })();
+
+  const cta = (() => {
+    switch (event.type) {
+      case "create_project":
+        return isVerified ? "Open in Editor" : "Create in Editor";
+      case "open_project":
+        return "Open Project";
+      case "list_files":
+        return "Show Files";
+      case "create_file":
+        return isVerified ? "Open File" : "Create File";
+      case "read_file":
+        return "Open File";
+      case "edit_file":
+        return isVerified ? "Open File" : "Apply Edit";
+      case "save_file":
+        return isVerified ? "Open Editor" : "Save Now";
+      case "open_file":
+        return "Open File";
+      case "navigate_panel":
+        return "Open Panel";
+    }
+  })();
+
+  const actionToRun: EditorEvent =
+    isVerified && event.type === "create_project" && event.projectId
+      ? { type: "open_project", projectId: event.projectId, name: event.name }
+      : isVerified &&
+          (event.type === "create_file" || event.type === "edit_file")
+        ? { type: "open_file", projectId: event.projectId, path: event.path }
+        : event;
 
   return (
-    <div className="ed-event-card" role="region" aria-label="Editor action">
+    <div
+      className={`ed-event-card ${isVerified ? "is-verified" : isFailed ? "is-failed" : ""}`}
+      role="region"
+      aria-label="Editor action"
+    >
       <div className="ed-event-card-info">
         <span className="ed-event-card-icon">{icon}</span>
         <div className="ed-event-card-text">
@@ -46,11 +117,11 @@ export const EditorEventCard = memo(function EditorEventCard({
           {event.summary && <span>{event.summary}</span>}
         </div>
       </div>
-      {onAction && (
+      {onAction && !isFailed && (
         <button
           type="button"
           className="btn btn-sm btn-outline ed-event-card-btn"
-          onClick={() => onAction(event)}
+          onClick={() => onAction(actionToRun)}
         >
           <Code2 size={12} aria-hidden="true" />
           <span>{cta}</span>
