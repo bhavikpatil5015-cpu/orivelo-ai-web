@@ -1,14 +1,16 @@
 /**
- * Orivelo AI — Secure Blood v0.0.26 WebAssembly Runtime Bridge
+ * Orivelo AI — Secure Blood v0.0.26 WebAssembly Runtime Bridge (ABI 10002)
  *
- * Designed for Cloudflare Workers + Node.js:
- * - Zero dynamic WebAssembly codegen: accepts pre-compiled `WebAssembly.Module`
- *   registered by `cloudflare/worker.mjs` on `globalThis.__ORIVELO_BLOOD_WASM_MODULE__`.
- * - Enforces zero host imports, ABI version match, hard input size limits,
- *   linear-memory bounds checks, and guaranteed `blood_free` cleanup.
- * - Feature flag & instant rollback: set `ORIVELO_BLOOD_WASM=0` (or `false`) to
- *   force exact bit-identical TypeScript fallback with zero rebuild or data migration.
- * - Automatic circuit breaker trips to TS fallback on any trap or validation error.
+ * Powers production backend paths directly inside Cloudflare Workers + Node.js:
+ * - Request & response validation (`bloodValidateText`)
+ * - Assistant & Agent context scoring & packing (`bloodPromptScore`, `bloodEstimateTokens`, `bloodBudgetPack`)
+ * - Error secret pre-screening & failure classification (`bloodRedactScan`, `bloodClassifyTaskError`)
+ * - Code analysis, patch validation, module cycle detection (`bloodFnv1a32`, `bloodCountLines`,
+ *   `bloodLineAt`, `bloodAnalyzeTokenStats`, `bloodHasDependencyCycle`)
+ * - Interrupted task recovery state machine (`bloodVerifyCheckpoint`)
+ *
+ * Enforces zero host imports, ABI check, hard memory bounds, `blood_free` cleanup,
+ * automatic circuit breaker, and instant `ORIVELO_BLOOD_WASM=0` rollback.
  */
 
 import {
@@ -17,8 +19,11 @@ import {
   BLOOD_MAX_INPUT_BYTES,
   type BloodCodeStats,
   type BloodCoreExports,
+  type BloodRecoveryDecisionCode,
   type BloodRuntimeEngine,
   type BloodRuntimeStatus,
+  type BloodTaskErrorCode,
+  type BloodTextValidationResult,
 } from "./types.ts";
 
 const GLOBAL_KEY = "__ORIVELO_BLOOD_WASM_MODULE__";
@@ -40,6 +45,35 @@ const REQUIRED_EXPORTS: ReadonlyArray<keyof BloodCoreExports> = [
   "orivelo_line_at",
   "orivelo_token_stats",
   "orivelo_cycle_check",
+  "orivelo_estimate_tokens",
+  "orivelo_validate_text",
+  "orivelo_prompt_score",
+  "orivelo_redact_scan",
+  "orivelo_classify_task_error",
+  "orivelo_budget_pack",
+  "orivelo_checkpoint_verify",
+];
+
+const ERROR_CODE_MAP: ReadonlyArray<BloodTaskErrorCode> = [
+  "unknown_error",
+  "patch_mismatch",
+  "syntax_delimiter_error",
+  "blood_diagnostic",
+  "dependency_cycle",
+  "module_resolution_error",
+  "runtime_timeout",
+  "conflict_stale",
+  "duplicate_attempt",
+  "network_transient",
+];
+
+const RECOVERY_CODE_MAP: ReadonlyArray<BloodRecoveryDecisionCode> = [
+  "skip",
+  "resume_clean",
+  "resume_from_checkpoint",
+  "rollback_partial",
+  "quarantine_corrupt",
+  "quarantine_exhausted",
 ];
 
 let cachedExports: BloodCoreExports | null = null;
@@ -69,11 +103,6 @@ function redactError(err: unknown): string {
   return raw.replace(/[\r\n]+/g, " ").slice(0, 180);
 }
 
-/**
- * Registers a pre-compiled `WebAssembly.Module` (e.g. from static ES import in `cloudflare/worker.mjs`
- * or `new WebAssembly.Module(bytes)` in Node.js tests/tools).
- * Validates zero host imports, required exports, and ABI version before activating.
- */
 export function registerBloodWasmModule(
   mod: WebAssembly.Module,
   options?: { byteLength?: number },
@@ -97,7 +126,6 @@ export function registerBloodWasmModule(
     if (abi !== BLOOD_CORE_ABI_VERSION) {
       throw new Error(`ABI mismatch: expected ${BLOOD_CORE_ABI_VERSION}, got ${abi}`);
     }
-    // Lightweight self-check ensuring runtime arithmetic and memory bounds match contract
     if ((exports.orivelo_pages(26) >>> 0) !== 2) {
       throw new Error("Self-check failed: orivelo_pages(26) !== 2");
     }
@@ -110,6 +138,9 @@ export function registerBloodWasmModule(
       new Uint8Array(exports.memory.buffer, ptr, probe.byteLength).set(probe);
       if ((exports.orivelo_fnv1a32(ptr, probe.byteLength) >>> 0) !== 1182584191) {
         throw new Error("Self-check failed: FNV-1a vector mismatch");
+      }
+      if ((exports.orivelo_estimate_tokens(ptr, probe.byteLength) >>> 0) !== 2) {
+        throw new Error("Self-check failed: orivelo_estimate_tokens mismatch");
       }
     } finally {
       exports.blood_free(ptr, probe.byteLength);
@@ -135,18 +166,12 @@ export function registerBloodWasmModule(
   }
 }
 
-/**
- * Forces fallback to pure TypeScript (rollback / kill-switch / circuit breaker).
- */
 export function disableBloodWasm(reason = "manual_rollback"): void {
   cachedExports = null;
   circuitOpen = true;
   fallbackReason = reason;
 }
 
-/**
- * Resets circuit breaker and clears cached module (primarily for tests).
- */
 export function resetBloodRuntime(): void {
   cachedExports = null;
   cachedWasmBytes = null;
@@ -214,7 +239,7 @@ function withWasmBytes<T>(
 }
 
 // ---------------------------------------------------------------------------
-// Exact bit-identical TypeScript fallback implementations
+// Exact bit-identical TypeScript fallbacks
 // ---------------------------------------------------------------------------
 
 export function pagesFallback(rows: number): number {
@@ -235,18 +260,14 @@ export function fnv1a32BytesFallback(bytes: Uint8Array): number {
 export function countLinesBytesFallback(bytes: Uint8Array): number {
   if (bytes.byteLength === 0) return 0;
   let lines = 1;
-  for (let i = 0; i < bytes.byteLength; i++) {
-    if (bytes[i] === 10) lines++;
-  }
+  for (let i = 0; i < bytes.byteLength; i++) if (bytes[i] === 10) lines++;
   return lines;
 }
 
 export function lineAtBytesFallback(bytes: Uint8Array, offset: number): number {
   const limit = Math.min(Math.max(0, Math.floor(offset)), bytes.byteLength);
   let line = 1;
-  for (let i = 0; i < limit; i++) {
-    if (bytes[i] === 10) line++;
-  }
+  for (let i = 0; i < limit; i++) if (bytes[i] === 10) line++;
   return line;
 }
 
@@ -277,11 +298,9 @@ export function tokenStatsBytesFallback(bytes: Uint8Array): BloodCodeStats {
     if (b !== 32 && b !== 9 && b !== 13) nonWsBytes++;
     if (inLineComment) continue;
     if (inStr !== 0) {
-      if (escaped) {
-        escaped = false;
-      } else if (b === 92) {
-        escaped = true;
-      } else if (b === inStr) {
+      if (escaped) escaped = false;
+      else if (b === 92) escaped = true;
+      else if (b === inStr) {
         inStr = 0;
         quoteCount++;
       }
@@ -306,17 +325,11 @@ export function tokenStatsBytesFallback(bytes: Uint8Array): BloodCodeStats {
     } else if (b === 123) {
       brace++;
       if (brace > maxBraceDepth) maxBraceDepth = brace;
-    } else if (b === 125) {
-      brace--;
-    } else if (b === 40) {
-      paren++;
-    } else if (b === 41) {
-      paren--;
-    } else if (b === 91) {
-      bracket++;
-    } else if (b === 93) {
-      bracket--;
-    }
+    } else if (b === 125) brace--;
+    else if (b === 40) paren++;
+    else if (b === 41) paren--;
+    else if (b === 91) bracket++;
+    else if (b === 93) bracket--;
   }
 
   return {
@@ -343,29 +356,148 @@ export function cycleCheckFallback(adj: Uint8Array, nodeCount: number): boolean 
   const indeg = new Uint32Array(nodeCount);
   for (let u = 0; u < nodeCount; u++) {
     const row = u * nodeCount;
-    for (let v = 0; v < nodeCount; v++) {
-      if (adj[row + v] !== 0) indeg[v]++;
-    }
+    for (let v = 0; v < nodeCount; v++) if (adj[row + v] !== 0) indeg[v]++;
   }
   const queue = new Uint32Array(nodeCount);
   let head = 0;
   let tail = 0;
-  for (let i = 0; i < nodeCount; i++) {
-    if (indeg[i] === 0) queue[tail++] = i;
-  }
+  for (let i = 0; i < nodeCount; i++) if (indeg[i] === 0) queue[tail++] = i;
   let visited = 0;
   while (head < tail) {
     const cur = queue[head++];
     visited++;
     const row = cur * nodeCount;
     for (let nxt = 0; nxt < nodeCount; nxt++) {
-      if (adj[row + nxt] !== 0) {
-        indeg[nxt]--;
-        if (indeg[nxt] === 0) queue[tail++] = nxt;
-      }
+      if (adj[row + nxt] !== 0 && --indeg[nxt] === 0) queue[tail++] = nxt;
     }
   }
   return visited < nodeCount;
+}
+
+function validateTextFallback(
+  bytes: Uint8Array,
+  maxBytes: number,
+  flags: number,
+): BloodTextValidationResult {
+  const n = bytes.byteLength;
+  let mask = 0;
+  if (maxBytes > 0 && n > maxBytes) mask |= 1;
+  const rejectCtrl = (flags & 1) !== 0;
+  const rejectEmpty = (flags & 2) !== 0;
+  const checkDelim = (flags & 4) !== 0;
+
+  let hasNonWs = false;
+  let brace = 0;
+  let bracket = 0;
+  let inStr = false;
+  let escaped = false;
+  let utf8Cont = 0;
+
+  for (let i = 0; i < n; i++) {
+    const b = bytes[i];
+    if (utf8Cont > 0) {
+      if ((b & 192) !== 128) {
+        mask |= 8;
+        utf8Cont = 0;
+      } else {
+        utf8Cont--;
+      }
+    } else if (b >= 128) {
+      if ((b & 224) === 192) utf8Cont = 1;
+      else if ((b & 240) === 224) utf8Cont = 2;
+      else if ((b & 248) === 240) utf8Cont = 3;
+      else mask |= 8;
+    }
+    if (rejectCtrl && (b === 127 || (b < 32 && b !== 9 && b !== 10 && b !== 13))) mask |= 4;
+    if (b !== 32 && b !== 9 && b !== 10 && b !== 13) hasNonWs = true;
+    if (checkDelim) {
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (b === 92) escaped = true;
+        else if (b === 34) inStr = false;
+      } else if (b === 34) inStr = true;
+      else if (b === 123) brace++;
+      else if (b === 125) {
+        brace--;
+        if (brace < 0) mask |= 16;
+      } else if (b === 91) bracket++;
+      else if (b === 93) {
+        bracket--;
+        if (bracket < 0) mask |= 16;
+      }
+    }
+  }
+  if (utf8Cont > 0) mask |= 8;
+  if (rejectEmpty && !hasNonWs) mask |= 2;
+  if (checkDelim && (inStr || brace !== 0 || bracket !== 0)) mask |= 16;
+  return {
+    ok: mask === 0,
+    mask,
+    tooLarge: (mask & 1) !== 0,
+    empty: (mask & 2) !== 0,
+    hasControlChars: (mask & 4) !== 0,
+    invalidUtf8: (mask & 8) !== 0,
+    unbalancedDelimiters: (mask & 16) !== 0,
+    engine: "typescript-fallback",
+  };
+}
+
+function redactScanFallback(text: string): number {
+  const lower = text.toLowerCase();
+  let mask = 0;
+  if (lower.includes("bearer ")) mask |= 1;
+  if (lower.includes("eyj")) mask |= 2;
+  if (
+    lower.includes("sk-") ||
+    lower.includes("tvly-") ||
+    lower.includes("sb_secret_") ||
+    lower.includes("sb_publishable_")
+  ) {
+    mask |= 4;
+  }
+  if (
+    lower.includes("token=") ||
+    lower.includes("key=") ||
+    lower.includes("secret=") ||
+    lower.includes("code=")
+  ) {
+    mask |= 8;
+  }
+  return mask;
+}
+
+function classifyErrorFallback(text: string): BloodTaskErrorCode {
+  const lower = text.toLowerCase();
+  if (lower.includes("duplicate")) return "duplicate_attempt";
+  if (
+    lower.includes("let mut") ||
+    lower.includes("[load] rejected") ||
+    lower.includes("no `use`") ||
+    lower.includes("assertion_failed")
+  ) return "blood_diagnostic";
+  if (lower.includes("unbalanced") || lower.includes("delimiter") || lower.includes("syntax")) {
+    return "syntax_delimiter_error";
+  }
+  if (lower.includes("circular") || lower.includes("cycle")) return "dependency_cycle";
+  if (lower.includes("timed out") || lower.includes("timeout")) return "runtime_timeout";
+  if (lower.includes("blocked_specifier") || lower.includes("not found") || lower.includes("module")) {
+    return "module_resolution_error";
+  }
+  if (lower.includes("concurrent") || lower.includes("unsaved") || lower.includes("revision")) {
+    return "conflict_stale";
+  }
+  if (lower.includes("did not match") || lower.includes("multiple locations") || lower.includes("hunk")) {
+    return "patch_mismatch";
+  }
+  if (
+    lower.includes("econnreset") ||
+    lower.includes("rate limit") ||
+    lower.includes("fetch failed") ||
+    lower.includes("503") ||
+    lower.includes("502") ||
+    lower.includes("429")
+  ) return "network_transient";
+  return "unknown_error";
 }
 
 // ---------------------------------------------------------------------------
@@ -528,4 +660,209 @@ export function bloodHasDependencyCycle(
   }
   totalFallbacks++;
   return { hasCycle: cycleCheckFallback(adj, nodeCount), engine: "typescript-fallback" };
+}
+
+export function bloodEstimateTokens(input: string | Uint8Array): number {
+  totalCalls++;
+  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
+  const e = getActiveExports();
+  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+    try {
+      return withWasmBytes(e, bytes, (p, l) => e.orivelo_estimate_tokens(p, l) >>> 0);
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  totalFallbacks++;
+  return Math.ceil(bytes.byteLength / 4);
+}
+
+export function bloodValidateText(
+  input: string | Uint8Array,
+  maxBytes: number,
+  options?: {
+    rejectControlChars?: boolean;
+    rejectEmpty?: boolean;
+    checkDelimiters?: boolean;
+  },
+): BloodTextValidationResult {
+  totalCalls++;
+  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
+  const flags =
+    (options?.rejectControlChars ? 1 : 0) |
+    (options?.rejectEmpty ? 2 : 0) |
+    (options?.checkDelimiters ? 4 : 0);
+  const e = getActiveExports();
+  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+    try {
+      const mask = withWasmBytes(
+        e,
+        bytes,
+        (p, l) => e.orivelo_validate_text(p, l, maxBytes >>> 0, flags >>> 0) >>> 0,
+      );
+      return {
+        ok: mask === 0,
+        mask,
+        tooLarge: (mask & 1) !== 0,
+        empty: (mask & 2) !== 0,
+        hasControlChars: (mask & 4) !== 0,
+        invalidUtf8: (mask & 8) !== 0,
+        unbalancedDelimiters: (mask & 16) !== 0,
+        engine: "blood-wasm",
+      };
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  totalFallbacks++;
+  return validateTextFallback(bytes, maxBytes, flags);
+}
+
+export function bloodPromptScore(
+  text: string,
+  terms: ReadonlyArray<string>,
+): number {
+  totalCalls++;
+  if (!text || terms.length === 0) return 0;
+  const data = TEXT_ENCODER.encode(text);
+  const kwBytes = TEXT_ENCODER.encode(terms.join("\n"));
+  const e = getActiveExports();
+  if (e && data.byteLength <= BLOOD_MAX_INPUT_BYTES && kwBytes.byteLength <= 65_536) {
+    try {
+      const kwPtr = e.blood_alloc(kwBytes.byteLength, 1) >>> 0;
+      if (kwPtr === 0) throw new Error("blood_alloc failed for keywords");
+      assertSliceBounds(e.memory, kwPtr, kwBytes.byteLength);
+      try {
+        new Uint8Array(e.memory.buffer, kwPtr, kwBytes.byteLength).set(kwBytes);
+        return withWasmBytes(
+          e,
+          data,
+          (p, l) => e.orivelo_prompt_score(p, l, kwPtr, kwBytes.byteLength) >>> 0,
+        );
+      } finally {
+        e.blood_free(kwPtr, kwBytes.byteLength);
+      }
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  totalFallbacks++;
+  const lower = text.toLowerCase();
+  let score = 0;
+  for (const t of terms) if (t && lower.includes(t.toLowerCase())) score++;
+  return score;
+}
+
+export function bloodRedactScan(text: string): number {
+  totalCalls++;
+  if (text.length < 3) return 0;
+  const bytes = TEXT_ENCODER.encode(text);
+  const e = getActiveExports();
+  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+    try {
+      return withWasmBytes(e, bytes, (p, l) => e.orivelo_redact_scan(p, l) >>> 0);
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  totalFallbacks++;
+  return redactScanFallback(text);
+}
+
+export function bloodClassifyTaskError(message: string): BloodTaskErrorCode {
+  totalCalls++;
+  if (!message) return "unknown_error";
+  const bytes = TEXT_ENCODER.encode(message);
+  const e = getActiveExports();
+  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+    try {
+      const code = withWasmBytes(
+        e,
+        bytes,
+        (p, l) => e.orivelo_classify_task_error(p, l) >>> 0,
+      );
+      return ERROR_CODE_MAP[code] ?? "unknown_error";
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  totalFallbacks++;
+  return classifyErrorFallback(message);
+}
+
+export function bloodBudgetPack(
+  costs: ReadonlyArray<number>,
+  budget: number,
+  maxItems = 0,
+): number {
+  totalCalls++;
+  const n = costs.length;
+  if (n === 0) return 0;
+  const e = getActiveExports();
+  if (e && n <= 16_384) {
+    try {
+      const byteLen = n * 4;
+      const ptr = e.blood_alloc(byteLen, 4) >>> 0;
+      if (ptr === 0) throw new Error("blood_alloc failed for budget costs");
+      assertSliceBounds(e.memory, ptr, byteLen);
+      try {
+        const view = new Uint32Array(e.memory.buffer, ptr, n);
+        for (let i = 0; i < n; i++) view[i] = Math.max(0, Math.floor(costs[i]!)) >>> 0;
+        return e.orivelo_budget_pack(ptr, n, Math.max(0, Math.floor(budget)) >>> 0, Math.max(0, Math.floor(maxItems)) >>> 0) >>> 0;
+      } finally {
+        e.blood_free(ptr, byteLen);
+      }
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  totalFallbacks++;
+  const limit = maxItems > 0 ? Math.min(maxItems, n) : n;
+  let used = 0;
+  let kept = 0;
+  while (kept < limit) {
+    const c = Math.max(0, Math.floor(costs[n - 1 - kept]!));
+    if (kept > 0 && used + c > budget) break;
+    used += c;
+    kept++;
+  }
+  return kept;
+}
+
+export function bloodVerifyCheckpoint(params: {
+  expectedChecksumHex: string;
+  actualChecksumHex: string;
+  attempt: number;
+  maxAttempts: number;
+  hasMutations: boolean;
+  completedSteps: number;
+  leaseExpired: boolean;
+}): BloodRecoveryDecisionCode {
+  totalCalls++;
+  const exp = Number.parseInt(params.expectedChecksumHex, 16) >>> 0;
+  const act = Number.parseInt(params.actualChecksumHex, 16) >>> 0;
+  const e = getActiveExports();
+  if (e) {
+    try {
+      const code = e.orivelo_checkpoint_verify(
+        exp,
+        act,
+        Math.max(0, params.attempt) >>> 0,
+        Math.max(1, params.maxAttempts) >>> 0,
+        params.hasMutations ? 1 : 0,
+        Math.max(0, params.completedSteps) >>> 0,
+        params.leaseExpired ? 1 : 0,
+      ) >>> 0;
+      return RECOVERY_CODE_MAP[code] ?? "quarantine_corrupt";
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  totalFallbacks++;
+  if (!params.leaseExpired) return "skip";
+  if (exp !== act) return "quarantine_corrupt";
+  if (params.attempt >= params.maxAttempts) return "quarantine_exhausted";
+  if (params.hasMutations && params.completedSteps > 0) return "rollback_partial";
+  if (params.completedSteps > 0) return "resume_from_checkpoint";
+  return "resume_clean";
 }

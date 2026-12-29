@@ -11,7 +11,11 @@
  */
 
 import { analyzeBloodSource, parseBloodCompilerOutput } from "../blood/diagnostics.ts";
-import { bloodAnalyzeTokenStats, bloodFnv1a32 } from "../blood/runtime.ts";
+import {
+  bloodAnalyzeTokenStats,
+  bloodClassifyTaskError,
+  bloodFnv1a32,
+} from "../blood/runtime.ts";
 import type { ProjectCodeGraph } from "./codegraph.ts";
 import {
   fingerprintChanges,
@@ -107,7 +111,6 @@ export function analyzeFixFailure(input: {
 }): FixFailureAnalysis {
   const details: string[] = [...(input.conflictMessages ?? [])];
   const combined = `${input.errorMessage ?? ""}\n${details.join("\n")}`;
-  const lower = combined.toLowerCase();
 
   if (input.regressionReport && !input.regressionReport.ok) {
     const failedLines = input.regressionReport.results
@@ -156,7 +159,9 @@ export function analyzeFixFailure(input: {
     };
   }
 
-  if (lower.includes("circular") || lower.includes("cycle")) {
+  const bloodClass = bloodClassifyTaskError(combined);
+
+  if (bloodClass === "dependency_cycle") {
     return {
       category: "dependency_cycle",
       retryStrategy: "resolve_import",
@@ -167,7 +172,7 @@ export function analyzeFixFailure(input: {
     };
   }
 
-  if (lower.includes("timed out") || lower.includes("timeout")) {
+  if (bloodClass === "runtime_timeout") {
     return {
       category: "runtime_timeout",
       retryStrategy: "fix_regression",
@@ -178,7 +183,7 @@ export function analyzeFixFailure(input: {
     };
   }
 
-  if (lower.includes("not found") || lower.includes("blocked_specifier") || lower.includes("module")) {
+  if (bloodClass === "module_resolution_error") {
     return {
       category: "module_resolution_error",
       retryStrategy: "resolve_import",
@@ -189,7 +194,7 @@ export function analyzeFixFailure(input: {
     };
   }
 
-  if (lower.includes("concurrent") || lower.includes("unsaved") || lower.includes("revision")) {
+  if (bloodClass === "conflict_stale") {
     return {
       category: "conflict_stale",
       retryStrategy: "rebase_and_reapply",
@@ -200,7 +205,7 @@ export function analyzeFixFailure(input: {
     };
   }
 
-  if (lower.includes("did not match") || lower.includes("multiple locations") || lower.includes("hunk")) {
+  if (bloodClass === "patch_mismatch") {
     return {
       category: "patch_mismatch",
       retryStrategy: "adjust_patch_context",
@@ -211,7 +216,7 @@ export function analyzeFixFailure(input: {
     };
   }
 
-  if (lower.includes("duplicate")) {
+  if (bloodClass === "duplicate_attempt") {
     return {
       category: "duplicate_attempt",
       retryStrategy: "abort",

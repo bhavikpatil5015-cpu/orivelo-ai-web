@@ -7,11 +7,18 @@ import test from "node:test";
 import {
   analyzeBloodSource,
   bloodAnalyzeTokenStats,
+  bloodBudgetPack,
+  bloodClassifyTaskError,
   bloodCountLines,
+  bloodEstimateTokens,
   bloodFnv1a32,
   bloodHasDependencyCycle,
   bloodLineAt,
   bloodPages,
+  bloodPromptScore,
+  bloodRedactScan,
+  bloodValidateText,
+  bloodVerifyCheckpoint,
   buildBloodIntelligenceContext,
   countLinesBytesFallback,
   cycleCheckFallback,
@@ -175,7 +182,27 @@ test("Blood WASM runtime parity, integrity check, rollback & TS fallback", () =>
       resetBloodRuntime();
       globalThis.__ORIVELO_BLOOD_WASM_MODULE__ = mod;
       assert.equal(getBloodRuntimeStatus().engine, "blood-wasm");
-      assert.equal(getBloodRuntimeStatus().abiVersion, 10001);
+      assert.equal(getBloodRuntimeStatus().abiVersion, 10002);
+
+      // ABI 10002 production kernels
+      assert.equal(bloodEstimateTokens("orivelo"), 2);
+      assert.equal(bloodValidateText("hello world", 100, { rejectEmpty: true, rejectControlChars: true }).ok, true);
+      assert.equal(bloodValidateText("   ", 100, { rejectEmpty: true }).empty, true);
+      assert.equal(bloodValidateText("bad\x00input", 100, { rejectControlChars: true }).hasControlChars, true);
+      assert.equal(bloodValidateText('{"ok":[1,2]}', 100, { checkDelimiters: true }).ok, true);
+      assert.equal(bloodValidateText('{"ok":[1,2}', 100, { checkDelimiters: true }).unbalancedDelimiters, true);
+      assert.equal(bloodPromptScore("Fix Blood WASM router bug", ["blood", "router", "missing"]), 2);
+      assert.equal(bloodRedactScan("clean log line"), 0);
+      assert.ok((bloodRedactScan("Authorization: Bearer xyz") & 1) !== 0);
+      assert.ok((bloodRedactScan("apiKey=sk-12345678") & 4) !== 0);
+      assert.equal(bloodClassifyTaskError("Hunk #1 did not match"), "patch_mismatch");
+      assert.equal(bloodClassifyTaskError("Unbalanced braces"), "syntax_delimiter_error");
+      assert.equal(bloodClassifyTaskError("let mut was removed"), "blood_diagnostic");
+      assert.equal(bloodClassifyTaskError("Circular import detected"), "dependency_cycle");
+      assert.equal(bloodClassifyTaskError("503 service unavailable"), "network_transient");
+      assert.equal(bloodBudgetPack([100, 100, 50, 40], 100), 2);
+      assert.equal(bloodVerifyCheckpoint({ expectedChecksumHex: "0000007b", actualChecksumHex: "0000007b", attempt: 1, maxAttempts: 3, hasMutations: true, completedSteps: 2, leaseExpired: true }), "rollback_partial");
+      assert.equal(bloodVerifyCheckpoint({ expectedChecksumHex: "0000007b", actualChecksumHex: "000003e7", attempt: 1, maxAttempts: 3, hasMutations: false, completedSteps: 0, leaseExpired: true }), "quarantine_corrupt");
 
       // Kill-switch & bounds guard
       disableBloodWasm("unit_test_rollback");

@@ -9,7 +9,7 @@
  *   and quarantines corrupted checkpoints or retry-exhausted tasks without corrupting user data.
  */
 
-import { bloodFnv1a32 } from "../blood/runtime.ts";
+import { bloodFnv1a32, bloodVerifyCheckpoint } from "../blood/runtime.ts";
 
 export type RecoverableTaskStatus =
   | "pending"
@@ -139,58 +139,66 @@ export function planTaskRecovery(
   }
 
   const leaseStale = isTaskLeaseExpired(record, nowMs);
-  if (record.status === "running" && !leaseStale) {
-    return {
-      taskId: record.id,
-      action: "skip",
-      reason: "Task lease is still active on another owner.",
-      checksumValid: true,
-    };
-  }
+  const expectedChecksum = computeCheckpointChecksum(
+    record.checkpoint.stepIndex,
+    record.checkpoint.completedStepIds,
+    record.checkpoint.hasMutations,
+    record.checkpoint.payload,
+  );
+  const decision = bloodVerifyCheckpoint({
+    expectedChecksumHex: expectedChecksum,
+    actualChecksumHex: record.checkpoint.checksum,
+    attempt: record.attempt,
+    maxAttempts: record.maxAttempts,
+    hasMutations: record.checkpoint.hasMutations,
+    completedSteps: record.checkpoint.completedStepIds.length,
+    leaseExpired: record.status !== "running" || leaseStale,
+  });
 
-  const checksumValid = verifyTaskCheckpoint(record.checkpoint);
-  if (!checksumValid) {
-    return {
-      taskId: record.id,
-      action: "quarantine",
-      reason: "Checkpoint integrity checksum mismatch (possible corruption or tampering).",
-      checksumValid: false,
-    };
+  switch (decision) {
+    case "skip":
+      return {
+        taskId: record.id,
+        action: "skip",
+        reason: "Task lease is still active on another owner.",
+        checksumValid: true,
+      };
+    case "quarantine_corrupt":
+      return {
+        taskId: record.id,
+        action: "quarantine",
+        reason: "Checkpoint integrity checksum mismatch (possible corruption or tampering).",
+        checksumValid: false,
+      };
+    case "quarantine_exhausted":
+      return {
+        taskId: record.id,
+        action: "quarantine",
+        reason: `Task exceeded max recovery attempts (${record.attempt}/${record.maxAttempts}).`,
+        checksumValid: true,
+      };
+    case "rollback_partial":
+      return {
+        taskId: record.id,
+        action: "rollback_partial",
+        reason: `Interrupted after ${record.checkpoint.completedStepIds.length} mutating step(s); rolling back to verified checkpoint.`,
+        checksumValid: true,
+      };
+    case "resume_from_checkpoint":
+      return {
+        taskId: record.id,
+        action: "resume_from_checkpoint",
+        reason: `Resuming cleanly from step ${record.checkpoint.stepIndex}.`,
+        checksumValid: true,
+      };
+    default:
+      return {
+        taskId: record.id,
+        action: "resume_clean",
+        reason: "No side effects recorded; safe to restart from step 0.",
+        checksumValid: true,
+      };
   }
-
-  if (record.attempt >= record.maxAttempts) {
-    return {
-      taskId: record.id,
-      action: "quarantine",
-      reason: `Task exceeded max recovery attempts (${record.attempt}/${record.maxAttempts}).`,
-      checksumValid: true,
-    };
-  }
-
-  if (record.checkpoint.hasMutations && record.checkpoint.completedStepIds.length > 0) {
-    return {
-      taskId: record.id,
-      action: "rollback_partial",
-      reason: `Interrupted after ${record.checkpoint.completedStepIds.length} mutating step(s); rolling back to verified checkpoint.`,
-      checksumValid: true,
-    };
-  }
-
-  if (record.checkpoint.completedStepIds.length > 0) {
-    return {
-      taskId: record.id,
-      action: "resume_from_checkpoint",
-      reason: `Resuming cleanly from step ${record.checkpoint.stepIndex}.`,
-      checksumValid: true,
-    };
-  }
-
-  return {
-    taskId: record.id,
-    action: "resume_clean",
-    reason: "No side effects recorded; safe to restart from step 0.",
-    checksumValid: true,
-  };
 }
 
 export class InMemoryTaskRecoveryStore implements TaskRecoveryStore {

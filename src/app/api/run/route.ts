@@ -1,3 +1,4 @@
+import { bloodValidateText } from "@/lib/blood/runtime";
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { checkResearchAccess } from "@/server/research";
 import { verify } from "@/server/verification";
@@ -58,13 +59,21 @@ export const POST = route(async (req) => {
   // Allow up to 160 KiB JSON so multi-byte UTF-8 prompts up to 48K chars reach
   // our byte-aware context budget check instead of failing with a raw HTTP 413.
   const input = await body(req, job, 160 * 1024);
-  const promptBytes = new TextEncoder().encode(input.prompt).length;
-  if (promptBytes > 62_000) {
+  const promptValidation = bloodValidateText(input.prompt, 62_000, {
+    rejectEmpty: true,
+    rejectControlChars: true,
+  });
+  if (promptValidation.tooLarge) {
     throw new Problem(
       413,
       "This message exceeds the safe UTF-8 size limit for the free Qwen context window. Split it into smaller parts and retry.",
       { code: "prompt_too_large" },
     );
+  }
+  if (promptValidation.empty || promptValidation.hasControlChars) {
+    throw new Problem(400, "Message contains invalid characters or is empty.", {
+      code: "invalid_prompt",
+    });
   }
   const autoCommand =
     !input.structured && input.files.length === 0

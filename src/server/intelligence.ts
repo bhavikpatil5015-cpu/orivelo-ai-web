@@ -1,3 +1,4 @@
+import { bloodPromptScore } from "../lib/blood/runtime.ts";
 import {
   safeSliceTail,
   summarizeDroppedTurns,
@@ -71,10 +72,9 @@ export function context(
   const seen = new Set<string>();
   const candidates = cleanTurns
     .map(({ role, content }, i, all) => {
-      const lower = content.toLowerCase();
       const score =
         (i >= all.length - 6 ? 100 : 0) +
-        terms.filter((t) => lower.includes(t)).length;
+        (terms.length > 0 ? bloodPromptScore(content, terms) : 0);
       return { role, content, i, score };
     })
     .sort((a, b) => b.score - a.score || b.i - a.i);

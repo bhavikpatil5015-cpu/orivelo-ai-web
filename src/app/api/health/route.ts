@@ -50,6 +50,13 @@ export async function GET() {
             ? "wasm"
             : "fallback",
       },
+      blood: {
+        engine: bloodStatus.engine,
+        abiVersion: bloodStatus.abiVersion,
+        wasmBytes: bloodStatus.wasmBytes,
+        calls: bloodStatus.calls,
+        fallbacks: bloodStatus.fallbacks,
+      },
       searchProviders: getSearchProviderStatus(),
       timestamp: new Date().toISOString(),
     },
