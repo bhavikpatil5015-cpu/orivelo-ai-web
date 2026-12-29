@@ -48,7 +48,7 @@ jobs:
           echo "$(dirname "$bin")" >> "$GITHUB_PATH"
           "$bin" --version
           clang --version
-          wasm-ld --version
+          if command -v wasm-ld; then wasm-ld --version; else echo "Standalone wasm-ld absent; verify using actual Blood build"; fi
           getconf GNU_LIBC_VERSION
       - name: Linux compile, positive and negative tests, incremental timing
         shell: bash
@@ -189,11 +189,12 @@ jobs:
           grep -E '^[a-f0-9]{64} [ *]blood-browser-linux-x64\.gz$' SHA256SUMS > expected
           test "$(wc -l < expected)" -eq 1
           cat expected
+          echo '8671c280575f8b568869f02c2dc51c84338bcbe4a8cd6ff359641ea9d3a6fd2c  blood-browser-linux-x64.gz' > pinned
+          sha256sum -c pinned
           sha256sum -c expected
           gzip -dc blood-browser-linux-x64.gz > blood-browser
           chmod 700 blood-browser
           ./blood-browser version
-          html='<h1>Draft</h1><input id="query"><button id="go" onclick="document.querySelector(\x27h1\x27).textContent=document.querySelector(\x27#query\x27).value">Go</button>'
           html='<h1>Draft</h1><input id="query"><button id="go">Go</button><script>document.getElementById("go").onclick=()=>document.querySelector("h1").textContent=document.getElementById("query").value</script>'
           /usr/bin/time -f 'browser wall=%e user=%U sys=%S peak_kb=%M' timeout 30 ./blood-browser text --html '<p>Draft</p><script>document.querySelector("p").textContent="Final"</script>' > actual.txt
           grep -q Final actual.txt
@@ -207,5 +208,39 @@ jobs:
           assert struct.unpack('>II',b[16:24])==(640,360)
           print('verified PNG',len(b),'bytes')
           PY
-          timeout 30 ./blood-browser text --html "$html" --actions '[{"evaluate":"document.querySelector(\"#query\").value=\"Ready\";document.querySelector(\"#go\").click()"}]' | tee actions.txt
+          /usr/bin/time -f 'real-actions wall=%e peak_kb=%M' timeout 30 ./blood-browser text --html "$html" --actions '[{"type":"#query","text":"Ready"},{"click":"#go"}]' | tee actions.txt
           grep -q Ready actions.txt
+      - name: Local Cloudflare workerd WASM integration (no deploy)
+        if: always() && env.BLOOD_BIN != ''
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/wasm-probe"
+          test -s probe.wasm
+          cat > worker.mjs <<'EOF'
+          import mod from './probe.wasm';
+          const e = new WebAssembly.Instance(mod, {}).exports;
+          e.__wasm_call_ctors?.();
+          export default {fetch(){for(let i=0;i<1000;i++) if(e.orivelo_pages(i)!==Math.ceil(i/25)) return new Response('FAIL',{status:500});return new Response('1000 workerd assertions passed');}};
+          EOF
+          cat > config.capnp <<'EOF'
+          using Workerd = import "/workerd/workerd.capnp";
+          const config :Workerd.Config = (
+            services = [(name = "main", worker = (
+              compatibilityDate = "2026-12-01",
+              modules = [(name = "worker.mjs", esModule = embed "worker.mjs"), (name = "probe.wasm", wasm = embed "probe.wasm")]
+            ))],
+            sockets = [(name = "http", address = "127.0.0.1:18765", http = (), service = "main")]
+          );
+          EOF
+          npm install --no-audit --no-fund --ignore-scripts --no-save workerd@1.20261216.1
+          ./node_modules/.bin/workerd --version
+          timeout 60 ./node_modules/.bin/workerd serve config.capnp >workerd.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat workerd.log' EXIT
+          for i in $(seq 1 25); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18765/ > result.txt; then break; fi
+            sleep 1
+          done
+          cat result.txt
+          grep -Fx '1000 workerd assertions passed' result.txt
