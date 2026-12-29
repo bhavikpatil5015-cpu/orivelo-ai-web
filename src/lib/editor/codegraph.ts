@@ -16,6 +16,13 @@ import type {
   ProjectIntelligenceHook,
 } from "./types.ts";
 import { detectLanguageFromPath } from "./paths.ts";
+import { analyzeBloodSource } from "../blood/diagnostics.ts";
+import {
+  bloodCountLines,
+  bloodFnv1a32,
+  bloodHasDependencyCycle,
+  bloodLineAt,
+} from "../blood/runtime.ts";
 
 export type FileRole =
   | "frontend"
@@ -68,7 +75,7 @@ export interface FileIndexNode {
 }
 
 export interface CodeGraphDiagnostic {
-  kind: "broken_import" | "undeclared_dependency" | "circular_dependency";
+  kind: "broken_import" | "undeclared_dependency" | "circular_dependency" | "blood_diagnostic";
   path: string;
   message: string;
   line?: number;
@@ -130,12 +137,7 @@ const KNOWN_FRAMEWORKS: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 function quickHash(text: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return `${text.length}:${(h >>> 0).toString(16)}`;
+  return `${text.length}:${bloodFnv1a32(text).toString(16)}`;
 }
 
 export function classifyFileRole(path: string, content = ""): FileRole {
@@ -178,11 +180,9 @@ export function classifyFileRole(path: string, content = ""): FileRole {
 }
 
 function lineNumberAt(text: string, index: number): number {
-  let line = 1;
-  for (let i = 0; i < index && i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) line++;
-  }
-  return line;
+  const byteOff =
+    index <= 0 ? 0 : new TextEncoder().encode(text.slice(0, index)).byteLength;
+  return bloodLineAt(text, byteOff);
 }
 
 function extractPackageRoot(specifier: string): string {
@@ -312,6 +312,47 @@ function parseSql(content: string) {
   return { imports, exports, symbols };
 }
 
+function parseBlood(content: string) {
+  const imports: Array<{ specifier: string; line: number }> = [];
+  const exports: string[] = [];
+  const symbols: CodeSymbol[] = [];
+
+  for (const m of content.matchAll(
+    /(?:^|\n)\s*(pub\s+|priv\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/g,
+  )) {
+    const exported = Boolean(m[1]?.startsWith("pub"));
+    const name = m[2];
+    if (name) {
+      symbols.push({ name, kind: "function", line: lineNumberAt(content, m.index ?? 0), exported });
+      if (exported) exports.push(name);
+    }
+  }
+  for (const m of content.matchAll(
+    /(?:^|\n)\s*(pub\s+|priv\s+)?(?:linear\s+|extern\s+)?(struct|enum|service)\s+([A-Za-z_][A-Za-z0-9_]*)/g,
+  )) {
+    const exported = Boolean(m[1]?.startsWith("pub"));
+    const rawKind = m[2];
+    const kind: SymbolKind = rawKind === "enum" ? "enum" : rawKind === "service" ? "interface" : "type";
+    const name = m[3];
+    if (name) {
+      symbols.push({ name, kind, line: lineNumberAt(content, m.index ?? 0), exported });
+      if (exported) exports.push(name);
+    }
+  }
+  for (const m of content.matchAll(/(?:^|\n)\s*pub\s+const\s+([A-Za-z_][A-Za-z0-9_]*)/g)) {
+    const name = m[1];
+    if (name) {
+      symbols.push({ name, kind: "const", line: lineNumberAt(content, m.index ?? 0), exported: true });
+      exports.push(name);
+    }
+  }
+  for (const m of content.matchAll(/(?:^|\n)\s*Dep\s*\{\s*name:\s*"([^"]+)"/g)) {
+    if (m[1]) imports.push({ specifier: m[1], line: lineNumberAt(content, m.index ?? 0) });
+  }
+
+  return { imports, exports, symbols };
+}
+
 function parsePackageJson(content: string) {
   const declaredDeps = new Set<string>();
   const frameworks: string[] = [];
@@ -383,7 +424,7 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
 
     const language = detectLanguageFromPath(path);
     const role = classifyFileRole(path, content);
-    const lineCount = content ? content.split(/\r?\n/).length : 0;
+    const lineCount = bloodCountLines(content);
 
     let rawImports: Array<{ specifier: string; line: number }> = [];
     let exports: string[] = [];
@@ -411,6 +452,12 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
       rawImports = parsed.imports;
       exports = parsed.exports;
       symbols = parsed.symbols;
+    } else if (language === "blood") {
+      const parsed = parseBlood(content);
+      rawImports = parsed.imports;
+      exports = parsed.exports;
+      symbols = parsed.symbols;
+      if (!frameworks.includes("Blood")) frameworks.push("Blood");
     } else if (path === "package.json" || path.endsWith("/package.json")) {
       const pkg = parsePackageJson(content);
       declaredDeps = pkg.declaredDeps;
@@ -623,34 +670,75 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
       }
     }
 
-    // Bounded circular dependency detection
-    const visiting = new Set<string>();
-    const visited = new Set<string>();
-    const dfs = (path: string, stack: string[]) => {
-      if (diagnostics.length >= 25) return;
-      if (visiting.has(path)) {
-        const idx = stack.indexOf(path);
-        const cycle = [...stack.slice(idx), path].join(" -> ");
-        diagnostics.push({
-          kind: "circular_dependency",
-          path,
-          message: `Circular import detected: ${cycle}`,
-        });
-        return;
-      }
-      if (visited.has(path)) return;
-      visiting.add(path);
-      const node = nodes.get(path);
-      if (node) {
+    // Fast Blood WASM pre-screen for cyclic dependency graphs (falls back cleanly to TS)
+    const nodePaths = Array.from(nodes.keys());
+    let mayHaveCycle = nodePaths.length > 0;
+    if (nodePaths.length > 0 && nodePaths.length <= 512) {
+      const idxMap = new Map<string, number>();
+      nodePaths.forEach((p, i) => idxMap.set(p, i));
+      const n = nodePaths.length;
+      const adj = new Uint8Array(n * n);
+      let edgeCount = 0;
+      for (const [p, node] of nodes.entries()) {
+        const u = idxMap.get(p);
+        if (u === undefined) continue;
         for (const imp of node.imports) {
-          if (imp.resolvedPath) dfs(imp.resolvedPath, [...stack, path]);
+          if (imp.resolvedPath) {
+            const v = idxMap.get(imp.resolvedPath);
+            if (v !== undefined) {
+              adj[u * n + v] = 1;
+              edgeCount++;
+            }
+          }
         }
       }
-      visiting.delete(path);
-      visited.add(path);
-    };
-    for (const p of nodes.keys()) {
-      if (!visited.has(p)) dfs(p, []);
+      mayHaveCycle = edgeCount > 0 ? bloodHasDependencyCycle(adj, n).hasCycle : false;
+    }
+
+    // Bounded circular dependency detection (traces exact cycle paths only when pre-screen finds one)
+    if (mayHaveCycle) {
+      const visiting = new Set<string>();
+      const visited = new Set<string>();
+      const dfs = (path: string, stack: string[]) => {
+        if (diagnostics.length >= 25) return;
+        if (visiting.has(path)) {
+          const idx = stack.indexOf(path);
+          const cycle = [...stack.slice(idx), path].join(" -> ");
+          diagnostics.push({
+            kind: "circular_dependency",
+            path,
+            message: `Circular import detected: ${cycle}`,
+          });
+          return;
+        }
+        if (visited.has(path)) return;
+        visiting.add(path);
+        const node = nodes.get(path);
+        if (node) {
+          for (const imp of node.imports) {
+            if (imp.resolvedPath) dfs(imp.resolvedPath, [...stack, path]);
+          }
+        }
+        visiting.delete(path);
+        visited.add(path);
+      };
+      for (const p of nodePaths) {
+        if (!visited.has(p)) dfs(p, []);
+      }
+    }
+
+    // Pre-alpha Blood v0.0.26 static & token-stats diagnostics for `.blood` files
+    for (const node of nodes.values()) {
+      if (node.language !== "blood" || diagnostics.length >= 25) continue;
+      for (const bd of analyzeBloodSource(node.content, node.path)) {
+        if (bd.severity === "info" || diagnostics.length >= 25) continue;
+        diagnostics.push({
+          kind: "blood_diagnostic",
+          path: node.path,
+          line: bd.line,
+          message: `${node.path}${bd.line ? `:${bd.line}` : ""} [blood:${bd.code}] ${bd.message}${bd.suggestedFix ? ` (${bd.suggestedFix})` : ""}`,
+        });
+      }
     }
 
     return diagnostics.slice(0, 25);

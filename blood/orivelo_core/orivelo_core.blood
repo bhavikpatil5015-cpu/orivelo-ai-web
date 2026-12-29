@@ -285,7 +285,7 @@ test "line counting and offset" {
 
 test "token stats tracks delimiters and comments" {
     let sample = std.bytes.of_str("// comment\nfn foo() { let x = \"{}\"; [1] }\n")
-    let out: [u32] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let out: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
     let ok = token_stats(sample, mut out)
     assert ok == 1
     assert out[0] == 3
@@ -300,7 +300,7 @@ test "token stats tracks delimiters and comments" {
 test "cycle check detects acyclic and cyclic graphs" {
     let acyclic: [u8] = [0, 1, 0,  0, 0, 1,  0, 0, 0]
     let cyclic: [u8] = [0, 1, 0,  0, 0, 1,  1, 0, 0]
-    let scratch: [u32] = [0, 0, 0, 0, 0, 0]
+    let scratch: Vec<u32> = [0, 0, 0, 0, 0, 0]
     assert cycle_check(acyclic, 3, mut scratch) == 0
     assert cycle_check(cyclic, 3, mut scratch) == 1
     assert cycle_check(acyclic, 0, mut scratch) == 0
