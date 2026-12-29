@@ -32,6 +32,10 @@ CREATE INDEX IF NOT EXISTS idx_task_journal_lease_recovery
 
 ALTER TABLE public.task_journal ENABLE ROW LEVEL SECURITY;
 
+REVOKE ALL ON public.task_journal FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.task_journal TO authenticated;
+GRANT ALL ON public.task_journal TO service_role;
+
 DROP POLICY IF EXISTS task_journal_select_own ON public.task_journal;
 CREATE POLICY task_journal_select_own ON public.task_journal
   FOR SELECT TO authenticated
