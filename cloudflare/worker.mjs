@@ -7,13 +7,29 @@
  */
 
 import openNextWorker from "../.open-next/worker.js";
+import bloodCoreWasm from "../src/lib/blood/orivelo-core.wasm";
+
+function syncBloodRuntimeBinding(env) {
+  const raw = String(env?.ORIVELO_BLOOD_WASM ?? "").trim().toLowerCase();
+  if (raw === "0" || raw === "false" || raw === "off" || raw === "no") {
+    globalThis.__ORIVELO_BLOOD_WASM_MODULE__ = null;
+    globalThis.__ORIVELO_BLOOD_WASM_DISABLED__ = true;
+  } else {
+    globalThis.__ORIVELO_BLOOD_WASM_DISABLED__ = false;
+    globalThis.__ORIVELO_BLOOD_WASM_MODULE__ = bloodCoreWasm;
+  }
+}
+
+syncBloodRuntimeBinding(null);
 
 const worker = {
   async fetch(request, env, ctx) {
+    syncBloodRuntimeBinding(env);
     return openNextWorker.fetch(request, env, ctx);
   },
 
   async scheduled(controller, env, ctx) {
+    syncBloodRuntimeBinding(env);
     const secret = String(env?.AUTOMATION_DISPATCH_SECRET ?? "").trim();
     if (secret.length < 16) {
       console.warn(

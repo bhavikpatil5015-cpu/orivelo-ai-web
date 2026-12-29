@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "bloodVersion": "0.0.26",
+  "bloodCommit": "5e39bf1df33b6f948a10ad29dc8060682bf0233d",
+  "abiVersion": 10001,
+  "wasmBytes": 6402,
+  "wasmSha256": "78988f4b09274eb94f5fe1cd5cacbbbe1d82befbe472dff7345f35e4e23ff347",
+  "imports": [],
+  "exports": [
+    "memory",
+    "__wasm_call_ctors",
+    "blood_alloc",
+    "blood_free",
+    "__blood_last_trap_ptr",
+    "orivelo_core_version",
+    "orivelo_count_lines",
+    "orivelo_cycle_check",
+    "orivelo_fnv1a32",
+    "orivelo_line_at",
+    "orivelo_pages",
+    "orivelo_token_stats"
+  ],
+  "builtAt": "2026-12-29T17:52:11.015Z"
+}

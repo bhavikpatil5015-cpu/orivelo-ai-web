@@ -125,6 +125,7 @@ const EXTENSION_LANGUAGE_MAP: Readonly<Record<string, EditorLanguage>> = {
   jsx: "jsx",
   py: "python",
   pyw: "python",
+  blood: "blood",
   html: "html",
   htm: "html",
   css: "css",
@@ -166,6 +167,7 @@ export function languageDisplayLabel(lang: EditorLanguage): string {
     case "javascript": return "JavaScript";
     case "jsx": return "JSX";
     case "python": return "Python";
+    case "blood": return "Blood";
     case "html": return "HTML";
     case "css": return "CSS";
     case "json": return "JSON";

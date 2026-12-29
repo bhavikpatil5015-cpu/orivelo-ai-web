@@ -20,6 +20,8 @@ const KEYWORDS = new Set([
   "table", "this", "throw", "true", "try", "type", "typeof", "undefined", "var",
   "void", "where", "while", "with", "yield", "create", "alter", "drop", "insert",
   "update", "values", "not", "and", "or", "is", "as", "into", "grant", "revoke",
+  "namespace", "pub", "priv", "fn", "struct", "linear", "service", "needs",
+  "fails", "provide", "match", "loop", "assert", "test", "extern", "move", "mut",
 ]);
 
 const TOKEN_RE =

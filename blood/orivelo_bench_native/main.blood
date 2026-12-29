@@ -1,0 +1,53 @@
+namespace main;
+
+fn pages(n: u32) -> u32 {
+    let acc: u32 = 0
+    let i: u32 = 0
+    while (i < n) {
+        acc = acc ^ ((i + 24) / 25)
+        i += 1
+    }
+    acc
+}
+
+fn xorshift(n: u32) -> u32 {
+    let x: u32 = 2463534242
+    let i: u32 = 0
+    while (i < n) {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        i += 1
+    }
+    x
+}
+
+fn fib(n: u32) -> u32 {
+    if n <= 1 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+
+@overflow(wrap)
+fn fnv1a_self_test() -> u32 {
+    let s = std.bytes.of_str("orivelo")
+    let h: u32 = 2166136261
+    let i: u64 = 0
+    while (i < s.len()) {
+        h = h ^ s[i].to_u32()
+        h = h * 16777619
+        i += 1
+    }
+    h
+}
+
+pub fn main() -> u8 {
+    let a = pages(2000000)
+    let b = xorshift(5000000)
+    let c = fib(32)
+    let d = fnv1a_self_test()
+    if a == 0 && b == 4135555716 && c == 2178309 && d == 1182584191 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { getBloodRuntimeStatus } from "@/lib/blood/runtime";
 import { BUILD_META } from "@/lib/build-meta.generated";
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { getSearchProviderStatus } from "@/server/research";
@@ -19,6 +20,7 @@ export async function GET() {
   const aiExhausted = aiConfigured
     ? workersAiQuota.snapshot({ freeOnly: true }).exhausted
     : false;
+  const bloodStatus = getBloodRuntimeStatus();
 
   const healthy = supabaseConfigured && aiConfigured && !aiExhausted;
 
@@ -42,6 +44,11 @@ export async function GET() {
         supabase: supabaseConfigured ? "configured" : "unavailable",
         webSearch: webSearchConfigured ? "configured" : "unconfigured",
         browserResearch: browserResearchEnabled ? "enabled" : "disabled",
+        bloodRuntime: !bloodStatus.enabled
+          ? "disabled"
+          : bloodStatus.engine === "blood-wasm"
+            ? "wasm"
+            : "fallback",
       },
       searchProviders: getSearchProviderStatus(),
       timestamp: new Date().toISOString(),

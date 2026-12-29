@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "blood": {
+    "version": "0.0.26",
+    "channel": "pre-alpha",
+    "git_commit": "5e39bf1df33b6f948a10ad29dc8060682bf0233d",
+    "release_archive": "blood-0.0.26-linux-x86_64.tar.gz",
+    "release_url": "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz",
+    "release_sha256": "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6",
+    "target": "wasm32-unknown-unknown",
+    "emit": "cdylib",
+    "cpu": "generic"
+  },
+  "abi": {
+    "core_version": 10001,
+    "expected_imports": [],
+    "required_exports": [
+      "memory",
+      "blood_alloc",
+      "blood_free",
+      "orivelo_core_version",
+      "orivelo_pages",
+      "orivelo_fnv1a32",
+      "orivelo_count_lines",
+      "orivelo_line_at",
+      "orivelo_token_stats",
+      "orivelo_cycle_check"
+    ]
+  },
+  "security": {
+    "blood_browser_integrated": false,
+    "blood_browser_reason": "Native Linux x86_64 ELF binary; incompatible with Cloudflare Workers and unaudited for untrusted web navigation. Orivelo retains @cloudflare/puppeteer + src/server/browser-security.ts.",
+    "blood_crypto_used": false,
+    "blood_crypto_reason": "Upstream SKILL.md marks std.crypto / std.hash BLAKE3 / TLS as unaudited; only pure non-cryptographic FNV-1a, line counting, structural token stats, pagination, and graph cycle detection are compiled."
+  }
+}

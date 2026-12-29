@@ -8,6 +8,11 @@
  * - Unified native multilingual instruction (relying on the model's native intelligence)
  */
 
+import {
+  buildBloodIntelligenceContext,
+  isBloodPrompt,
+} from "./blood/knowledge.ts";
+
 export interface TemporalContext {
   date: string;
   time: string;
@@ -137,6 +142,16 @@ export function buildOriveloSystemPrompt(ctx: OriveloSystemContext): string {
 
   if (ctx.skillContext?.trim()) {
     lines.push(ctx.skillContext.trim());
+  }
+
+  if (
+    isBloodPrompt(ctx.prompt, {
+      activeFilePath: ctx.editorContext?.activeFilePath,
+      selectedLanguage: ctx.editorContext?.selectedRange?.language,
+      fileRefPaths: ctx.editorContext?.fileRefPaths,
+    })
+  ) {
+    lines.push(buildBloodIntelligenceContext(ctx.prompt));
   }
 
   lines.push(

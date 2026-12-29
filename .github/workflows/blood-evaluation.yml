@@ -1,0 +1,363 @@
+name: Blood Toolchain Build & Verification
+
+on:
+  push:
+    branches: [experiment/blood-evaluation, main]
+    paths:
+      - "blood/**"
+      - "src/lib/blood/**"
+      - "scripts/build-blood.mjs"
+      - ".github/workflows/blood-evaluation.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "blood/**"
+      - "src/lib/blood/**"
+      - "scripts/build-blood.mjs"
+      - ".github/workflows/blood-evaluation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Test, Benchmark & Verify Blood Core WASM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      BLOOD_CPU: generic
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify and unpack pinned Blood v0.0.26 compiler
+        shell: bash
+        run: |
+          set -euxo pipefail
+          LOCK_VER="$(node -p "require('./blood/TOOLCHAIN.lock.json').blood.version")"
+          LOCK_SHA="$(node -p "require('./blood/TOOLCHAIN.lock.json').blood.release_sha256")"
+          LOCK_URL="$(node -p "require('./blood/TOOLCHAIN.lock.json').blood.release_url")"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 -o blood.tar.gz "$LOCK_URL"
+          echo "${LOCK_SHA}  blood.tar.gz" | sha256sum -c -
+          mkdir -p blood-toolchain
+          tar -xzf blood.tar.gz -C blood-toolchain --no-same-owner --no-same-permissions
+          BLOOD_BIN="$RUNNER_TEMP/blood-toolchain/blood"
+          test -x "$BLOOD_BIN"
+          echo "BLOOD_BIN=$BLOOD_BIN" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+          test "$("$BLOOD_BIN" --version | awk '{print $2}')" = "$LOCK_VER"
+
+      - name: Test, check & lint blood/orivelo_core
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd blood/orivelo_core
+          /usr/bin/time -f 'core-test-cold wall=%e peak_kb=%M' timeout 120 "$BLOOD_BIN" test
+          /usr/bin/time -f 'core-test-warm wall=%e peak_kb=%M' timeout 120 "$BLOOD_BIN" test
+          "$BLOOD_BIN" check
+          "$BLOOD_BIN" lint || true
+
+      - name: Compile blood/orivelo_core to freestanding WASM & generate metadata
+        shell: bash
+        run: |
+          set -euxo pipefail
+          OUT="$RUNNER_TEMP/blood-artifact"
+          mkdir -p "$OUT"
+          cd blood/orivelo_core
+          /usr/bin/time -f 'core-wasm-cold wall=%e user=%U sys=%S peak_kb=%M' -o "$OUT/wasm-cold.time" \
+            timeout 120 "$BLOOD_BIN" build orivelo_core.root --target wasm32-unknown-unknown --emit cdylib -o "$OUT/orivelo-core.wasm"
+          /usr/bin/time -f 'core-wasm-warm wall=%e user=%U sys=%S peak_kb=%M' -o "$OUT/wasm-warm.time" \
+            timeout 120 "$BLOOD_BIN" build orivelo_core.root --target wasm32-unknown-unknown --emit cdylib -o "$OUT/orivelo-core.wasm"
+          ls -lh "$OUT/orivelo-core.wasm"
+          sha256sum "$OUT/orivelo-core.wasm" | tee "$OUT/orivelo-core.sha256"
+
+      - name: Build and benchmark blood/orivelo_bench_native (fixed entry point)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          OUT="$RUNNER_TEMP/blood-artifact"
+          mkdir -p "$OUT"
+          cd blood/orivelo_bench_native
+          "$BLOOD_BIN" check
+          /usr/bin/time -f 'native-build wall=%e user=%U sys=%S peak_kb=%M' -o "$OUT/native-build.time" \
+            timeout 120 "$BLOOD_BIN" build main.main -o "$OUT/orivelo_bench_native"
+          /usr/bin/time -f 'native-run wall=%e user=%U sys=%S peak_kb=%M' -o "$OUT/native-run.time" \
+            timeout 60 "$OUT/orivelo_bench_native"
+          ls -lh "$OUT/orivelo_bench_native"
+          file "$OUT/orivelo_bench_native"
+
+      - name: Verify Blood Core WASM ABI, safety bounds & benchmark vs TS fallback (Node.js)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          OUT="$RUNNER_TEMP/blood-artifact"
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          import path from 'node:path';
+          import { execFileSync } from 'node:child_process';
+          import assert from 'node:assert/strict';
+
+          const outDir = path.join(process.env.RUNNER_TEMP, 'blood-artifact');
+          const lock = JSON.parse(fs.readFileSync('blood/TOOLCHAIN.lock.json', 'utf8'));
+          const wasmPath = path.join(outDir, 'orivelo-core.wasm');
+          const wasmBytes = fs.readFileSync(wasmPath);
+          const wasmSha256 = crypto.createHash('sha256').update(wasmBytes).digest('hex');
+
+          const mod = new WebAssembly.Module(wasmBytes);
+          const imports = WebAssembly.Module.imports(mod);
+          const exportsList = WebAssembly.Module.exports(mod).map(x => x.name);
+          assert.equal(imports.length, 0, `Expected 0 imports, got ${JSON.stringify(imports)}`);
+          for (const req of lock.abi.required_exports) {
+            assert.ok(exportsList.includes(req), `Missing required export: ${req}`);
+          }
+
+          const inst = new WebAssembly.Instance(mod, {});
+          const e = inst.exports;
+          e.__wasm_call_ctors?.();
+          assert.equal(e.orivelo_core_version() >>> 0, lock.abi.core_version, 'ABI mismatch');
+
+          function withBytes(bytes, fn) {
+            const len = bytes.byteLength;
+            if (len === 0) return fn(0, 0);
+            const ptr = e.blood_alloc(len, 1) >>> 0;
+            assert.ok(ptr !== 0, 'blood_alloc failed');
+            try {
+              new Uint8Array(e.memory.buffer, ptr, len).set(bytes);
+              return fn(ptr, len);
+            } finally {
+              e.blood_free(ptr, len);
+            }
+          }
+
+          // Correctness vectors
+          const enc = new TextEncoder();
+          const fnvTs = (bytes) => {
+            let h = 2166136261;
+            for (let i = 0; i < bytes.length; i++) {
+              h ^= bytes[i];
+              h = Math.imul(h, 16777619);
+            }
+            return h >>> 0;
+          };
+          const countLinesTs = (bytes) => {
+            if (bytes.length === 0) return 0;
+            let lines = 1;
+            for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lines++;
+            return lines;
+          };
+          const lineAtTs = (bytes, offset) => {
+            const limit = Math.min(offset, bytes.length);
+            let line = 1;
+            for (let i = 0; i < limit; i++) if (bytes[i] === 10) line++;
+            return line;
+          };
+
+          for (const s of ['', 'hello', 'orivelo', 'line1\nline2\nline3', 'export function x() { return "{}" }\n']) {
+            const b = enc.encode(s);
+            assert.equal(withBytes(b, (p, l) => e.orivelo_fnv1a32(p, l) >>> 0), fnvTs(b), `fnv mismatch for ${s}`);
+            assert.equal(withBytes(b, (p, l) => e.orivelo_count_lines(p, l) >>> 0), countLinesTs(b), `lines mismatch`);
+            assert.equal(withBytes(b, (p, l) => e.orivelo_line_at(p, l, Math.floor(b.length / 2)) >>> 0), lineAtTs(b, Math.floor(b.length / 2)));
+          }
+
+          // token_stats verification
+          const sample = enc.encode('// comment\nfn foo() { let x = "{}"; [1] }\n');
+          const outPtr = e.blood_alloc(8 * 4, 4) >>> 0;
+          try {
+            const ok = withBytes(sample, (p, l) => e.orivelo_token_stats(p, l, outPtr, 8) >>> 0);
+            assert.equal(ok, 1);
+            const stats = Array.from(new Uint32Array(e.memory.buffer, outPtr, 8));
+            assert.deepEqual(stats, [3, stats[1], 0, 0, 0, 2, 1, 1]);
+          } finally {
+            e.blood_free(outPtr, 8 * 4);
+          }
+
+          // cycle_check verification
+          const N = 64;
+          const acyclicAdj = new Uint8Array(N * N);
+          for (let i = 0; i < N - 1; i++) acyclicAdj[i * N + (i + 1)] = 1;
+          const cyclicAdj = new Uint8Array(acyclicAdj);
+          cyclicAdj[(N - 1) * N + 0] = 1;
+          const scratchPtr = e.blood_alloc(N * 2 * 4, 4) >>> 0;
+          const runCycle = (adj) => withBytes(adj, (p, l) => e.orivelo_cycle_check(p, l, N, scratchPtr, N * 2) >>> 0);
+          try {
+            assert.equal(runCycle(acyclicAdj), 0, 'expected acyclic');
+            assert.equal(runCycle(cyclicAdj), 1, 'expected cyclic');
+          } finally {
+            e.blood_free(scratchPtr, N * 2 * 4);
+          }
+
+          // Benchmarks: 256 KiB realistic source file (repeated code lines)
+          const chunk = '// Orivelo module header\nexport function compute(x: number) { const arr = [1, 2, 3]; return "{ok}" + (x + 1); }\n';
+          const bigText = chunk.repeat(Math.ceil((256 * 1024) / chunk.length)).slice(0, 256 * 1024);
+          const bigBytes = enc.encode(bigText);
+
+          function stats(arr) {
+            const s = [...arr].sort((a, b) => a - b);
+            return { min_ms: +s[0].toFixed(3), median_ms: +s[Math.floor(s.length / 2)].toFixed(3), max_ms: +s[s.length - 1].toFixed(3) };
+          }
+          function bench(fn, reps = 15) {
+            for (let i = 0; i < 3; i++) fn();
+            const times = [];
+            for (let i = 0; i < reps; i++) {
+              const t0 = performance.now();
+              fn();
+              times.push(performance.now() - t0);
+            }
+            return stats(times);
+          }
+
+          const fnvTsB = bench(() => fnvTs(bigBytes));
+          const fnvWasmB = bench(() => withBytes(bigBytes, (p, l) => e.orivelo_fnv1a32(p, l) >>> 0));
+          const linesTsB = bench(() => countLinesTs(bigBytes));
+          const linesWasmB = bench(() => withBytes(bigBytes, (p, l) => e.orivelo_count_lines(p, l) >>> 0));
+
+          // Pre-allocated buffer benchmark (zero copy-per-call overhead comparison)
+          const fixedPtr = e.blood_alloc(bigBytes.byteLength, 1) >>> 0;
+          new Uint8Array(e.memory.buffer, fixedPtr, bigBytes.byteLength).set(bigBytes);
+          const fnvWasmNoCopy = bench(() => e.orivelo_fnv1a32(fixedPtr, bigBytes.byteLength) >>> 0);
+          const linesWasmNoCopy = bench(() => e.orivelo_count_lines(fixedPtr, bigBytes.byteLength) >>> 0);
+          const statsOutPtr = e.blood_alloc(32, 4) >>> 0;
+          const tokenStatsWasm = bench(() => e.orivelo_token_stats(fixedPtr, bigBytes.byteLength, statsOutPtr, 8) >>> 0);
+          e.blood_free(statsOutPtr, 32);
+          e.blood_free(fixedPtr, bigBytes.byteLength);
+
+          // Kahn cycle check TS vs WASM (64 nodes)
+          const cycleTs = (adj, n) => {
+            const deg = new Uint32Array(n);
+            for (let u = 0; u < n; u++) for (let v = 0; v < n; v++) if (adj[u * n + v]) deg[v]++;
+            const q = new Uint32Array(n);
+            let h = 0, t = 0, vis = 0;
+            for (let i = 0; i < n; i++) if (deg[i] === 0) q[t++] = i;
+            while (h < t) {
+              const cur = q[h++]; vis++;
+              for (let nxt = 0; nxt < n; nxt++) if (adj[cur * n + nxt]) {
+                if (--deg[nxt] === 0) q[t++] = nxt;
+              }
+            }
+            return vis < n ? 1 : 0;
+          };
+          const sPtr = e.blood_alloc(N * 2 * 4, 4) >>> 0;
+          const aPtr = e.blood_alloc(cyclicAdj.byteLength, 1) >>> 0;
+          new Uint8Array(e.memory.buffer, aPtr, cyclicAdj.byteLength).set(cyclicAdj);
+          const cycleTsB = bench(() => cycleTs(cyclicAdj, N));
+          const cycleWasmB = bench(() => e.orivelo_cycle_check(aPtr, cyclicAdj.byteLength, N, sPtr, N * 2) >>> 0);
+          e.blood_free(aPtr, cyclicAdj.byteLength);
+          e.blood_free(sPtr, N * 2 * 4);
+
+          // Native executable timing (5 runs)
+          const nativeBin = path.join(outDir, 'orivelo_bench_native');
+          execFileSync(nativeBin);
+          const nTimes = [];
+          for (let i = 0; i < 5; i++) {
+            const t0 = performance.now();
+            execFileSync(nativeBin);
+            nTimes.push(performance.now() - t0);
+          }
+
+          const meta = {
+            schema: 1,
+            bloodVersion: lock.blood.version,
+            bloodCommit: lock.blood.git_commit,
+            abiVersion: lock.abi.core_version,
+            wasmBytes: wasmBytes.length,
+            wasmSha256,
+            imports: [],
+            exports: exportsList,
+            builtAt: new Date().toISOString(),
+          };
+          fs.writeFileSync(path.join(outDir, 'orivelo-core.meta.json'), JSON.stringify(meta, null, 2));
+
+          const benchReport = {
+            nodeVersion: process.version,
+            v8Version: process.versions.v8,
+            inputBytes: bigBytes.byteLength,
+            graphNodes: N,
+            fnv1a32_256k: { ts: fnvTsB, wasm_with_copy: fnvWasmB, wasm_nocopy: fnvWasmNoCopy },
+            count_lines_256k: { ts: linesTsB, wasm_with_copy: linesWasmB, wasm_nocopy: linesWasmNoCopy },
+            token_stats_256k: { wasm_nocopy: tokenStatsWasm },
+            cycle_check_64n: { ts: cycleTsB, wasm_nocopy: cycleWasmB },
+            native_bench_all_4: {
+              binary_bytes: fs.statSync(nativeBin).size,
+              timing: stats(nTimes),
+              build_time: fs.readFileSync(path.join(outDir, 'native-build.time'), 'utf8').trim(),
+              run_time: fs.readFileSync(path.join(outDir, 'native-run.time'), 'utf8').trim(),
+            },
+            wasm_compile_times: {
+              cold: fs.readFileSync(path.join(outDir, 'wasm-cold.time'), 'utf8').trim(),
+              warm: fs.readFileSync(path.join(outDir, 'wasm-warm.time'), 'utf8').trim(),
+            },
+          };
+          fs.writeFileSync(path.join(outDir, 'core-benchmarks.json'), JSON.stringify(benchReport, null, 2));
+          console.log('=== META ===\n' + JSON.stringify(meta, null, 2));
+          console.log('=== BENCHMARKS ===\n' + JSON.stringify(benchReport, null, 2));
+          EOF
+
+      - name: Verify orivelo-core.wasm inside local Cloudflare workerd
+        shell: bash
+        run: |
+          set -euxo pipefail
+          OUT="$RUNNER_TEMP/blood-artifact"
+          WORK="$RUNNER_TEMP/workerd-core"
+          mkdir -p "$WORK"
+          cp "$OUT/orivelo-core.wasm" "$WORK/orivelo-core.wasm"
+          cd "$WORK"
+          cat > worker.mjs <<'EOF'
+          import mod from './orivelo-core.wasm';
+          const e = new WebAssembly.Instance(mod, {}).exports;
+          e.__wasm_call_ctors?.();
+          export default {
+            fetch() {
+              const ver = e.orivelo_core_version() >>> 0;
+              const enc = new TextEncoder().encode('orivelo');
+              const ptr = e.blood_alloc(enc.length, 1) >>> 0;
+              new Uint8Array(e.memory.buffer, ptr, enc.length).set(enc);
+              const h = e.orivelo_fnv1a32(ptr, enc.length) >>> 0;
+              const lines = e.orivelo_count_lines(ptr, enc.length) >>> 0;
+              e.blood_free(ptr, enc.length);
+              const ok = ver === 10001 && h === 1182584191 && lines === 1 && e.orivelo_pages(26) === 2;
+              return Response.json({ ok, ver, h, lines, pages26: e.orivelo_pages(26) }, { status: ok ? 200 : 500 });
+            }
+          };
+          EOF
+          cat > config.capnp <<'EOF'
+          using Workerd = import "/workerd/workerd.capnp";
+          const config :Workerd.Config = (
+            services = [(name = "main", worker = (
+              compatibilityDate = "2026-12-16",
+              modules = [
+                (name = "worker.mjs", esModule = embed "worker.mjs"),
+                (name = "orivelo-core.wasm", wasm = embed "orivelo-core.wasm")
+              ]
+            ))],
+            sockets = [(name = "http", address = "127.0.0.1:18766", http = (), service = "main")]
+          );
+          EOF
+          npm install --no-audit --no-fund --ignore-scripts --no-save workerd@1.20261216.1
+          timeout 60 ./node_modules/.bin/workerd serve config.capnp >workerd.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat workerd.log' EXIT
+          for i in $(seq 1 25); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18766/ > "$OUT/workerd-core-check.json"; then break; fi
+            sleep 1
+          done
+          cat "$OUT/workerd-core-check.json"
+          grep -q '"ok":true' "$OUT/workerd-core-check.json"
+
+      - name: Upload built Blood Core WASM artifact & benchmarks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orivelo-blood-core-artifact
+          path: ${{ runner.temp }}/blood-artifact/
+          retention-days: 14
+          if-no-files-found: warn

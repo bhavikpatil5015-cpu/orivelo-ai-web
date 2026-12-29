@@ -1,0 +1,7 @@
+Package {
+    name: "orivelo_bench_native"
+    src: "."
+    entry: "main.main"
+    caps: []
+    test_caps: []
+}

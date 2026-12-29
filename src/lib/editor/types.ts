@@ -12,6 +12,7 @@ export type EditorLanguage =
   | "javascript"
   | "jsx"
   | "python"
+  | "blood"
   | "html"
   | "css"
   | "json"
