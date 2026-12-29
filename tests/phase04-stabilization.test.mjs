@@ -6,7 +6,6 @@ import { MAX_INSTRUCTIONS_CHARS, MAX_PROMPT_CHARS } from "../src/lib/workspace.t
 import { job } from "../src/server/agent.ts";
 import {
   buildOriveloSystemPrompt,
-  detectUserLanguage,
 } from "../src/lib/system-context.ts";
 
 test("Phase 04: raised prompt limit aligns across client, agent schema, and live DB bounds", () => {
@@ -50,36 +49,27 @@ test("Phase 04: SSE client distinguishes empty completion from interrupted strea
   assert.match(src, /AI returned an empty response\. Please retry\./);
 });
 
-test("Phase 04: worldwide multilingual detection covers Indic, Arabic, Cyrillic, Greek, Hebrew, Thai, and CJK scripts", () => {
-  const cases = [
-    ["Explain recursion clearly", "english"],
-    ["नमस्ते, आप कैसे हैं?", "hindi"],
-    ["aaj ka mausam kaisa hai bhai", "hinglish"],
-    ["કેમ છો? આજનો દિવસ કેવો છે?", "gujarati"],
-    ["বাংলা ভাষায় একটি ছোট গল্প লিখুন", "bengali"],
-    ["தமிழில் ஒரு விளக்கம் கொடுங்கள்", "tamil"],
-    ["తెలుగులో సమాధానం ఇవ్వండి", "telugu"],
-    ["ಕನ್ನಡದಲ್ಲಿ ಉತ್ತರಿಸಿ", "kannada"],
-    ["മലയാളത്തിൽ വിശദീകരിക്കുക", "malayalam"],
-    ["ਪੰਜਾਬੀ ਵਿੱਚ ਜਵਾਬ ਦਿਓ", "punjabi"],
-    ["ଓଡ଼ିଆରେ ଉତ୍ତର ଦିଅନ୍ତୁ", "odia"],
-    ["اشرح لي البرمجة ببساطة", "arabic"],
-    ["Объясни квантовые вычисления", "cyrillic"],
-    ["Εξήγησε τον αλγόριθμο", "greek"],
-    ["הסבר לי על בינה מלאכותית", "hebrew"],
-    ["อธิบายเรื่อง AI ให้หน่อย", "thai"],
-    ["간단하게 설명해 주세요", "korean"],
-    ["日本語で説明してください", "japanese"],
-    ["请用中文简要解释", "chinese"],
+test("Phase 04: unified multilingual system prompt handles worldwide scripts natively", () => {
+  const samples = [
+    "Explain recursion clearly",
+    "नमस्ते, आप कैसे हैं?",
+    "aaj ka mausam kaisa hai bhai",
+    "કેમ છો? આજનો દિવસ કેવો છે?",
+    "বাংলা ভাষায় একটি ছোট গল্প লিখুন",
+    "தமிழில் ஒரு விளக்கம் கொடுங்கள்",
+    "اشرح لي البرمجة ببساطة",
+    "Объясни квантовые вычисления",
+    "日本語で説明してください",
+    "请用中文简要解释",
   ];
-  for (const [sample, expected] of cases) {
-    assert.equal(detectUserLanguage(sample), expected, sample);
+  for (const sample of samples) {
     const sys = buildOriveloSystemPrompt({
       mode: "assistant",
       prompt: sample,
       tools: { tavilyConfigured: true, browserEnabled: false },
     });
     assert.ok(sys.includes("Orivelo AI (assistant, Qwen 3.8 27B)"));
+    assert.match(sys, /Understand the user's intended meaning, conversational context, informal expressions, spelling mistakes and mixed-language inputs\./);
   }
 });
 

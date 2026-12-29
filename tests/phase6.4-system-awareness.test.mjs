@@ -4,7 +4,6 @@ import test from "node:test";
 
 import {
   buildOriveloSystemPrompt,
-  detectUserLanguage,
   formatCurrentTemporalContext,
   resolveTimezone,
 } from "../src/lib/system-context.ts";
@@ -26,16 +25,6 @@ test("resolveTimezone and formatCurrentTemporalContext produce accurate dynamic 
   const utc = formatCurrentTemporalContext(fixed, "invalid");
   assert.equal(utc.timezone, "UTC");
   assert.equal(utc.isoDate, "2026-12-25");
-});
-
-test("detectUserLanguage handles English, Hindi, Hinglish, and Gujarati", () => {
-  assert.equal(detectUserLanguage("Aaj kya hai?"), "hinglish");
-  assert.equal(detectUserLanguage("Tum kya kar sakte ho?"), "hinglish");
-  assert.equal(detectUserLanguage("tum ky kr skte ho"), "hinglish");
-  assert.equal(detectUserLanguage("आज क्या है?"), "hindi");
-  assert.equal(detectUserLanguage("આજે શું છે?"), "gujarati");
-  assert.equal(detectUserLanguage("kem cho"), "gujarati");
-  assert.equal(detectUserLanguage("What day is today?"), "english");
 });
 
 test("route-engine routes prompts across languages and intents", () => {
@@ -62,7 +51,7 @@ test("buildOriveloSystemPrompt reflects honest Assistant + Agent online platform
   assert.match(prompt, /Qwen/);
   assert.match(prompt, /Friday, December 25, 2026/);
   assert.match(prompt, /Asia\/Kolkata/);
-  assert.match(prompt, /Hinglish/);
+  assert.match(prompt, /Respond naturally in the user's language, script and conversational style/);
   assert.match(prompt, /web_search=unavailable/);
   assert.match(prompt, /no IDE, terminal, sandbox, shell, or code execution/i);
   assert.doesNotMatch(prompt, /Orivelo Linux Engine|QuickJS|CodeGraph|daytona|E2B/i);
@@ -101,7 +90,7 @@ test("agent.execute injects unified system context consistently", async () => {
 
   assert.match(capturedSystem, /Orivelo AI/);
   assert.match(capturedSystem, /Asia\/Kolkata/);
-  assert.match(capturedSystem, /Hinglish/);
+  assert.match(capturedSystem, /Respond naturally in the user's language, script and conversational style/);
   assert.match(capturedSystem, /web_search=available/);
   assert.doesNotMatch(capturedSystem, /Orivelo Linux Engine|QuickJS|CodeGraph|daytona|E2B/i);
 });

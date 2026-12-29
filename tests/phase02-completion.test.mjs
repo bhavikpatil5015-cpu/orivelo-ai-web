@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildOriveloSystemPrompt,
-  detectUserLanguage,
 } from "../src/lib/system-context.ts";
 import { summarizeDroppedTurns } from "../src/lib/conversation-budget.ts";
 import { context } from "../src/server/intelligence.ts";
@@ -35,40 +34,15 @@ function sseStream(events) {
   });
 }
 
-test("Phase 02: detectUserLanguage covers Indian and international scripts plus preferredLanguage fallback", () => {
-  const cases = [
-    ["नमस्ते, आप कैसे हैं?", "hindi"],
-    ["આજે શું સમાચાર છે?", "gujarati"],
-    ["আজকের আবহাওয়া কেমন?", "bengali"],
-    ["ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਤੁਸੀਂ ਕਿਵੇਂ ਹੋ?", "punjabi"],
-    ["ନମସ୍କାର, ଆପଣ କେମିତି ଅଛନ୍ତି?", "odia"],
-    ["வணக்கம், நீங்கள் எப்படி இருக்கிறீர்கள்?", "tamil"],
-    ["నమస్కారం, మీరు ఎలా ఉన్నారు?", "telugu"],
-    ["ನಮಸ್ಕಾರ, ನೀವು ಹೇಗಿದ್ದೀರಿ?", "kannada"],
-    ["നമസ്കാരം, സുഖമാണോ?", "malayalam"],
-    ["السلام عليكم كيف حالك", "arabic"],
-    ["Привет, как дела?", "cyrillic"],
-    ["Γειά σου, τι κάνεις;", "greek"],
-    ["שלום, מה שלומך?", "hebrew"],
-    ["สวัสดีครับ สบายดีไหม", "thai"],
-    ["안녕하세요, 잘 지내세요?", "korean"],
-    ["こんにちは、元気ですか？", "japanese"],
-    ["你好，今天怎么样？", "chinese"],
-    ["Aaj ka plan kya hai?", "hinglish"],
-    ["kem cho tame majama cho", "gujarati"],
-    ["Explain HTTP caching cleanly.", "english"],
-  ];
-  for (const [sample, expected] of cases) {
-    assert.equal(detectUserLanguage(sample), expected, `Failed for: ${sample}`);
-  }
-
+test("Phase 02: unified multilingual system prompt preserves preferredLanguage fallback", () => {
   const sys = buildOriveloSystemPrompt({
     mode: "assistant",
     prompt: "ok",
     preferredLanguage: "Marathi",
     tools: { tavilyConfigured: true, browserEnabled: false },
   });
-  assert.match(sys, /User setting language: Marathi/i);
+  assert.match(sys, /Respond naturally in the user's language, script and conversational style/);
+  assert.match(sys, /Preferred language setting: Marathi/i);
   assert.match(sys, /readable Unicode math/i);
 });
 

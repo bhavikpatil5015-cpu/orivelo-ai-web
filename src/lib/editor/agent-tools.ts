@@ -74,7 +74,7 @@ export interface EditorToolResult {
 }
 
 const QUESTION_OR_TUTORIAL_RE =
-  /^(?:how\s+(?:do|can|to)|what\s+is|why\s+|explain\s+|teach\s+|tutorial|guide\s+me|tell\s+me\s+how|help\s+me\s+understand)\b/i;
+  /^(?:how\s+(?:do|can|to)|what\s+is|why\s+|explain\s+|teach\s+|tutorial|guide\s+me|tell\s+me\s+how|help\s+me\s+understand)\b|(?:kaise\s+banate|kya\s+hota|कैसे\s+बना|क्या\s+होता|કેવી\s+રીતે|कसे\s+बनवायचे)/iu;
 
 function detectTemplateFromText(text: string): ProjectTemplateId {
   const lower = text.toLowerCase();
@@ -121,6 +121,7 @@ export function parseEditorCommand(prompt: string): EditorToolCall | null {
   //   "create a new project named hello"
   //   "create typescript project called my-app"
   //   "new project hello"
+  //   "naya project banao hello" / "creat projct hello"
   const createMatch =
     firstLine.match(
       /^(?:please\s+)?(?:create|make|start|initialize|init|new)\s+(?:a\s+|an\s+|me\s+a\s+)?(?:new\s+)?(?:(?:typescript|ts|python|py|web|html|sql|empty|blank)\s+)?project\s+(?:name(?:d|\s+is)?|called|titled)\s*[:=-]?\s*["'`]?([^"'`\n,.!?]+?)["'`]?(?:\s+(?:using|with)\s+(?:template\s+)?(empty|blank|typescript|ts|python|py|web|html|sql))?[.!]*$/i,
@@ -130,6 +131,9 @@ export function parseEditorCommand(prompt: string): EditorToolCall | null {
     ) ||
     firstLine.match(
       /^(?:please\s+)?(?:create|new)\s+(?:(?:typescript|ts|python|py|web|html|sql|empty|blank)\s+)?project\s+([a-zA-Z0-9][a-zA-Z0-9 _-]{0,79})[.!]*$/i,
+    ) ||
+    firstLine.match(
+      /^(?:ek\s+)?(?:naya|new)?\s*(?:(?:typescript|ts|python|py|web|html|sql|empty|blank)\s+)?project\s+(?:banao|banavo|create\s+karo)\s+(?:name\s+)?["'`]?([a-zA-Z0-9][a-zA-Z0-9 _-]{0,79})["'`]?[.!]*$/i,
     );
 
   if (createMatch) {

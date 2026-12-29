@@ -19,7 +19,6 @@ import {
 import { researchIntent } from "../src/lib/router.ts";
 import {
   buildOriveloSystemPrompt,
-  detectUserLanguage,
 } from "../src/lib/system-context.ts";
 import {
   safeSliceTail,
@@ -184,15 +183,13 @@ test("public /api/models avoids exposing internal account-wide neuron counts and
   assert.match(healthRoute, /no-store/);
 });
 
-test("Assistant intelligence guards: multilingual override, research precision, honest prose verify", () => {
-  assert.equal(detectUserLanguage("please mere liye ek short email likho"), "hinglish");
-  assert.equal(detectUserLanguage("gujarati ma jawab aapo"), "gujarati");
+test("Assistant intelligence guards: unified multilingual prompt, research precision, honest prose verify", () => {
   const sys = buildOriveloSystemPrompt({
     mode: "assistant",
     prompt: "Explain recursion in Hindi",
     tools: { tavilyConfigured: true, browserEnabled: false },
   });
-  assert.match(sys, /explicit language request/i);
+  assert.match(sys, /Respond naturally in the user's language, script and conversational style unless explicitly requested otherwise\./);
   assert.doesNotMatch(sys, /Reply naturally and concisely in English\./);
 
   // Precision: avoid false search triggers on academic/nutrition/coding questions

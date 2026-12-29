@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { validateUniqueWorkspaceIds } from "../src/lib/storage.ts";
-import { detectUserLanguage, buildOriveloSystemPrompt } from "../src/lib/system-context.ts";
+import { buildOriveloSystemPrompt } from "../src/lib/system-context.ts";
 import { deliver, initialState } from "../src/lib/workspace.ts";
 import { mergeWorkspaceStates } from "../src/lib/cloud.ts";
 import { cleanSearchQuery, canonicalizeUrl, scoreSourceAuthority } from "../src/server/research.ts";
@@ -50,22 +50,14 @@ test("validateUniqueWorkspaceIds rejects duplicates without JSON roundtrip", () 
   );
 });
 
-test("detectUserLanguage distinguishes Marathi, Hindi, Hinglish, Gujarati, and English", () => {
-  assert.equal(detectUserLanguage("आज काय तारीख आहे? मला सांगा."), "marathi");
-  assert.equal(detectUserLanguage("तुम्ही कसे आहात? आणि मदत करू शकता का?"), "marathi");
-  assert.equal(detectUserLanguage("kase aahat? marathi madhe sanga"), "marathi");
-  assert.equal(detectUserLanguage("आज क्या तारीख है?"), "hindi");
-  assert.equal(detectUserLanguage("aaj kya date hai bhai"), "hinglish");
-  assert.equal(detectUserLanguage("આજે શું તારીખ છે?"), "gujarati");
-  assert.equal(detectUserLanguage("kem cho tame?"), "gujarati");
-  assert.equal(detectUserLanguage("Explain HTTP 503 errors concisely."), "english");
-
-  const marathiPrompt = buildOriveloSystemPrompt({
+test("unified system prompt avoids hardcoded language restrictions", () => {
+  const sysPrompt = buildOriveloSystemPrompt({
     mode: "assistant",
     prompt: "मला मराठीत सांगा",
     tools: { tavilyConfigured: true, browserEnabled: true },
   });
-  assert.match(marathiPrompt, /Marathi/i);
+  assert.match(sysPrompt, /Understand the user's intended meaning, conversational context, informal expressions, spelling mistakes and mixed-language inputs\./);
+  assert.match(sysPrompt, /Respond naturally in the user's language, script and conversational style unless explicitly requested otherwise\./);
 });
 
 test("research helpers clean Marathi prefixes, strip extra trackers, and boost official docs", () => {

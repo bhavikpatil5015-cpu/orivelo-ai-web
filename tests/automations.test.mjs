@@ -401,6 +401,27 @@ test("NL chat management commands handle list, pause, resume, run, cancel, edit,
     formatScheduleLabel("recurring", { frequency: "cron", cron: "0 9 * * 1-5", missedPolicy: "skip" }, "UTC").includes("`"),
     false,
   );
+
+  // Mixed-language / informal clock-time scheduling ("1 bje ka shadule set kro" -> 1 o'clock, not Dec 1)
+  assert.equal(isAutomationCreationPrompt("1 bje ka shadule set kro"), true);
+  const clockDraft = parseAutomationPrompt("1 bje ka shadule set kro", "Asia/Kolkata");
+  assert.equal(clockDraft.needsConfirmation, true);
+  assert.equal(clockDraft.draft.scheduleConfig.hour, 1);
+  assert.equal(clockDraft.draft.scheduleConfig.minute, 0);
+  assert.ok(clockDraft.ambiguousFields.includes("schedule.meridiem"));
+  assert.ok(clockDraft.ambiguousFields.includes("task"));
+
+  const clearHinglish = parseAutomationPrompt(
+    "kal subah 9 bje team standup yaad dilao",
+    "Asia/Kolkata",
+  );
+  assert.equal(clearHinglish.needsConfirmation, false);
+  assert.equal(clearHinglish.draft.triggerType, "once");
+
+  assert.deepEqual(
+    parseAutomationManagementCommand("mere saare automations dikhao"),
+    { type: "list" },
+  );
 });
 
 test("PostgreSQL automations migration enforces RLS, isolation, idempotency, leases, recovery, dead-letter, and kill switch", async () => {

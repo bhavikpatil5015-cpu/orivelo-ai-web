@@ -270,7 +270,18 @@ export const POST = route(async (req) => {
           requiresAi: Boolean(parsed.draft.permissions?.allowAiInference),
           draft: parsed.draft,
         };
-        introLine = `Review and confirm this automation before activation: **${parsed.draft.name}**.`;
+        const needsMeridiem = parsed.ambiguousFields.includes("schedule.meridiem");
+        const needsTask = parsed.ambiguousFields.includes("task");
+        const needsUrl = parsed.ambiguousFields.includes("eventConditions.url");
+        if (needsMeridiem || needsTask || needsUrl) {
+          const missing: string[] = [];
+          if (needsMeridiem) missing.push("whether this is AM or PM");
+          if (needsTask) missing.push("what task or reminder you want to set");
+          if (needsUrl) missing.push("which website URL to monitor");
+          introLine = `Please clarify ${missing.join(" and ")} before activating **${parsed.draft.name}** (${scheduleLabel}).`;
+        } else {
+          introLine = `Review and confirm this automation before activation: **${parsed.draft.name}**.`;
+        }
       }
     }
 

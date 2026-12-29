@@ -1100,17 +1100,17 @@ export interface ParsedAutomationDraft {
 }
 
 const CREATE_AUTOMATION_INTENT_RE =
-  /\b(?:automate|create\s+(?:an?\s+)?automation|set\s*up\s+(?:an?\s+)?(?:automation|monitor|reminder|alert|check|report|digest)|schedule\s+(?:an?\s+)?(?:task|check|report|reminder|research|review|audit|run)|remind\s+me\s+(?!what\b|how\b|why\b|who\b|where\b|when\b|which\b)|monitor\s+(?:my\s+)?(?:website|site|url|api|endpoint|https?:\/\/)|check\s+(?:my\s+)?(?:website|site|url|api|endpoint|https?:\/\/)\s+every|every\s+(?:\d+\s*(?:min(?:ute)?s?|hrs?|hours?)|day|morning|afternoon|evening|night|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.{0,80}\b(?:check|monitor|notify|alert|remind|research|report|summarize|review|audit|scan|test|fix))\b/i;
+  /\b(?:automate|create\s+(?:an?\s+)?automation|set\s*up\s+(?:an?\s+)?(?:automation|monitor|reminder|alert|check|report|digest|schedule|shadule|shedule)|(?:set|make|create|add)\s+(?:a\s+|an\s+)?(?:schedule|shadule|shedule|reminder|riminder)\b|(?:schedule|shadule|shedule)\s+(?:an?\s+)?(?:task|check|report|reminder|research|review|audit|run|meeting|call|for)|remind\s+me\s+(?!what\b|how\b|why\b|who\b|where\b|when\b|which\b)|monitor\s+(?:my\s+)?(?:website|site|url|api|endpoint|https?:\/\/)|check\s+(?:my\s+)?(?:website|site|url|api|endpoint|https?:\/\/)\s+every|every\s+(?:\d+\s*(?:min(?:ute)?s?|hrs?|hours?)|day|morning|afternoon|evening|night|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.{0,80}\b(?:check|monitor|notify|alert|remind|research|report|summarize|review|audit|scan|test|fix))\b/i;
 
 const MULTILINGUAL_CREATE_INTENT_RE =
-  /(?:याद\s*दिला(?:\s*(?:देना|दो|दीजिए|ओ|ना|एं|इए))|रिमाइंडर\s*(?:सेट|लगा)|हर\s*(?:दिन|सुबह|शाम|रात|घंटे|\d+\s*(?:मिनट|घंट))|वेबसाइट.{0,30}(?:मॉनिटर|चेक)|yaad\s+dila(?:o|na|dena|do|\s+dena|\s+do|\s+dijiye)|reminder\s+(?:set|laga)|har\s+(?:din|roz|subah|shaam|raat|ghante|\d+\s*(?:min|minute|ghante))|યાદ\s*(?:અપાવજો|કરાવજો)|રિમાઇન્ડર|દર\s*(?:\d+\s*(?:મિનિટે|કલાકે)|રોજ|સવારે|સાંજે)|recuérdame|recordatorio|rappelle[- ]moi|erinnere\s+mich|ذكرني|تذكير)/i;
+  /(?:याद\s*दिला(?:\s*(?:देना|दो|दीजिए|ओ|ना|एं|इए))|रिमाइंडर\s*(?:सेट|लगा)|शेड्यूल\s*(?:सेट|लगा|बना)|हर\s*(?:दिन|सुबह|शाम|रात|घंटे|\d+\s*(?:मिनट|घंट))|वेबसाइट.{0,30}(?:मॉनिटर|चेक)|yaad\s+dila(?:o|na|dena|do|\s+dena|\s+do|\s+dijiye)|(?:reminder|riminder|schedule|shadule|shedule)\s+(?:set|lagao|lgao|banao|karo|kro|krdo|kardo|karjo)|(?:\d{1,2}\s*(?:bje|baje|vagye|vage|vajta|wajta)\s+(?:ka|ko|no|cha|nu)?\s*(?:schedule|shadule|shedule|reminder|riminder))|har\s+(?:din|roz|subah|shaam|raat|ghante|\d+\s*(?:min|minute|ghante))|યાદ\s*(?:અપાવજો|કરાવજો)|રિમાઇન્ડર|શેડ્યૂલ|દર\s*(?:\d+\s*(?:મિનિટે|કલાકે)|રોજ|સવારે|સાંજે)|आठवण\s*(?:करून\s*दे|ठेव)|वेळापत्रक|recuérdame|recordatorio|rappelle[- ]moi|erinnere\s+mich|ذكرني|تذكير)/iu;
 
 const FALSE_POSITIVE_GUARD_RE =
   /^(?:how|what|why|when|where|who|which|can\s+you\s+explain|explain|help\s+me\s+understand|define|describe|tell\s+me\s+about|what\s+if|suppose|in\s+theory)\b|\b(?:yesterday|last\s+week|last\s+month|ago\s+i|i\s+already\s+scheduled)\b/i;
 
 export function isAutomationCreationPrompt(prompt: string): boolean {
   const clean = prompt.trim();
-  if (clean.length < 10 || clean.length > 1500) return false;
+  if (clean.length < 8 || clean.length > 1500) return false;
   if (FALSE_POSITIVE_GUARD_RE.test(clean)) return false;
   // Avoid triggering on coding/concept questions that happen to mention "monitor" or "remind"
   if (/\?\s*$/.test(clean) && !/\b(?:can\s+you|could\s+you|please|will\s+you)\s+(?:set\s*up|create|schedule|remind|monitor)\b/i.test(clean) && !MULTILINGUAL_CREATE_INTENT_RE.test(clean)) {
@@ -1138,8 +1138,8 @@ function parseOneTimeSchedule(
     const hrs = Number(relHr[1]);
     if (hrs >= 1 && hrs <= 168) return new Date(now.getTime() + hrs * 3_600_000);
   }
-  const isTomorrow = /\b(?:tomorrow|kal|mañana|demain|morgen)\b|कल|આવતીકાલે|غداً/i.test(text);
-  const isToday = /\b(?:today|aaj|hoy|aujourd'hui|heute)\b|आज|આજે|اليوم/i.test(text);
+  const isTomorrow = /\b(?:tomorrow|kal|aavtikale|udya|mañana|demain|morgen)\b|कल|આવતીકાલે|उद्या|غداً/iu.test(text);
+  const isToday = /\b(?:today|aaj|aaje|hoy|aujourd'hui|heute)\b|आज|આજે|اليوم/iu.test(text);
   if (isTomorrow || isToday) {
     const time = parseTimeOfDay(text) ?? { hour: 9, minute: 0 };
     const local = getLocalParts(now, tz);
@@ -1168,7 +1168,7 @@ const DAY_NAME_MAP: Record<string, number> = {
   sat: 6,
 };
 
-function parseTimeOfDay(text: string): { hour: number; minute: number } | null {
+function parseTimeOfDay(text: string): { hour: number; minute: number; meridiemAmbiguous?: boolean } | null {
   const m12 = text.match(/\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
   if (m12) {
     let hour = Number(m12[1]);
@@ -1177,7 +1177,7 @@ function parseTimeOfDay(text: string): { hour: number; minute: number } | null {
     if (hour >= 1 && hour <= 12 && minute >= 0 && minute <= 59) {
       if (period === "pm" && hour !== 12) hour += 12;
       if (period === "am" && hour === 12) hour = 0;
-      return { hour, minute };
+      return { hour, minute, meridiemAmbiguous: false };
     }
   }
   const m24 = text.match(/\bat\s+(\d{1,2}):(\d{2})\b/i);
@@ -1185,22 +1185,34 @@ function parseTimeOfDay(text: string): { hour: number; minute: number } | null {
     const hour = Number(m24[1]);
     const minute = Number(m24[2]);
     if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return { hour, minute };
+      return { hour, minute, meridiemAmbiguous: false };
     }
   }
-  const mBaje = text.match(/\b(\d{1,2})\s*(?:baje|वाग्ये|बजे)\b/i);
+  const mBaje = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(?:bje|baje|bj|bja|vagye|vage|vaje|vajta|wajta|o'?\s*clock|वाग्ये|बजे|वाजता|वाजे)\b/iu);
   if (mBaje) {
     let hour = Number(mBaje[1]);
-    if (hour >= 1 && hour <= 12) {
-      if (/(?:shaam|evening|raat|night|शाम|रात|સાંજે|રાત્રે)/i.test(text) && hour < 12) hour += 12;
-      if (/(?:subah|morning|सुबह|સવારે)/i.test(text) && hour === 12) hour = 0;
-      return { hour, minute: 0 };
+    const minute = mBaje[2] ? Number(mBaje[2]) : 0;
+    if (hour >= 1 && hour <= 12 && minute >= 0 && minute <= 59) {
+      const hasEvening = /(?:shaam|sham|sanje|sandhyakali|evening|raat|rat|ratre|ratri|night|dopahar|bapore|afternoon|शाम|रात|दोपहर|સાંજે|રાત્રે|બપોરે|संध्याकाळी|रात्री|दुपारी)/i.test(text);
+      const hasMorning = /(?:subah|subh|savare|sakali|morning|सुबह|સવારે|सकाळी)/i.test(text);
+      if (hasEvening && hour < 12) {
+        hour += 12;
+        return { hour, minute, meridiemAmbiguous: false };
+      }
+      if (hasMorning) {
+        if (hour === 12) hour = 0;
+        return { hour, minute, meridiemAmbiguous: false };
+      }
+      return { hour, minute, meridiemAmbiguous: true };
+    }
+    if (hour >= 13 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return { hour, minute, meridiemAmbiguous: false };
     }
   }
-  if (/\bmorning\b|subah|सुबह|સવારે/i.test(text)) return { hour: 9, minute: 0 };
-  if (/\bafternoon\b|dopahar|दोपहर|બપોરે/i.test(text)) return { hour: 14, minute: 0 };
-  if (/\bevening\b|shaam|शाम|સાંજે/i.test(text)) return { hour: 18, minute: 0 };
-  if (/\bnight\b|raat|रात|રાત્રે/i.test(text)) return { hour: 21, minute: 0 };
+  if (/\b(?:morning|subah|savare|sakali)\b|सुबह|સવારે|सकाळी/i.test(text)) return { hour: 9, minute: 0 };
+  if (/\b(?:afternoon|dopahar|bapore)\b|दोपहर|બપોરે|दुपारी/i.test(text)) return { hour: 14, minute: 0 };
+  if (/\b(?:evening|shaam|sham|sanje)\b|शाम|સાંજે|संध्याकाळी/i.test(text)) return { hour: 18, minute: 0 };
+  if (/\b(?:night|raat|rat|ratre)\b|रात|રાત્રે|रात्री/i.test(text)) return { hour: 21, minute: 0 };
   return null;
 }
 
@@ -1251,9 +1263,12 @@ export function parseAutomationPrompt(
   const everyMin = text.match(/\b(?:every|har|dar)\s+(\d+)\s*(?:m|min|mins|minute|minutes|मिनट|મિનિટ)\b/i) ?? text.match(/(?:हर|દર)\s+(\d+)\s*(?:मिनट|મિનિટ|મિનિટે)/i);
   const everyHour = text.match(/\b(?:every|har|dar)\s+(\d+)\s*(?:h|hr|hrs|hour|hours|ghante|घंटे|કલાક)\b/i) ?? text.match(/(?:हर|દર)\s+(\d+)\s*(?:घंटे|કલાક|કલાકે)/i);
   const hourly = /\bhourly|every\s+hour|har\s+ghante\b|हर\s*घंटे|દર\s*કલાકે/i.test(text);
-  const daily = /\bdaily|every\s+(?:day|morning|afternoon|evening|night)|har\s+(?:din|roz|subah|shaam|raat)\b|हर\s*(?:दिन|सुबह|शाम|रात)|रोज|દરરોજ|દર\s*(?:રોજ|સવારે|સાંજે)/i.test(text);
+  const daily = /\bdaily|every\s+(?:day|morning|afternoon|evening|night)|har\s+(?:din|roz|subah|shaam|raat)\b|हर\s*(?:दिन|सुबह|शाम|रात)|रोज|દરરોજ|દર\s*(?:રોજ|સવારે|સાંજે)/iu.test(text);
   const weeklyMatch = text.match(/\bevery\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/i);
   const timeOfDay = parseTimeOfDay(text);
+  if (timeOfDay?.meridiemAmbiguous) {
+    ambiguousFields.push("schedule.meridiem");
+  }
   const oneTimeTarget = !daily && !weeklyMatch && !everyMin && !everyHour && !hourly
     ? parseOneTimeSchedule(text, tz)
     : null;
@@ -1405,9 +1420,13 @@ export function parseAutomationPrompt(
     if (templateId === "scheduled_reminder") {
       const cleaned = text
         .replace(/^(?:please\s+)?remind\s+me\s+/i, "")
-        .replace(/\b(?:every\s+[\w\s:]+|daily|hourly|weekly|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b/gi, "")
+        .replace(/\b(?:every\s+[\w\s:]+|daily|hourly|weekly|tomorrow|today|kal|aaj|subah|shaam|sham|raat|rat|dopahar|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|\d{1,2}(?::\d{2})?\s*(?:bje|baje|bj|vagye|vage|vajta|am|pm)|(?:ka|ko|ki|no|nu|cha)\s+(?:schedule|shadule|shedule|reminder)|(?:schedule|shadule|shedule|reminder)\s+(?:set|lagao|lgao|banao|karo|kro|karjo)|set\s+(?:a\s+)?(?:schedule|shadule|shedule|reminder)|yaad\s+dilao|set|karo|kro|krdo|kardo|lagao|banao|karjo|please|ka|ko|ki)\b/gi, "")
         .replace(/^to\s+/i, "")
+        .replace(/\s+/g, " ")
         .trim();
+      if (!cleaned || cleaned.length < 2) {
+        ambiguousFields.push("task");
+      }
       return cleaned ? `Remind: ${cleaned.slice(0, 60)}` : "Scheduled Reminder";
     }
     return template.name;
@@ -1502,6 +1521,9 @@ export function parseAutomationManagementCommand(
     ) ||
     /^what\s+automations?\s+(?:do\s+i\s+have|are\s+(?:active|running|paused))[.!?]?$/i.test(
       text,
+    ) ||
+    /^(?:mere|meri|my|all)?\s*(?:saare|sab|all)?\s*(active|paused|disabled)?\s*automations?\s+(?:dikhao|batao|list\s+k(?:a)?ro|show\s+k(?:a)?ro)[.!?]?$/i.test(
+      text,
     )
   ) {
     const statusMatch = text.match(/\b(active|paused|disabled)\b/i);
@@ -1511,6 +1533,29 @@ export function parseAutomationManagementCommand(
         ? { statusFilter: statusMatch[1].toLowerCase() as "active" | "paused" | "disabled" }
         : {}),
     };
+  }
+
+  // Hinglish pause / resume / delete
+  const hinglishPause = text.match(
+    /^(.+?)\s+(?:automation|monitor|reminder|schedule)\s+(?:ko\s+)?(?:pause|band|stop)\s+k(?:a)?ro[.!?]?$/i,
+  );
+  if (hinglishPause) {
+    const query = cleanTargetQuery(hinglishPause[1]);
+    if (query.length >= 2) return { type: "pause", query };
+  }
+  const hinglishResume = text.match(
+    /^(.+?)\s+(?:automation|monitor|reminder|schedule)\s+(?:ko\s+)?(?:resume|chalu|start|enable)\s+k(?:a)?ro[.!?]?$/i,
+  );
+  if (hinglishResume) {
+    const query = cleanTargetQuery(hinglishResume[1]);
+    if (query.length >= 2) return { type: "resume", query };
+  }
+  const hinglishDelete = text.match(
+    /^(.+?)\s+(?:automation|monitor|reminder|schedule)\s+(?:ko\s+)?(?:delete|hatao|remove)\s+k(?:a)?ro[.!?]?$/i,
+  );
+  if (hinglishDelete) {
+    const query = cleanTargetQuery(hinglishDelete[1]);
+    if (query.length >= 2) return { type: "delete", query };
   }
 
   // Pause
