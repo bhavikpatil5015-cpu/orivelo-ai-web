@@ -42,7 +42,7 @@ test("Phase 02: unified multilingual system prompt preserves preferredLanguage f
     tools: { tavilyConfigured: true, browserEnabled: false },
   });
   assert.match(sys, /Respond naturally in the user's language, script and conversational style/);
-  assert.match(sys, /Preferred language setting: Marathi/i);
+  assert.match(sys, /Preferred language setting: "Marathi"/i);
   assert.match(sys, /readable Unicode math/i);
 });
 
