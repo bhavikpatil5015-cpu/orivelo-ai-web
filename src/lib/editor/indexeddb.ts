@@ -6,18 +6,21 @@
  * when IndexedDB is unavailable.
  */
 
-import type { EditorFileEntry, EditorProject } from "./types.ts";
+import type { EditorCheckpoint, EditorFileEntry, EditorProject } from "./types.ts";
 
 const DB_NAME = "orivelo-editor-v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PROJECTS = "projects";
 const STORE_FILES = "files";
+const STORE_CHECKPOINTS = "checkpoints";
 
 type StoredProject = EditorProject & { _key: string };
 type StoredFile = EditorFileEntry & { _key: string; userId: string };
+type StoredCheckpoint = EditorCheckpoint & { _key: string };
 
 const memoryProjects = new Map<string, StoredProject>();
 const memoryFiles = new Map<string, StoredFile>();
+const memoryCheckpoints = new Map<string, StoredCheckpoint>();
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -36,6 +39,10 @@ function openDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_FILES)) {
           const fs = db.createObjectStore(STORE_FILES, { keyPath: "_key" });
           fs.createIndex("by_user_project", ["userId", "projectId"], { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_CHECKPOINTS)) {
+          const cs = db.createObjectStore(STORE_CHECKPOINTS, { keyPath: "_key" });
+          cs.createIndex("by_user_project", ["userId", "projectId"], { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -277,6 +284,89 @@ export async function idbClearProjectFiles(
       req.onsuccess = () => {
         for (const key of req.result ?? []) store.delete(key);
       };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function checkpointKey(userId: string, projectId: string, checkpointId: string): string {
+  return `${userId}::${projectId}::${checkpointId}`;
+}
+
+function stripCheckpointMeta(record: StoredCheckpoint): EditorCheckpoint {
+  const copy: Partial<StoredCheckpoint> = { ...record };
+  delete copy._key;
+  return copy as EditorCheckpoint;
+}
+
+export async function idbListCheckpoints(
+  userId: string,
+  projectId: string,
+): Promise<EditorCheckpoint[]> {
+  const db = await openDb();
+  if (!db) {
+    return Array.from(memoryCheckpoints.values())
+      .filter((c) => c.userId === userId && c.projectId === projectId)
+      .map(stripCheckpointMeta)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_CHECKPOINTS, "readonly");
+      const idx = tx.objectStore(STORE_CHECKPOINTS).index("by_user_project");
+      const req = idx.getAll([userId, projectId]);
+      req.onsuccess = () => {
+        const list = ((req.result ?? []) as StoredCheckpoint[]).map(stripCheckpointMeta);
+        list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        resolve(list);
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+export async function idbPutCheckpoint(checkpoint: EditorCheckpoint): Promise<void> {
+  const record: StoredCheckpoint = {
+    ...checkpoint,
+    _key: checkpointKey(checkpoint.userId, checkpoint.projectId, checkpoint.id),
+  };
+  const db = await openDb();
+  if (!db) {
+    memoryCheckpoints.set(record._key, record);
+    return;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
+      tx.objectStore(STORE_CHECKPOINTS).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function idbDeleteCheckpoint(
+  userId: string,
+  projectId: string,
+  checkpointId: string,
+): Promise<void> {
+  const ck = checkpointKey(userId, projectId, checkpointId);
+  const db = await openDb();
+  if (!db) {
+    memoryCheckpoints.delete(ck);
+    return;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
+      tx.objectStore(STORE_CHECKPOINTS).delete(ck);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {

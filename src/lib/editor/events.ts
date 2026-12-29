@@ -88,6 +88,57 @@ const saveFileEventSchema = z.object({
   status: z.enum(["suggested", "verified", "failed"]).optional(),
 });
 
+const renameFileEventSchema = z.object({
+  type: z.literal("rename_file"),
+  projectId: z.string().uuid().optional(),
+  oldPath: safePathSchema,
+  newPath: safePathSchema,
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const deleteFileEventSchema = z.object({
+  type: z.literal("delete_file"),
+  projectId: z.string().uuid().optional(),
+  path: safePathSchema,
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const searchReplaceHunkSchema = z.object({
+  search: z.string().min(1).max(65_536),
+  replace: z.string().max(65_536),
+});
+
+const fileDiffHunkSchema = z.object({
+  oldStart: z.int().min(1).max(1_000_000),
+  oldLines: z.int().min(0).max(100_000),
+  newStart: z.int().min(1).max(1_000_000),
+  newLines: z.int().min(0).max(100_000),
+  lines: z.array(z.string().max(4096)).min(1).max(2000),
+});
+
+const proposalChangeSchema = z.object({
+  path: safePathSchema,
+  operation: z.enum(["create", "modify", "delete", "rename"]),
+  targetPath: safePathSchema.optional(),
+  hunks: z.array(z.union([searchReplaceHunkSchema, fileDiffHunkSchema])).max(50).optional(),
+  content: z.string().max(524_288).optional(),
+  proposedContent: z.string().max(524_288).optional(),
+  expectedRevision: z.int().min(1).optional(),
+  reason: z.string().max(240).optional(),
+});
+
+const proposeEditsEventSchema = z.object({
+  type: z.literal("propose_edits"),
+  proposalId: z.string().min(1).max(120).optional(),
+  projectId: z.string().uuid().optional(),
+  checkpointId: z.string().min(1).max(120).optional(),
+  summary: z.string().max(400).optional(),
+  changes: z.array(proposalChangeSchema).min(1).max(25),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
 const navigatePanelEventSchema = z.object({
   type: z.literal("navigate_panel"),
   panel: z.enum(["editor", "files", "fullscreen", "chat"]),
@@ -104,6 +155,9 @@ export const editorEventSchema = z.discriminatedUnion("type", [
   readFileEventSchema,
   editFileEventSchema,
   saveFileEventSchema,
+  renameFileEventSchema,
+  deleteFileEventSchema,
+  proposeEditsEventSchema,
   navigatePanelEventSchema,
 ]);
 
@@ -114,7 +168,7 @@ export type EditorEvent = z.infer<typeof editorEventSchema>;
  * Returns null if malformed or violating schema/path rules.
  */
 export function parseEditorEvent(rawJson: string): EditorEvent | null {
-  if (!rawJson || rawJson.length > 532_480) return null;
+  if (!rawJson || rawJson.length > 1_048_576) return null;
   try {
     const parsed: unknown = JSON.parse(rawJson);
     const checked = editorEventSchema.safeParse(parsed);

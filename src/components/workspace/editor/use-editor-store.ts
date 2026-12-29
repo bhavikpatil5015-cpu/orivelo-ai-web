@@ -12,10 +12,13 @@ import {
 } from "@/lib/editor/paths";
 import {
   idbClearProjectFiles,
+  idbDeleteCheckpoint,
   idbDeleteFile,
   idbDeleteProject,
+  idbListCheckpoints,
   idbListFiles,
   idbListProjects,
+  idbPutCheckpoint,
   idbPutFile,
   idbPutFiles,
   idbPutProject,
@@ -23,10 +26,16 @@ import {
 import { buildTemplateFiles, type ProjectTemplateId } from "@/lib/editor/templates";
 import { exportProjectToZip, importProjectFromZip } from "@/lib/editor/zip";
 import { ProjectCodeGraph } from "@/lib/editor/codegraph";
+import { prepareMultiFileProposal } from "@/lib/editor/patch-engine";
 import type {
+  EditorCheckpoint,
+  EditorCheckpointEntry,
   EditorFileEntry,
   EditorFileRevision,
   EditorProject,
+  MultiFileApplyProgress,
+  MultiFileEditProposal,
+  ProposalChangeInput,
 } from "@/lib/editor/types";
 import { makeId } from "@/lib/workspace";
 
@@ -63,6 +72,8 @@ export function useEditorStore(
   const [cloudNotice, setCloudNotice] = useState<string>("");
   const [revisions, setRevisions] = useState<EditorFileRevision[]>([]);
   const [loadingRevisions, setLoadingRevisions] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<EditorCheckpoint[]>([]);
+  const [applyProgress, setApplyProgress] = useState<MultiFileApplyProgress | null>(null);
   const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const draftTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const dirtyCacheRef = useRef<Map<string, EditorFileEntry>>(new Map());
@@ -305,12 +316,18 @@ export function useEditorStore(
     const timer = setTimeout(() => {
       if (!activeProjectId) {
         setFiles([]);
+        setCheckpoints([]);
         return;
       }
       void loadProjectFiles(activeProjectId);
+      void idbListCheckpoints(userId, activeProjectId).then((cps) => {
+        if (activeProjectIdRef.current === activeProjectId) {
+          setCheckpoints(cps);
+        }
+      });
     }, 0);
     return () => clearTimeout(timer);
-  }, [activeProjectId, loadProjectFiles]);
+  }, [activeProjectId, loadProjectFiles, userId]);
 
   const ensureFileLoaded = useCallback(
     async (projectId: string, path: string): Promise<EditorFileEntry | null> => {
@@ -1348,6 +1365,382 @@ export function useEditorStore(
     [],
   );
 
+  const prepareProposal = useCallback(
+    async (
+      projectId: string,
+      input: {
+        proposalId?: string;
+        proposalProjectId?: string;
+        summary: string;
+        changes: ReadonlyArray<ProposalChangeInput>;
+      },
+    ): Promise<MultiFileEditProposal> => {
+      // Ensure any existing target files are loaded from cloud before diffing/patching
+      for (const ch of input.changes) {
+        const existing = filesRef.current.find(
+          (f) => f.projectId === projectId && f.path === ch.path,
+        );
+        if (existing && existing.kind === "file" && !existing.loaded) {
+          await ensureFileLoaded(projectId, ch.path);
+        }
+      }
+      const proj = projectsRef.current.find((p) => p.id === projectId);
+      return prepareMultiFileProposal({
+        proposalId: input.proposalId ?? makeId(),
+        projectId,
+        proposalProjectId: input.proposalProjectId,
+        projectRevision: proj?.revision ?? 1,
+        summary: input.summary,
+        changes: input.changes,
+        files: filesRef.current,
+        codeGraph: codeGraphRef.current,
+      });
+    },
+    [ensureFileLoaded],
+  );
+
+  const restoreCheckpointEntries = useCallback(
+    async (
+      projectId: string,
+      entries: ReadonlyArray<EditorCheckpointEntry>,
+    ): Promise<{
+      ok: boolean;
+      restoredPaths: string[];
+      deletedPaths: string[];
+      renamedPaths: Array<{ oldPath: string; newPath: string }>;
+      error?: string;
+    }> => {
+      const restoredPaths: string[] = [];
+      const deletedPaths: string[] = [];
+      const renamedPaths: Array<{ oldPath: string; newPath: string }> = [];
+      try {
+        for (const entry of [...entries].reverse()) {
+          if (entry.renamedFrom) {
+            const currentAtTarget = filesRef.current.find(
+              (f) => f.projectId === projectId && f.path === entry.path,
+            );
+            if (currentAtTarget) {
+              const moved = await renamePath(projectId, entry.path, entry.renamedFrom);
+              if (moved) {
+                renamedPaths.push({ oldPath: entry.path, newPath: moved });
+              }
+            }
+            continue;
+          }
+          if (!entry.existed) {
+            const created = filesRef.current.find(
+              (f) => f.projectId === projectId && f.path === entry.path,
+            );
+            if (created) {
+              await deletePath(projectId, entry.path);
+              deletedPaths.push(entry.path);
+            }
+            continue;
+          }
+          const existing = filesRef.current.find(
+            (f) => f.projectId === projectId && f.path === entry.path,
+          );
+          if (!existing) {
+            const recreated = await createEntry(
+              projectId,
+              entry.path,
+              entry.kind,
+              entry.content,
+            );
+            if (recreated) {
+              await persistFileNow(projectId, entry.path);
+              restoredPaths.push(entry.path);
+            }
+          } else if (existing.kind === "file") {
+            updateFileContent(projectId, entry.path, entry.content);
+            await persistFileNow(projectId, entry.path);
+            restoredPaths.push(entry.path);
+          }
+        }
+        await codeGraphRef.current.indexProject(
+          projectId,
+          filesRef.current.filter((f) => f.projectId === projectId),
+        );
+        return { ok: true, restoredPaths, deletedPaths, renamedPaths };
+      } catch (err) {
+        return {
+          ok: false,
+          restoredPaths,
+          deletedPaths,
+          renamedPaths,
+          error: err instanceof Error ? err.message : "Rollback failed.",
+        };
+      }
+    },
+    [createEntry, deletePath, persistFileNow, renamePath, updateFileContent],
+  );
+
+  const applyMultiFileProposal = useCallback(
+    async (
+      projectId: string,
+      proposal: MultiFileEditProposal,
+      options?: {
+        selectedPaths?: ReadonlyArray<string>;
+        overwriteConflicts?: boolean;
+        signal?: AbortSignal;
+      },
+    ): Promise<{
+      ok: boolean;
+      checkpointId?: string;
+      appliedPaths: string[];
+      renamedPaths: Array<{ oldPath: string; newPath: string }>;
+      deletedPaths: string[];
+      cancelled?: boolean;
+      error?: string;
+    }> => {
+      if (proposal.projectId !== projectId) {
+        return {
+          ok: false,
+          appliedPaths: [],
+          renamedPaths: [],
+          deletedPaths: [],
+          error: "Cross-project modification blocked.",
+        };
+      }
+      const selectedSet = options?.selectedPaths
+        ? new Set(options.selectedPaths)
+        : null;
+      const preparedList = (proposal.prepared ?? []).filter((p) =>
+        selectedSet ? selectedSet.has(p.path) : p.selected,
+      );
+      if (preparedList.length === 0) {
+        return {
+          ok: false,
+          appliedPaths: [],
+          renamedPaths: [],
+          deletedPaths: [],
+          error: "No valid changes selected to apply.",
+        };
+      }
+
+      const blocking = preparedList.find(
+        (p) =>
+          Boolean(p.error) ||
+          (!options?.overwriteConflicts && (p.dirtyConflict || p.revisionConflict)),
+      );
+      if (blocking) {
+        return {
+          ok: false,
+          appliedPaths: [],
+          renamedPaths: [],
+          deletedPaths: [],
+          error:
+            blocking.error ??
+            `Conflict on ${blocking.path}: preserve or overwrite unsaved/concurrent edits first.`,
+        };
+      }
+
+      const checkpointEntries: EditorCheckpointEntry[] = [];
+      const appliedPaths: string[] = [];
+      const renamedPaths: Array<{ oldPath: string; newPath: string }> = [];
+      const deletedPaths: string[] = [];
+
+      const setProgress = (next: MultiFileApplyProgress) => {
+        setApplyProgress(next);
+      };
+
+      setProgress({
+        proposalId: proposal.id,
+        status: "applying",
+        total: preparedList.length,
+        completed: 0,
+        currentPath: preparedList[0]?.path,
+      });
+
+      try {
+        for (let i = 0; i < preparedList.length; i++) {
+          const item = preparedList[i]!;
+          if (options?.signal?.aborted) {
+            throw new Error("CANCELLED");
+          }
+          setProgress({
+            proposalId: proposal.id,
+            status: "applying",
+            total: preparedList.length,
+            completed: i,
+            currentPath: item.path,
+          });
+
+          const existing = filesRef.current.find(
+            (f) => f.projectId === projectId && f.path === item.path,
+          );
+
+          if (item.operation === "create") {
+            checkpointEntries.push({
+              path: item.path,
+              existed: false,
+              kind: "file",
+              language: item.language,
+              content: "",
+              revision: 0,
+            });
+            const created = await createEntry(
+              projectId,
+              item.path,
+              "file",
+              item.proposedContent,
+            );
+            if (!created) throw new Error(`Failed to create ${item.path}`);
+            const saved = await persistFileNow(projectId, item.path);
+            if (!saved.ok && !projectsRef.current.find((p) => p.id === projectId)?.localOnly) {
+              throw new Error(saved.error ?? `Failed to save ${item.path}`);
+            }
+            appliedPaths.push(item.path);
+          } else if (item.operation === "modify") {
+            if (!existing) throw new Error(`Missing file ${item.path}`);
+            checkpointEntries.push({
+              path: item.path,
+              existed: true,
+              kind: existing.kind,
+              language: existing.language,
+              content: existing.content,
+              revision: existing.revision,
+            });
+            updateFileContent(projectId, item.path, item.proposedContent);
+            const saved = await persistFileNow(projectId, item.path);
+            if (!saved.ok && !projectsRef.current.find((p) => p.id === projectId)?.localOnly) {
+              throw new Error(saved.error ?? `Failed to save ${item.path}`);
+            }
+            appliedPaths.push(item.path);
+          } else if (item.operation === "rename") {
+            if (!existing || !item.targetPath) {
+              throw new Error(`Cannot rename ${item.path}`);
+            }
+            checkpointEntries.push({
+              path: item.targetPath,
+              existed: true,
+              kind: existing.kind,
+              language: existing.language,
+              content: existing.content,
+              revision: existing.revision,
+              renamedFrom: item.path,
+            });
+            const moved = await renamePath(projectId, item.path, item.targetPath);
+            if (!moved) throw new Error(`Failed to rename ${item.path} to ${item.targetPath}`);
+            renamedPaths.push({ oldPath: item.path, newPath: moved });
+          } else if (item.operation === "delete") {
+            if (!existing) throw new Error(`Missing file ${item.path}`);
+            checkpointEntries.push({
+              path: item.path,
+              existed: true,
+              kind: existing.kind,
+              language: existing.language,
+              content: existing.content,
+              revision: existing.revision,
+            });
+            await deletePath(projectId, item.path);
+            deletedPaths.push(item.path);
+          }
+        }
+
+        const checkpoint: EditorCheckpoint = {
+          id: makeId(),
+          projectId,
+          userId,
+          summary: proposal.summary || `Updated ${preparedList.length} file(s)`,
+          proposalId: proposal.id,
+          entries: checkpointEntries,
+          createdAt: new Date().toISOString(),
+        };
+        await idbPutCheckpoint(checkpoint);
+        setCheckpoints((prev) => [checkpoint, ...prev].slice(0, 20));
+        await codeGraphRef.current.indexProject(
+          projectId,
+          filesRef.current.filter((f) => f.projectId === projectId),
+        );
+        setProgress({
+          proposalId: proposal.id,
+          status: "completed",
+          total: preparedList.length,
+          completed: preparedList.length,
+        });
+        onFlash?.(`Applied ${preparedList.length} change(s) atomically.`);
+        return {
+          ok: true,
+          checkpointId: checkpoint.id,
+          appliedPaths,
+          renamedPaths,
+          deletedPaths,
+        };
+      } catch (err) {
+        const isCancelled = err instanceof Error && err.message === "CANCELLED";
+        setProgress({
+          proposalId: proposal.id,
+          status: "rolling_back",
+          total: preparedList.length,
+          completed: appliedPaths.length + renamedPaths.length + deletedPaths.length,
+          error: isCancelled ? "Cancelled by user — rolling back..." : "Error occurred — rolling back...",
+        });
+        await restoreCheckpointEntries(projectId, checkpointEntries);
+        setProgress({
+          proposalId: proposal.id,
+          status: isCancelled ? "cancelled" : "failed",
+          total: preparedList.length,
+          completed: 0,
+          error: isCancelled
+            ? "Edit batch cancelled and rolled back cleanly."
+            : err instanceof Error
+              ? err.message
+              : "Failed to apply multi-file edit.",
+        });
+        return {
+          ok: false,
+          appliedPaths: [],
+          renamedPaths: [],
+          deletedPaths: [],
+          cancelled: isCancelled,
+          error: isCancelled
+            ? "Cancelled and rolled back."
+            : err instanceof Error
+              ? err.message
+              : "Multi-file edit failed and was rolled back.",
+        };
+      }
+    },
+    [
+      createEntry,
+      deletePath,
+      onFlash,
+      persistFileNow,
+      renamePath,
+      restoreCheckpointEntries,
+      updateFileContent,
+      userId,
+    ],
+  );
+
+  const rollbackCheckpoint = useCallback(
+    async (projectId: string, checkpointId: string) => {
+      const cp = checkpoints.find(
+        (c) => c.id === checkpointId && c.projectId === projectId,
+      );
+      if (!cp) {
+        return {
+          ok: false,
+          restoredPaths: [],
+          deletedPaths: [],
+          renamedPaths: [],
+          error: "Checkpoint not found.",
+        };
+      }
+      const res = await restoreCheckpointEntries(projectId, cp.entries);
+      if (res.ok) {
+        await idbDeleteCheckpoint(userId, projectId, checkpointId);
+        setCheckpoints((prev) => prev.filter((c) => c.id !== checkpointId));
+        onFlash?.(`Rolled back checkpoint: ${cp.summary}`);
+      } else {
+        onFlash?.(res.error ?? "Rollback failed.");
+      }
+      return res;
+    },
+    [checkpoints, onFlash, restoreCheckpointEntries, userId],
+  );
+
   return {
     projects,
     files,
@@ -1358,10 +1751,15 @@ export function useEditorStore(
     hasDirtyFiles,
     revisions,
     loadingRevisions,
+    checkpoints,
+    applyProgress,
     loadProjects,
     syncLocalProjectToCloud,
     ensureFileLoaded,
     retrieveProjectIntelligence,
+    prepareProposal,
+    applyMultiFileProposal,
+    rollbackCheckpoint,
     updateFileContent,
     persistFileNow,
     flushAllDirty,

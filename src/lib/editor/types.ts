@@ -173,19 +173,84 @@ export interface FileDiffHunk {
   lines: ReadonlyArray<string>;
 }
 
+export interface SearchReplaceHunk {
+  search: string;
+  replace: string;
+}
+
+export interface ProposalChangeInput {
+  path: string;
+  operation: "create" | "modify" | "delete" | "rename";
+  targetPath?: string;
+  hunks?: ReadonlyArray<FileDiffHunk | SearchReplaceHunk>;
+  proposedContent?: string;
+  expectedRevision?: number;
+  reason?: string;
+}
+
+export interface MultiFileConflict {
+  path: string;
+  kind: "unsaved_local_changes" | "revision_mismatch" | "missing_file" | "already_exists" | "patch_mismatch" | "sensitive_file" | "invalid_path";
+  message: string;
+}
+
+export interface PreparedFileChange {
+  path: string;
+  operation: "create" | "modify" | "delete" | "rename";
+  targetPath?: string;
+  language: EditorLanguage;
+  originalContent: string;
+  proposedContent: string;
+  hunks: ReadonlyArray<FileDiffHunk>;
+  additions: number;
+  deletions: number;
+  baseRevision: number | null;
+  dirtyConflict: boolean;
+  revisionConflict: boolean;
+  error?: string;
+  reason?: string;
+  impactedBy?: ReadonlyArray<string>;
+  selected: boolean;
+}
+
 export interface MultiFileEditProposal {
   id: string;
   projectId: string;
   baseProjectRevision: number;
   summary: string;
-  changes: ReadonlyArray<{
-    path: string;
-    operation: "create" | "modify" | "delete" | "rename";
-    targetPath?: string;
-    hunks?: ReadonlyArray<FileDiffHunk>;
-    proposedContent?: string;
-  }>;
+  changes: ReadonlyArray<ProposalChangeInput>;
+  prepared?: ReadonlyArray<PreparedFileChange>;
+  conflicts?: ReadonlyArray<MultiFileConflict>;
   createdAt: number;
+}
+
+export interface MultiFileApplyProgress {
+  proposalId: string;
+  status: "idle" | "validating" | "applying" | "rolling_back" | "completed" | "cancelled" | "failed";
+  total: number;
+  completed: number;
+  currentPath?: string;
+  error?: string;
+}
+
+export interface EditorCheckpointEntry {
+  path: string;
+  existed: boolean;
+  kind: EditorEntryKind;
+  language: EditorLanguage;
+  content: string;
+  revision: number;
+  renamedFrom?: string;
+}
+
+export interface EditorCheckpoint {
+  id: string;
+  projectId: string;
+  userId: string;
+  summary: string;
+  proposalId?: string;
+  entries: ReadonlyArray<EditorCheckpointEntry>;
+  createdAt: string;
 }
 
 export interface ProjectIntelligenceHook {

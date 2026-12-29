@@ -578,6 +578,11 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
     }
   }
 
+  getImporters(projectId: string, path: string): string[] {
+    const reverse = this.getProjectReverse(projectId);
+    return Array.from(reverse.get(path) ?? []);
+  }
+
   analyzeDiagnostics(projectId: string): CodeGraphDiagnostic[] {
     const nodes = this.getProjectNodes(projectId);
     const diagnostics: CodeGraphDiagnostic[] = [];

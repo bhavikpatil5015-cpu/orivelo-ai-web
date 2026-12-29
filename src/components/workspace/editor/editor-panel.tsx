@@ -26,17 +26,21 @@ import {
 import { PROJECT_TEMPLATES, type ProjectTemplateId } from "@/lib/editor/templates";
 import { baseName, languageDisplayLabel } from "@/lib/editor/paths";
 import type {
+  EditorCheckpoint,
   EditorFileEntry,
   EditorFileRef,
   EditorFileRevision,
   EditorProject,
   EditorScrollPosition,
   EditorSelectionRef,
+  MultiFileApplyProgress,
+  MultiFileEditProposal,
   WorkspaceLayoutMode,
   WorkspacePanelState,
 } from "@/lib/editor/types";
 import type { EditorSyncMode } from "./use-editor-store";
 import { CodeEditor, type CodeEditorHandle, type CursorStatus } from "./code-editor";
+import { DiffReviewPanel } from "./diff-review-panel";
 import { FileExplorer } from "./file-explorer";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 
@@ -91,6 +95,13 @@ export interface EditorPanelProps {
   onAttachSelectionToChat: (sel: EditorSelectionRef) => void;
   onScrollSave: (path: string, pos: EditorScrollPosition) => void;
   editorHandleRef?: React.MutableRefObject<CodeEditorHandle | null>;
+  pendingProposal?: MultiFileEditProposal | null;
+  applyProgress?: MultiFileApplyProgress | null;
+  checkpoints?: ReadonlyArray<EditorCheckpoint>;
+  onAcceptProposal?: (selectedPaths: string[], overwriteConflicts: boolean) => void;
+  onRejectProposal?: () => void;
+  onCancelApply?: () => void;
+  onRollbackCheckpoint?: (checkpointId: string) => void;
 }
 
 export function EditorPanel({
@@ -138,6 +149,13 @@ export function EditorPanel({
   onAttachSelectionToChat,
   onScrollSave,
   editorHandleRef,
+  pendingProposal = null,
+  applyProgress = null,
+  checkpoints = [],
+  onAcceptProposal,
+  onRejectProposal,
+  onCancelApply,
+  onRollbackCheckpoint,
 }: EditorPanelProps) {
   const localHandleRef = useRef<CodeEditorHandle | null>(null);
   const handleRef = editorHandleRef ?? localHandleRef;
@@ -153,6 +171,7 @@ export function EditorPanel({
   const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
   const [confirmCloseDirtyTab, setConfirmCloseDirtyTab] = useState<string | null>(null);
   const [historyOpenKey, setHistoryOpenKey] = useState<string | null>(null);
+  const [showCheckpoints, setShowCheckpoints] = useState(false);
   const [cursor, setCursor] = useState<CursorStatus>({
     line: 1,
     column: 1,
@@ -381,6 +400,16 @@ export function EditorPanel({
                 onClick={() => zipInputRef.current?.click()}
               >
                 <Upload size={14} />
+              </button>
+              <button
+                type="button"
+                className={`iconbtn ed-top-btn ${showCheckpoints ? "is-active" : ""}`}
+                title={`Project checkpoints (${checkpoints.length})`}
+                aria-label="Project checkpoints"
+                aria-pressed={showCheckpoints}
+                onClick={() => setShowCheckpoints((v) => !v)}
+              >
+                <History size={14} />
               </button>
               <button
                 type="button"
@@ -693,6 +722,20 @@ export function EditorPanel({
         </div>
       ) : (
         <div className="ed-body">
+          <DiffReviewPanel
+            proposal={pendingProposal}
+            progress={applyProgress}
+            checkpoints={checkpoints}
+            showCheckpoints={showCheckpoints}
+            onCloseCheckpoints={() => setShowCheckpoints(false)}
+            onAcceptProposal={(paths, overwrite) =>
+              onAcceptProposal?.(paths, overwrite)
+            }
+            onRejectProposal={() => onRejectProposal?.()}
+            onCancelApply={() => onCancelApply?.()}
+            onRollbackCheckpoint={(id) => onRollbackCheckpoint?.(id)}
+            onOpenFile={onSelectFile}
+          />
           {/* Collapsible overlay explorer inside the editor */}
           {showExplorerDrawer && (
             <div className="ed-explorer-drawer" role="region" aria-label="File explorer">

@@ -63,6 +63,15 @@ export const editorToolCallSchema = z.discriminatedUnion("tool", [
     tool: z.literal("save_file"),
     path: safePathSchema.optional(),
   }),
+  z.object({
+    tool: z.literal("rename_file"),
+    oldPath: safePathSchema,
+    newPath: safePathSchema,
+  }),
+  z.object({
+    tool: z.literal("delete_file"),
+    path: safePathSchema,
+  }),
 ]);
 
 export type EditorToolCall = z.infer<typeof editorToolCallSchema>;
@@ -267,6 +276,34 @@ export function parseEditorCommand(prompt: string): EditorToolCall | null {
       });
       if (parsed.success) return parsed.data;
     }
+  }
+
+  // 9. Rename / move file
+  const renameFileMatch = firstLine.match(
+    /^(?:please\s+)?(?:rename|move)\s+(?:the\s+)?(?:file\s+|folder\s+)?["'`]?([a-zA-Z0-9_./-]+)["'`]?\s+(?:to|as|into)\s+["'`]?([a-zA-Z0-9_./-]+)["'`]?[.!]*$/i,
+  );
+  if (renameFileMatch) {
+    const oldPath = (renameFileMatch[1] ?? "").replace(/[.,;!?]+$/g, "");
+    const newPath = (renameFileMatch[2] ?? "").replace(/[.,;!?]+$/g, "");
+    const parsed = editorToolCallSchema.safeParse({
+      tool: "rename_file",
+      oldPath,
+      newPath,
+    });
+    if (parsed.success) return parsed.data;
+  }
+
+  // 10. Delete / remove file (routed to proposal confirmation)
+  const deleteFileMatch = firstLine.match(
+    /^(?:please\s+)?(?:delete|remove|rm)\s+(?:the\s+)?(?:file\s+)?["'`]?([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)["'`]?[.!]*$/i,
+  );
+  if (deleteFileMatch) {
+    const p = (deleteFileMatch[1] ?? "").replace(/[.,;!?]+$/g, "");
+    const parsed = editorToolCallSchema.safeParse({
+      tool: "delete_file",
+      path: p,
+    });
+    if (parsed.success) return parsed.data;
   }
 
   return null;

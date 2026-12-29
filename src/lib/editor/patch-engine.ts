@@ -1,0 +1,599 @@
+/**
+ * Orivelo AI — Phase 7.3 Multi-File Patch, Diff & Impact Engine
+ *
+ * Pure, model-independent, zero-dependency engine:
+ * - Computes line-level unified diff hunks (`FileDiffHunk[]`)
+ * - Applies targeted search/replace hunks or line-anchored unified diff hunks
+ * - Validates all paths & blocks sensitive files / traversal / cross-project edits
+ * - Detects unsaved local user changes (`dirty`) and concurrent revision conflicts
+ * - Uses CodeGraph to surface reverse-dependency impact (`importedBy`)
+ */
+
+import { detectLanguageFromPath, EDITOR_LIMITS, utf8ByteLength, validateEditorPath } from "./paths.ts";
+import type { ProjectCodeGraph } from "./codegraph.ts";
+import type {
+  EditorFileEntry,
+  FileDiffHunk,
+  MultiFileConflict,
+  MultiFileEditProposal,
+  PreparedFileChange,
+  ProposalChangeInput,
+  SearchReplaceHunk,
+} from "./types.ts";
+
+const SENSITIVE_FILE_RE =
+  /(?:^|\/)(?:\.env(?:\..+)?|.*\.(?:pem|key|p12|pfx)|.*credentials.*\.json|secrets?\..*)$/i;
+
+export function isSensitiveFilePath(path: string): boolean {
+  return SENSITIVE_FILE_RE.test(path.trim());
+}
+
+function normalizeNewlines(text: string): string {
+  return text.replace(/\r\n/g, "\n");
+}
+
+function isSearchReplaceHunk(h: FileDiffHunk | SearchReplaceHunk): h is SearchReplaceHunk {
+  return "search" in h && typeof h.search === "string" && typeof h.replace === "string";
+}
+
+type DiffOp = { type: "equal" | "del" | "add"; line: string };
+
+/**
+ * Computes a line-level diff using LCS (with a fast prefix/suffix trim and
+ * bounded DP table so large files remain fast and memory-safe).
+ */
+export function computeLineDiff(
+  oldText: string,
+  newText: string,
+  contextLines = 3,
+): { hunks: FileDiffHunk[]; additions: number; deletions: number } {
+  const oldNorm = normalizeNewlines(oldText);
+  const newNorm = normalizeNewlines(newText);
+  if (oldNorm === newNorm) {
+    return { hunks: [], additions: 0, deletions: 0 };
+  }
+
+  const a = oldNorm === "" ? [] : oldNorm.split("\n");
+  const b = newNorm === "" ? [] : newNorm.split("\n");
+
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+
+  const ops: DiffOp[] = [];
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ type: "equal", line: a[i]! });
+  }
+
+  // Bound DP matrix to ~400k cells to keep Worker/browser CPU fast
+  if (midA.length * midB.length <= 400_000) {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = new Int32Array((m + 1) * (n + 1));
+    const cols = n + 1;
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (midA[i] === midB[j]) {
+          dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+        } else {
+          const down = dp[(i + 1) * cols + j];
+          const right = dp[i * cols + (j + 1)];
+          dp[i * cols + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: "equal", line: midA[i]! });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+        ops.push({ type: "del", line: midA[i]! });
+        i++;
+      } else {
+        ops.push({ type: "add", line: midB[j]! });
+        j++;
+      }
+    }
+    while (i < m) ops.push({ type: "del", line: midA[i++]! });
+    while (j < n) ops.push({ type: "add", line: midB[j++]! });
+  } else {
+    for (const line of midA) ops.push({ type: "del", line });
+    for (const line of midB) ops.push({ type: "add", line });
+  }
+
+  for (let i = a.length - suffix; i < a.length; i++) {
+    ops.push({ type: "equal", line: a[i]! });
+  }
+
+  let additions = 0;
+  let deletions = 0;
+  const changeIndices: number[] = [];
+  ops.forEach((op, idx) => {
+    if (op.type === "add") {
+      additions++;
+      changeIndices.push(idx);
+    } else if (op.type === "del") {
+      deletions++;
+      changeIndices.push(idx);
+    }
+  });
+
+  if (changeIndices.length === 0) {
+    return { hunks: [], additions: 0, deletions: 0 };
+  }
+
+  // Group change indices into hunks with surrounding context
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (const idx of changeIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(ops.length - 1, idx + contextLines);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev.end + 1) {
+      prev.end = end;
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
+  // Precompute 1-based line numbers before each op
+  const oldLineAt = new Int32Array(ops.length + 1);
+  const newLineAt = new Int32Array(ops.length + 1);
+  let ol = 1;
+  let nl = 1;
+  for (let idx = 0; idx < ops.length; idx++) {
+    oldLineAt[idx] = ol;
+    newLineAt[idx] = nl;
+    const t = ops[idx]!.type;
+    if (t === "equal" || t === "del") ol++;
+    if (t === "equal" || t === "add") nl++;
+  }
+  oldLineAt[ops.length] = ol;
+  newLineAt[ops.length] = nl;
+
+  const hunks: FileDiffHunk[] = ranges.map(({ start, end }) => {
+    const lines: string[] = [];
+    let oldLines = 0;
+    let newLines = 0;
+    for (let k = start; k <= end; k++) {
+      const op = ops[k]!;
+      if (op.type === "equal") {
+        lines.push(` ${op.line}`);
+        oldLines++;
+        newLines++;
+      } else if (op.type === "del") {
+        lines.push(`-${op.line}`);
+        oldLines++;
+      } else {
+        lines.push(`+${op.line}`);
+        newLines++;
+      }
+    }
+    return {
+      oldStart: oldLineAt[start] ?? 1,
+      oldLines,
+      newStart: newLineAt[start] ?? 1,
+      newLines,
+      lines,
+    };
+  });
+
+  return { hunks, additions, deletions };
+}
+
+/**
+ * Applies search/replace or line-anchored unified diff hunks to `originalContent`.
+ * Fails deterministically if any hunk cannot be matched cleanly.
+ */
+export function applyPatchHunks(
+  originalContent: string,
+  hunks: ReadonlyArray<FileDiffHunk | SearchReplaceHunk>,
+): { ok: true; content: string } | { ok: false; reason: string } {
+  if (!hunks.length) {
+    return { ok: false, reason: "No patch hunks were provided." };
+  }
+
+  let working = normalizeNewlines(originalContent);
+
+  for (let idx = 0; idx < hunks.length; idx++) {
+    const hunk = hunks[idx]!;
+    if (isSearchReplaceHunk(hunk)) {
+      const search = normalizeNewlines(hunk.search);
+      const replace = normalizeNewlines(hunk.replace);
+      if (!search) {
+        return { ok: false, reason: `Hunk #${idx + 1} has an empty search block.` };
+      }
+      const firstIdx = working.indexOf(search);
+      if (firstIdx === -1) {
+        return {
+          ok: false,
+          reason: `Hunk #${idx + 1} search block did not match current file content.`,
+        };
+      }
+      const secondIdx = working.indexOf(search, firstIdx + search.length);
+      if (secondIdx !== -1) {
+        return {
+          ok: false,
+          reason: `Hunk #${idx + 1} matched multiple locations; provide more context.`,
+        };
+      }
+      working =
+        working.slice(0, firstIdx) +
+        replace +
+        working.slice(firstIdx + search.length);
+      continue;
+    }
+
+    // Unified diff hunk (line-anchored)
+    const lines = working === "" ? [] : working.split("\n");
+    const expectedOld: string[] = [];
+    const replacementNew: string[] = [];
+    for (const rawLine of hunk.lines) {
+      if (rawLine.startsWith(" ")) {
+        const txt = rawLine.slice(1);
+        expectedOld.push(txt);
+        replacementNew.push(txt);
+      } else if (rawLine.startsWith("-")) {
+        expectedOld.push(rawLine.slice(1));
+      } else if (rawLine.startsWith("+")) {
+        replacementNew.push(rawLine.slice(1));
+      }
+    }
+
+    const anchorIdx = Math.max(0, hunk.oldStart - 1);
+    const matchesAt = (pos: number): boolean => {
+      if (pos < 0 || pos + expectedOld.length > lines.length) return false;
+      for (let k = 0; k < expectedOld.length; k++) {
+        if (lines[pos + k] !== expectedOld[k]) return false;
+      }
+      return true;
+    };
+
+    let matchPos = -1;
+    if (matchesAt(anchorIdx)) {
+      matchPos = anchorIdx;
+    } else {
+      // Allow small line-shift tolerance (+/- 25 lines)
+      for (let delta = 1; delta <= 25; delta++) {
+        if (matchesAt(anchorIdx - delta)) {
+          matchPos = anchorIdx - delta;
+          break;
+        }
+        if (matchesAt(anchorIdx + delta)) {
+          matchPos = anchorIdx + delta;
+          break;
+        }
+      }
+    }
+
+    if (matchPos === -1) {
+      return {
+        ok: false,
+        reason: `Unified hunk #${idx + 1} at line ${hunk.oldStart} did not match current file content.`,
+      };
+    }
+
+    lines.splice(matchPos, expectedOld.length, ...replacementNew);
+    working = lines.join("\n");
+  }
+
+  return { ok: true, content: working };
+}
+
+export interface PrepareProposalInput {
+  proposalId: string;
+  projectId: string;
+  proposalProjectId?: string;
+  projectRevision: number;
+  summary: string;
+  changes: ReadonlyArray<ProposalChangeInput>;
+  files: ReadonlyArray<EditorFileEntry>;
+  codeGraph?: ProjectCodeGraph;
+}
+
+/**
+ * Validates, resolves patches, detects conflicts (dirty user edits & revision
+ * mismatches), computes line-level diffs, and runs CodeGraph impact analysis.
+ */
+export function prepareMultiFileProposal(
+  input: PrepareProposalInput,
+): MultiFileEditProposal {
+  const conflicts: MultiFileConflict[] = [];
+  const prepared: PreparedFileChange[] = [];
+  const seenPaths = new Set<string>();
+
+  if (input.proposalProjectId && input.proposalProjectId !== input.projectId) {
+    conflicts.push({
+      path: "*",
+      kind: "invalid_path",
+      message: "Cross-project modification blocked: proposal targets a different project.",
+    });
+    return {
+      id: input.proposalId,
+      projectId: input.projectId,
+      baseProjectRevision: input.projectRevision,
+      summary: input.summary,
+      changes: input.changes,
+      prepared: [],
+      conflicts,
+      createdAt: Date.now(),
+    };
+  }
+
+  const fileByPath = new Map<string, EditorFileEntry>();
+  for (const f of input.files) {
+    if (f.projectId === input.projectId) {
+      fileByPath.set(f.path, f);
+    }
+  }
+
+  for (const change of input.changes) {
+    const pathCheck = validateEditorPath(change.path);
+    if (!pathCheck.ok) {
+      conflicts.push({
+        path: change.path,
+        kind: "invalid_path",
+        message: pathCheck.reason,
+      });
+      continue;
+    }
+    const cleanPath = pathCheck.path;
+    if (seenPaths.has(cleanPath)) {
+      conflicts.push({
+        path: cleanPath,
+        kind: "invalid_path",
+        message: `Duplicate operation on "${cleanPath}" in the same proposal.`,
+      });
+      continue;
+    }
+    seenPaths.add(cleanPath);
+
+    if (isSensitiveFilePath(cleanPath)) {
+      conflicts.push({
+        path: cleanPath,
+        kind: "sensitive_file",
+        message: `Protected sensitive file "${cleanPath}" cannot be modified or deleted automatically.`,
+      });
+      continue;
+    }
+
+    const existing = fileByPath.get(cleanPath);
+    const language = existing?.language ?? detectLanguageFromPath(cleanPath);
+    const impactedBy = input.codeGraph?.getImporters(input.projectId, cleanPath) ?? [];
+
+    if (change.operation === "create") {
+      if (existing) {
+        conflicts.push({
+          path: cleanPath,
+          kind: "already_exists",
+          message: `Cannot create "${cleanPath}" because it already exists.`,
+        });
+      }
+      const proposedContent = change.proposedContent ?? "";
+      if (utf8ByteLength(proposedContent) > EDITOR_LIMITS.MAX_FILE_BYTES) {
+        conflicts.push({
+          path: cleanPath,
+          kind: "invalid_path",
+          message: `Proposed content for "${cleanPath}" exceeds 512 KiB limit.`,
+        });
+        continue;
+      }
+      const diff = computeLineDiff("", proposedContent);
+      prepared.push({
+        path: cleanPath,
+        operation: "create",
+        language,
+        originalContent: "",
+        proposedContent,
+        hunks: diff.hunks,
+        additions: diff.additions,
+        deletions: diff.deletions,
+        baseRevision: null,
+        dirtyConflict: Boolean(existing?.dirty),
+        revisionConflict: Boolean(existing),
+        error: existing ? "File already exists" : undefined,
+        reason: change.reason,
+        impactedBy,
+        selected: !existing,
+      });
+      continue;
+    }
+
+    if (!existing) {
+      conflicts.push({
+        path: cleanPath,
+        kind: "missing_file",
+        message: `Target file "${cleanPath}" was not found in the project.`,
+      });
+      prepared.push({
+        path: cleanPath,
+        operation: change.operation,
+        targetPath: change.targetPath,
+        language,
+        originalContent: "",
+        proposedContent: change.proposedContent ?? "",
+        hunks: [],
+        additions: 0,
+        deletions: 0,
+        baseRevision: null,
+        dirtyConflict: false,
+        revisionConflict: true,
+        error: "File not found",
+        reason: change.reason,
+        impactedBy,
+        selected: false,
+      });
+      continue;
+    }
+
+    const dirtyConflict = Boolean(existing.dirty);
+    if (dirtyConflict) {
+      conflicts.push({
+        path: cleanPath,
+        kind: "unsaved_local_changes",
+        message: `"${cleanPath}" has unsaved local edits in the editor.`,
+      });
+    }
+
+    const revisionConflict =
+      typeof change.expectedRevision === "number" &&
+      change.expectedRevision !== existing.revision;
+    if (revisionConflict) {
+      conflicts.push({
+        path: cleanPath,
+        kind: "revision_mismatch",
+        message: `"${cleanPath}" changed concurrently (expected rev ${change.expectedRevision}, current rev ${existing.revision}).`,
+      });
+    }
+
+    if (change.operation === "delete") {
+      const diff = computeLineDiff(existing.content, "");
+      prepared.push({
+        path: cleanPath,
+        operation: "delete",
+        language: existing.language,
+        originalContent: existing.content,
+        proposedContent: "",
+        hunks: diff.hunks,
+        additions: 0,
+        deletions: diff.deletions,
+        baseRevision: existing.revision,
+        dirtyConflict,
+        revisionConflict,
+        reason: change.reason,
+        impactedBy,
+        selected: !dirtyConflict && !revisionConflict,
+      });
+      continue;
+    }
+
+    if (change.operation === "rename") {
+      const targetCheck = validateEditorPath(change.targetPath ?? "");
+      if (!targetCheck.ok) {
+        conflicts.push({
+          path: cleanPath,
+          kind: "invalid_path",
+          message: `Invalid rename target for "${cleanPath}": ${targetCheck.reason}`,
+        });
+        continue;
+      }
+      if (isSensitiveFilePath(targetCheck.path)) {
+        conflicts.push({
+          path: cleanPath,
+          kind: "sensitive_file",
+          message: `Cannot rename into protected path "${targetCheck.path}".`,
+        });
+        continue;
+      }
+      const targetExists = fileByPath.has(targetCheck.path);
+      if (targetExists) {
+        conflicts.push({
+          path: targetCheck.path,
+          kind: "already_exists",
+          message: `Cannot rename "${cleanPath}" to "${targetCheck.path}": destination already exists.`,
+        });
+      }
+      prepared.push({
+        path: cleanPath,
+        operation: "rename",
+        targetPath: targetCheck.path,
+        language: existing.language,
+        originalContent: existing.content,
+        proposedContent: existing.content,
+        hunks: [],
+        additions: 0,
+        deletions: 0,
+        baseRevision: existing.revision,
+        dirtyConflict,
+        revisionConflict: revisionConflict || targetExists,
+        error: targetExists ? "Destination already exists" : undefined,
+        reason: change.reason,
+        impactedBy,
+        selected: !dirtyConflict && !revisionConflict && !targetExists,
+      });
+      continue;
+    }
+
+    // operation === "modify"
+    let nextContent = "";
+    let patchError: string | undefined;
+    if (change.hunks && change.hunks.length > 0) {
+      const applied = applyPatchHunks(existing.content, change.hunks);
+      if (!applied.ok) {
+        patchError = applied.reason;
+        conflicts.push({
+          path: cleanPath,
+          kind: "patch_mismatch",
+          message: `${cleanPath}: ${applied.reason}`,
+        });
+      } else {
+        nextContent = applied.content;
+      }
+    } else if (typeof change.proposedContent === "string") {
+      nextContent = change.proposedContent;
+    } else {
+      patchError = "No hunks or proposedContent provided.";
+      conflicts.push({
+        path: cleanPath,
+        kind: "patch_mismatch",
+        message: `${cleanPath}: ${patchError}`,
+      });
+    }
+
+    if (!patchError && utf8ByteLength(nextContent) > EDITOR_LIMITS.MAX_FILE_BYTES) {
+      patchError = "Proposed content exceeds 512 KiB limit.";
+      conflicts.push({
+        path: cleanPath,
+        kind: "invalid_path",
+        message: `${cleanPath}: ${patchError}`,
+      });
+    }
+
+    const diff = patchError
+      ? { hunks: [], additions: 0, deletions: 0 }
+      : computeLineDiff(existing.content, nextContent);
+
+    prepared.push({
+      path: cleanPath,
+      operation: "modify",
+      language: existing.language,
+      originalContent: existing.content,
+      proposedContent: patchError ? existing.content : nextContent,
+      hunks: diff.hunks,
+      additions: diff.additions,
+      deletions: diff.deletions,
+      baseRevision: existing.revision,
+      dirtyConflict,
+      revisionConflict,
+      error: patchError,
+      reason: change.reason,
+      impactedBy,
+      selected: !patchError && !dirtyConflict && !revisionConflict,
+    });
+  }
+
+  return {
+    id: input.proposalId,
+    projectId: input.projectId,
+    baseProjectRevision: input.projectRevision,
+    summary: input.summary,
+    changes: input.changes,
+    prepared,
+    conflicts,
+    createdAt: Date.now(),
+  };
+}

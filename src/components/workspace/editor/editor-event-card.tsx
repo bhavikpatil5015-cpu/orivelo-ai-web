@@ -8,9 +8,11 @@ import {
   FilePlus2,
   FolderOpen,
   FolderPlus,
+  GitCompare,
   ListTree,
   PanelRightOpen,
   Save,
+  Trash2,
   AlertCircle,
 } from "lucide-react";
 import { parseEditorEvent, type EditorEvent } from "@/lib/editor/events";
@@ -40,6 +42,10 @@ export const EditorEventCard = memo(function EditorEventCard({
     <ListTree size={14} aria-hidden="true" />
   ) : event.type === "create_file" ? (
     <FilePlus2 size={14} aria-hidden="true" />
+  ) : event.type === "propose_edits" ? (
+    <GitCompare size={14} aria-hidden="true" />
+  ) : event.type === "delete_file" ? (
+    <Trash2 size={14} aria-hidden="true" />
   ) : event.type === "save_file" ? (
     <Save size={14} aria-hidden="true" />
   ) : event.type === "open_file" || event.type === "read_file" || event.type === "edit_file" ? (
@@ -62,6 +68,16 @@ export const EditorEventCard = memo(function EditorEventCard({
         return `Read ${event.path}`;
       case "edit_file":
         return isVerified ? `Updated ${event.path}` : `Edit ${event.path}`;
+      case "rename_file":
+        return isVerified
+          ? `Renamed ${event.oldPath} → ${event.newPath}`
+          : `Rename ${event.oldPath} → ${event.newPath}`;
+      case "delete_file":
+        return isVerified ? `Deleted ${event.path}` : `Delete ${event.path}`;
+      case "propose_edits":
+        return isVerified
+          ? `Applied ${event.changes.length} file change${event.changes.length === 1 ? "" : "s"}`
+          : `Proposed ${event.changes.length} file change${event.changes.length === 1 ? "" : "s"}`;
       case "save_file":
         return isVerified
           ? `Saved ${event.path ?? "changes"}`
@@ -87,6 +103,12 @@ export const EditorEventCard = memo(function EditorEventCard({
         return "Open File";
       case "edit_file":
         return isVerified ? "Open File" : "Apply Edit";
+      case "rename_file":
+        return isVerified ? "Open File" : "Rename File";
+      case "delete_file":
+        return isVerified ? "Open Editor" : "Review Delete";
+      case "propose_edits":
+        return isVerified ? "Open Editor" : "Review Diff";
       case "save_file":
         return isVerified ? "Open Editor" : "Save Now";
       case "open_file":
@@ -102,7 +124,11 @@ export const EditorEventCard = memo(function EditorEventCard({
       : isVerified &&
           (event.type === "create_file" || event.type === "edit_file")
         ? { type: "open_file", projectId: event.projectId, path: event.path }
-        : event;
+        : isVerified && event.type === "rename_file"
+          ? { type: "open_file", projectId: event.projectId, path: event.newPath }
+          : isVerified && (event.type === "delete_file" || event.type === "propose_edits")
+            ? { type: "navigate_panel", panel: "editor" }
+            : event;
 
   return (
     <div

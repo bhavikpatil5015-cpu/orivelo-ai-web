@@ -20,6 +20,7 @@ import type {
   EditorFileEntry,
   EditorFileRef,
   EditorSelectionRef,
+  MultiFileEditProposal,
 } from "@/lib/editor/types";
 import { NavRail } from "./nav-rail";
 import { Sidebar, names } from "./sidebar";
@@ -108,7 +109,6 @@ export function Workspace({
     endResize,
     onResizeKeyDown,
     saveScroll,
-    isMobilePortrait,
     isMobileEditor,
   } = useWorkspaceLayout(userId);
 
@@ -116,6 +116,8 @@ export function Workspace({
   const [attachedSelection, setAttachedSelection] = useState<EditorSelectionRef | null>(null);
   const [attachedFileRefs, setAttachedFileRefs] = useState<EditorFileRef[]>([]);
   const [projectHubOpen, setProjectHubOpen] = useState(false);
+  const [pendingProposal, setPendingProposal] = useState<MultiFileEditProposal | null>(null);
+  const applyAbortRef = useRef<AbortController | null>(null);
 
   const closeMenu = useCallback(() => {
     setMobile(false);
@@ -453,6 +455,62 @@ export function Workspace({
             )}`,
           };
         }
+        case "rename_file": {
+          if (!layout.activeProjectId) {
+            return { ok: false, markdown: "No project is currently open." };
+          }
+          const moved = await editor.renamePath(
+            layout.activeProjectId,
+            call.oldPath,
+            call.newPath,
+          );
+          if (!moved) {
+            return {
+              ok: false,
+              markdown: `Could not rename \`${call.oldPath}\` to \`${call.newPath}\`.`,
+            };
+          }
+          dispatchLayout({ type: "RENAME_PATH", oldPath: call.oldPath, newPath: moved });
+          return {
+            ok: true,
+            markdown: `Renamed \`${call.oldPath}\` → \`${moved}\`.\n\n${formatEditorEventBlock(
+              {
+                type: "rename_file",
+                projectId: layout.activeProjectId,
+                oldPath: call.oldPath,
+                newPath: moved,
+                status: "verified",
+                summary: "Renamed and updated open tabs",
+              },
+            )}`,
+          };
+        }
+        case "delete_file": {
+          if (!layout.activeProjectId) {
+            return { ok: false, markdown: "No project is currently open." };
+          }
+          const prepared = await editor.prepareProposal(layout.activeProjectId, {
+            summary: `Delete ${call.path}`,
+            changes: [{ path: call.path, operation: "delete" }],
+          });
+          setPendingProposal(prepared);
+          setProjectHubOpen(false);
+          dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+          if (isMobileEditor) setCodingPane("editor");
+          return {
+            ok: true,
+            markdown: `Prepared deletion proposal for \`${call.path}\`. Review and confirm in the Diff Review panel.\n\n${formatEditorEventBlock(
+              {
+                type: "propose_edits",
+                proposalId: prepared.id,
+                projectId: layout.activeProjectId,
+                summary: prepared.summary,
+                changes: [{ path: call.path, operation: "delete" }],
+                status: "suggested",
+              },
+            )}`,
+          };
+        }
         case "save_file": {
           if (!layout.activeProjectId) {
             return {
@@ -505,7 +563,7 @@ export function Workspace({
         }
       }
     },
-    [editor, layout.activeProjectId, dispatchLayout],
+    [editor, layout.activeProjectId, dispatchLayout, isMobileEditor],
   );
 
   const executeEditorCommand = useCallback(
@@ -701,18 +759,18 @@ export function Workspace({
           },
         ];
       });
-      if (isMobilePortrait) setCodingPane("chat");
+      if (isMobileEditor) setCodingPane("chat");
     },
-    [flash, isMobilePortrait],
+    [flash, isMobileEditor],
   );
 
   const handleAttachSelectionToChat = useCallback(
     (sel: EditorSelectionRef) => {
       setAttachedSelection(sel);
       flash(`Attached ${sel.filePath}:${sel.startLine}-${sel.endLine} to chat.`);
-      if (isMobilePortrait) setCodingPane("chat");
+      if (isMobileEditor) setCodingPane("chat");
     },
-    [flash, isMobilePortrait],
+    [flash, isMobileEditor],
   );
 
   const handleEditorEvent = useCallback(
@@ -785,6 +843,54 @@ export function Workspace({
         void runEditorTool({ tool: "save_file", path: event.path });
         return;
       }
+      if (event.type === "rename_file") {
+        void runEditorTool({
+          tool: "rename_file",
+          oldPath: event.oldPath,
+          newPath: event.newPath,
+        });
+        return;
+      }
+      if (event.type === "delete_file") {
+        void runEditorTool({
+          tool: "delete_file",
+          path: event.path,
+        });
+        return;
+      }
+      if (event.type === "propose_edits") {
+        const targetProject = event.projectId ?? layout.activeProjectId;
+        if (!targetProject) {
+          flash("Open or create a project before reviewing proposed edits.");
+          return;
+        }
+        if (event.projectId && event.projectId !== layout.activeProjectId) {
+          flash("Cross-project proposal blocked: switch to that project first.");
+          return;
+        }
+        void editor
+          .prepareProposal(targetProject, {
+            proposalId: event.proposalId,
+            proposalProjectId: event.projectId,
+            summary: event.summary ?? "Proposed multi-file changes",
+            changes: event.changes.map((c) => ({
+              path: c.path,
+              operation: c.operation,
+              targetPath: c.targetPath,
+              hunks: c.hunks,
+              proposedContent: c.proposedContent ?? c.content,
+              expectedRevision: c.expectedRevision,
+              reason: c.reason,
+            })),
+          })
+          .then((prepared) => {
+            setPendingProposal(prepared);
+            setProjectHubOpen(false);
+            dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+            if (isMobileEditor) setCodingPane("editor");
+          });
+        return;
+      }
       if (event.type === "open_file") {
         const targetProject = event.projectId ?? layout.activeProjectId;
         if (event.projectId && event.projectId !== layout.activeProjectId) {
@@ -792,6 +898,7 @@ export function Workspace({
         }
         setProjectHubOpen(false);
         dispatchLayout({ type: "OPEN_FILE", path: event.path, openPanel: true });
+        if (isMobileEditor) setCodingPane("editor");
         if (targetProject) {
           void editor.ensureFileLoaded(targetProject, event.path);
         }
@@ -800,7 +907,74 @@ export function Workspace({
         }
       }
     },
-    [dispatchLayout, runEditorTool, layout.activeProjectId, editor, isCoding, openEditorFromRail],
+    [dispatchLayout, runEditorTool, layout.activeProjectId, editor, isCoding, openEditorFromRail, isMobileEditor, flash],
+  );
+
+  const handleAcceptProposal = useCallback(
+    async (selectedPaths: string[], overwriteConflicts: boolean) => {
+      if (!pendingProposal || !layout.activeProjectId) return;
+      const controller = new AbortController();
+      applyAbortRef.current = controller;
+      const result = await editor.applyMultiFileProposal(
+        layout.activeProjectId,
+        pendingProposal,
+        {
+          selectedPaths,
+          overwriteConflicts,
+          signal: controller.signal,
+        },
+      );
+      applyAbortRef.current = null;
+      if (result.ok) {
+        setPendingProposal(null);
+        for (const rm of result.renamedPaths) {
+          dispatchLayout({ type: "RENAME_PATH", oldPath: rm.oldPath, newPath: rm.newPath });
+        }
+        for (const del of result.deletedPaths) {
+          dispatchLayout({ type: "DELETE_PATH", path: del });
+          setAttachedFileRefs((prev) =>
+            prev.filter((r) => r.filePath !== del && !r.filePath.startsWith(`${del}/`)),
+          );
+        }
+        const firstToOpen =
+          result.appliedPaths[0] ?? result.renamedPaths[0]?.newPath ?? null;
+        if (firstToOpen) {
+          dispatchLayout({ type: "OPEN_FILE", path: firstToOpen, openPanel: true });
+        }
+      } else if (result.error) {
+        flash(result.error);
+      }
+    },
+    [pendingProposal, layout.activeProjectId, editor, dispatchLayout, flash],
+  );
+
+  const handleRejectProposal = useCallback(() => {
+    applyAbortRef.current?.abort();
+    setPendingProposal(null);
+    flash("Proposal rejected.");
+  }, [flash]);
+
+  const handleCancelApply = useCallback(() => {
+    applyAbortRef.current?.abort();
+  }, []);
+
+  const handleRollbackCheckpoint = useCallback(
+    async (checkpointId: string) => {
+      if (!layout.activeProjectId) return;
+      const res = await editor.rollbackCheckpoint(layout.activeProjectId, checkpointId);
+      if (res.ok) {
+        for (const rm of res.renamedPaths) {
+          dispatchLayout({ type: "RENAME_PATH", oldPath: rm.oldPath, newPath: rm.newPath });
+        }
+        for (const del of res.deletedPaths) {
+          dispatchLayout({ type: "DELETE_PATH", path: del });
+        }
+        if (res.restoredPaths[0]) {
+          dispatchLayout({ type: "OPEN_FILE", path: res.restoredPaths[0], openPanel: true });
+        }
+      }
+    },
+    [layout.activeProjectId, editor, dispatchLayout],
   );
 
   // Sync activeProjectId to first available project when panel opens with none selected
@@ -1156,6 +1330,15 @@ export function Workspace({
                 onAttachSelectionToChat={handleAttachSelectionToChat}
                 onScrollSave={saveScroll}
                 editorHandleRef={editorHandleRef}
+                pendingProposal={pendingProposal}
+                applyProgress={editor.applyProgress}
+                checkpoints={editor.checkpoints}
+                onAcceptProposal={(paths, overwrite) =>
+                  void handleAcceptProposal(paths, overwrite)
+                }
+                onRejectProposal={handleRejectProposal}
+                onCancelApply={handleCancelApply}
+                onRollbackCheckpoint={(id) => void handleRollbackCheckpoint(id)}
               />
             </div>
           )}
