@@ -42,6 +42,7 @@ import type { EditorSyncMode } from "./use-editor-store";
 import { CodeEditor, type CodeEditorHandle, type CursorStatus } from "./code-editor";
 import { DiffReviewPanel } from "./diff-review-panel";
 import { FileExplorer } from "./file-explorer";
+import { PreviewPanel } from "./preview-panel";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 
 function formatBytes(bytes: number): string {
@@ -75,6 +76,7 @@ export interface EditorPanelProps {
   onRenameProject?: (projectId: string, newName: string) => Promise<boolean>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onSelectFile: (path: string) => void;
+  onLoadPreviewFile: (projectId: string, path: string) => Promise<EditorFileEntry | null>;
   onCloseFile: (path: string) => void;
   onChangeFile: (path: string, content: string) => void;
   onSaveFile: (path: string) => void;
@@ -129,6 +131,7 @@ export function EditorPanel({
   onRenameProject,
   onDeleteProject,
   onSelectFile,
+  onLoadPreviewFile,
   onCloseFile,
   onChangeFile,
   onSaveFile,
@@ -172,6 +175,7 @@ export function EditorPanel({
   const [confirmCloseDirtyTab, setConfirmCloseDirtyTab] = useState<string | null>(null);
   const [historyOpenKey, setHistoryOpenKey] = useState<string | null>(null);
   const [showCheckpoints, setShowCheckpoints] = useState(false);
+  const [previewProject, setPreviewProject] = useState<string | null>(null);
   const [cursor, setCursor] = useState<CursorStatus>({
     line: 1,
     column: 1,
@@ -196,6 +200,7 @@ export function EditorPanel({
   );
 
   const showProjectHub = !activeProject || projectHubOpen;
+  const showPreview = activeProject?.id === previewProject;
 
   const activeFile = useMemo(
     () => files.find((f) => f.path === layout.activeFilePath && f.kind === "file") ?? null,
@@ -747,6 +752,7 @@ export function EditorPanel({
                 activeFilePath={layout.activeFilePath}
                 loading={loadingFiles}
                 onSelectFile={(path) => {
+                  setPreviewProject(null);
                   onSelectFile(path);
                   onToggleExplorer();
                 }}
@@ -760,6 +766,11 @@ export function EditorPanel({
           )}
 
             <div className="ed-editor-column">
+              <div className="ed-workbench-switch">
+                <button type="button" className={`ed-chip-btn ${!showPreview ? "is-active" : ""}`} aria-pressed={!showPreview} onClick={() => setPreviewProject(null)}>Code</button>
+                <button type="button" className={`ed-chip-btn ${showPreview ? "is-active" : ""}`} aria-pressed={showPreview} onClick={() => setPreviewProject(activeProject.id)}>Preview &amp; run</button>
+              </div>
+              {showPreview ? <PreviewPanel key={activeProject.id} projectId={activeProject.id} files={files} activeFilePath={layout.activeFilePath} loadingFiles={loadingFiles} onLoadFile={onLoadPreviewFile} /> : <>
               {/* Multi-file Tabs */}
               <div className="ed-tabs-bar" role="tablist" aria-label="Open files">
                 {layout.openFilePaths.map((path) => {
@@ -1011,6 +1022,7 @@ export function EditorPanel({
                   <span>UTF-8</span>
                 </div>
               </div>
+              </>}
             </div>
         </div>
       )}
@@ -1045,3 +1057,4 @@ export function EditorPanel({
     </aside>
   );
 }
+

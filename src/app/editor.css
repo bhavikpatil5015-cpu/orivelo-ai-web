@@ -1303,3 +1303,28 @@
   color: var(--color-muted);
   font-size: 11px;
 }
+
+
+/* Local HTML preview and isolated JavaScript execution. */
+.ed-workbench-switch{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line);flex-shrink:0}
+.ed-workbench-switch .ed-chip-btn[aria-pressed=true],.ed-preview-modes .ed-chip-btn[aria-pressed=true]{background:var(--surface-2);color:var(--ink);border-color:var(--line-strong)}
+.ed-preview-panel{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0;overflow:hidden;background:var(--surface)}
+.ed-preview-controls{padding:9px 10px;border-bottom:1px solid var(--line);display:grid;gap:8px}
+.ed-preview-modes,.ed-preview-file-row,.ed-run-status{display:flex;align-items:center;gap:8px;min-width:0}
+.ed-preview-file{flex:1;min-width:0;height:34px;max-width:100%;font-size:12px;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:0 6px}
+.ed-preview-file-row .ed-chip-btn{flex-shrink:0;min-height:34px}
+.ed-preview-note{margin:0;font-size:11px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+.ed-preview-canvas{flex:1;position:relative;min-height:0;min-width:0;overflow:hidden;background:#fff}
+.ed-preview-canvas iframe{position:absolute;inset:0;display:block;width:100%;height:100%;border:0;background:white;min-width:0}
+.ed-preview-loading{position:absolute;inset:0;display:grid;place-items:center;background:var(--surface);color:var(--muted);font-size:12px}
+.ed-preview-warnings{flex-shrink:0;padding:8px 10px 8px 24px;margin:0;max-height:100px;overflow:auto;background:var(--surface);font-size:11px;color:var(--muted)}
+.ed-preview-message{margin:16px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.ed-run-status{justify-content:space-between;border-bottom:1px solid var(--line);padding:6px 10px;color:var(--muted);font-size:12px}
+.ed-run-output{flex:1;min-height:0;overflow:auto;padding:10px;font:12px/1.6 var(--font-mono);overscroll-behavior:contain}
+.ed-run-line{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 6px;color:var(--ink)}
+.ed-run-line span{font-size:10px;text-transform:uppercase;color:var(--muted);margin-right:4px}
+.ed-run-line.is-error,.ed-run-line.is-failed{color:var(--danger)}
+.ed-run-line.is-warn{color:var(--warning)}
+.ed-run-line.is-done{color:var(--success)}
+.ed-run-sandbox{position:absolute;width:0;height:0;border:0;visibility:hidden;pointer-events:none}
+@media(pointer:coarse){.ed-workbench-switch .ed-chip-btn,.ed-preview-controls .ed-chip-btn,.ed-preview-file{min-height:40px}.ed-preview-file{font-size:16px}}
