@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 
 const STREAM_REPLY =
-  "Assistant mode responds directly with live streaming Markdown, dynamic date and timezone context, and optional web search citations — running on Cloudflare Workers AI with Qwen 3.8 27B.";
+  "Start with a clear question. I can break down the problem, compare options, and help you refine your next step, using web sources when research is available.";
 
 const AGENT_STEPS = [
   {
@@ -26,7 +26,7 @@ const AGENT_STEPS = [
     detail: "Identifies requirements, assumptions, and target language before processing.",
     badge: "Scoped",
     output: [
-      "mode: Agent (text-only)",
+      "mode: Agent",
       "goal: Research & structure launch strategy",
       "constraints: verified sources, honest limits",
     ],
@@ -124,7 +124,7 @@ function AssistantDemo() {
         <h3>Reason clearly. Stream without noise.</h3>
         <p>
           A fast, uncluttered online chat workspace for reasoning, writing, research synthesis,
-          and everyday questions powered by Qwen 3.8 27B.
+          and everyday questions.
         </p>
         <ul className="orv-detail-list">
           <li>Live token streaming with instant cancellation</li>
@@ -173,7 +173,7 @@ function AssistantDemo() {
               <div className="orv-msg-head">
                 <Sparkles size={13} aria-hidden="true" />
                 <strong>Orivelo</strong>
-                <span className="orv-muted-mono">Qwen 3.8 27B</span>
+                <span className="orv-muted-mono">Assistant</span>
               </div>
               <p className="orv-stream-text">
                 {STREAM_REPLY.slice(0, streamLen)}
@@ -191,8 +191,8 @@ function AssistantDemo() {
                 </button>
                 {showCitations && (
                   <div className="orv-cite-list">
-                    <span>[1] Cloudflare Workers AI · Qwen 3.8 27B</span>
-                    <span>[2] Tavily read-only web search · Server-configured</span>
+                    <span>[1] Research source notes (example)</span>
+                    <span>[2] Source links appear when web research runs</span>
                   </div>
                 )}
               </div>
@@ -322,6 +322,29 @@ function AgentDemo() {
   );
 }
 
+function CodingDemo() {
+  const [review, setReview] = useState(true);
+  return (
+    <div className="orv-showcase-row">
+      <div className="orv-showcase-copy">
+        <div className="orv-chapter-meta"><span className="orv-index">03</span><span>CODE EDITOR</span><span className="orv-sim-tag">Illustrative walkthrough</span></div>
+        <h3>Work with the code, not just a response.</h3>
+        <p>Ask the Coding Agent to inspect your project and propose coordinated edits. Review the diff before changing a file.</p>
+        <ul className="orv-detail-list"><li>Project-aware context</li><li>Multi-file diff proposals</li><li>File revisions and checkpoints</li></ul>
+      </div>
+      <div className="orv-showcase-stage orv-code-showcase">
+        <div className="orv-window">
+          <div className="orv-window-bar"><span className="orv-window-path">orivelo / editor</span><button type="button" className="orv-chip" aria-pressed={review} onClick={() => setReview((value) => !value)}>{review ? "Show original" : "Review changes"}</button></div>
+          <div className="orv-code-demo-layout">
+            <div className="orv-code-demo-chat"><span>Coding Agent</span><p>Make this greeting accept a name.</p><p className="orv-code-demo-note">Propose an update to greet.ts and its caller.</p><small>Example only · No files are changed</small></div>
+            <div className="orv-code-demo-file"><span>src/greet.ts</span><pre><code>{review ? <><span className="orv-code-remove">- export const greet = () =&gt; "Hello";</span>{"\n"}<span className="orv-code-add">+ export const greet = (name: string) =&gt;</span>{"\n"}<span className="orv-code-add">{'+   `Hello, ${name}`;'}</span></> : 'export const greet = () => "Hello";'}</code></pre><span>src/index.ts</span><pre><code>{review ? <><span className="orv-code-remove">- greet();</span>{"\n"}<span className="orv-code-add">+ greet("Orivelo");</span></> : "greet();"}</code></pre></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ProductShowcase() {
   return (
     <section className="orv-products" id="products" aria-labelledby="products-heading">
@@ -329,19 +352,19 @@ export function ProductShowcase() {
         <div className="orv-section-intro">
           <span className="orv-eyebrow">PRODUCT SUITE</span>
           <h2 id="products-heading">
-            Two modes.
+            Go from idea to implementation.
             <br />
-            One focused surface.
+            Without losing context.
           </h2>
           <p>
-            No cluttered toolbars, no heavy runtimes. Switch effortlessly between fast conversation
-            and sequential planning inside one clean workspace.
+            Chat with Assistant, investigate with Agent, and work directly with project files in the dedicated Code Editor.
           </p>
         </div>
 
         <div className="orv-showcase-stack">
           <AssistantDemo />
           <AgentDemo />
+          <CodingDemo />
         </div>
       </div>
     </section>

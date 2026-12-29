@@ -1,6 +1,5 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRef, useState } from "react";
 import {
@@ -10,10 +9,9 @@ import {
   useScroll,
   useTransform,
 } from "framer-motion";
-import { ArrowDown, ArrowUpRight, Plus } from "lucide-react";
+import { ArrowUpRight, Plus } from "lucide-react";
 import { LandingHeader } from "@/components/landing-header";
-import { IntelligenceCoreFallback } from "@/components/landing/intelligence-core";
-import { OpeningSequence } from "@/components/landing/opening-sequence";
+import { RibbonHero } from "@/components/landing/ribbon-hero";
 import { MagneticButton } from "@/components/landing/magnetic-button";
 import { ProductShowcase } from "@/components/landing/product-showcase";
 import { ArchitectureSection } from "@/components/landing/architecture-section";
@@ -21,48 +19,40 @@ import { SiteFooter } from "@/components/marketing/site-footer";
 import { ECOSYSTEM_MODULES, FAQ_ITEMS } from "@/lib/site-content";
 import { BRAND } from "@/lib/brand";
 
-const IntelligenceCore = dynamic(
-  () => import("@/components/landing/intelligence-core"),
-  {
-    ssr: false,
-    loading: () => <IntelligenceCoreFallback />,
-  },
-);
-
 const PRINCIPLES = [
   {
     index: "01",
     title: "Truth over theater.",
-    body: "Every feature maps to working online functionality. There is no hidden sandbox, shell, or fake execution.",
+    body: "Work with actual conversations, research and project files. Review AI-generated changes before accepting them.",
   },
   {
     index: "02",
-    title: "Monochrome restraint.",
-    body: "No neon gradients, noisy dashboards, or visual gimmicks. Precision typography and negative space keep focus on your work.",
+    title: "Focus on the work.",
+    body: "Precision typography, focused conversations and a dedicated coding surface keep your work front and center.",
   },
   {
     index: "03",
-    title: "Fast & minimal by design.",
-    body: "Assistant and Agent modes run directly online with Qwen 3.8 27B, live streaming, and row-level-secured cloud sync.",
+    title: "Connected by design.",
+    body: "Move between Assistant, Agent and Code Editor with streaming responses and private cloud sync.",
   },
 ];
 
-const FAQS = FAQ_ITEMS.slice(0, 5);
+const LANDING_MODULES = ECOSYSTEM_MODULES.filter((mod) => mod.id !== "route").map((mod) => mod.id === "agent" ? {
+  ...mod,
+  summary: "Plan, research and verify complex tasks with sequential progress directly in chat.",
+  highlights: ["Step-by-step planning", "Research and verification", "Clear limitations"],
+} : mod);
+
+const FAQS = [
+  { q: "What can I do with Orivelo?", a: "Use Assistant for conversation and writing, Agent for research and structured tasks, or the AI Code Editor for project-aware coding and file changes." },
+  { q: "Can Orivelo edit a project?", a: "The dedicated Code Editor supports project files, CodeGraph context, multi-file proposals, diff review and checkpoints. A terminal or live code runtime is not included." },
+  { q: "Can I use my own language?", a: "Ask in the language you prefer. Responses are generated in context, including mixed-language conversations." },
+  ...FAQ_ITEMS.filter((item) => item.q.startsWith("How does web search") || item.q.startsWith("Where is my data")),
+];
 
 export function LandingExperience() {
-  const heroRef = useRef<HTMLElement>(null);
   const ctaRef = useRef<HTMLElement>(null);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
-
-  const { scrollYProgress: heroProgress } = useScroll({
-    target: heroRef,
-    offset: ["start start", "end start"],
-  });
-
-  const coreY = useTransform(heroProgress, [0, 1], [0, 90]);
-  const coreScale = useTransform(heroProgress, [0, 1], [1, 1.12]);
-  const coreOpacity = useTransform(heroProgress, [0, 0.85], [1, 0.28]);
-  const headlineY = useTransform(heroProgress, [0, 1], [0, -42]);
 
   const { scrollYProgress: ctaProgress } = useScroll({
     target: ctaRef,
@@ -74,74 +64,10 @@ export function LandingExperience() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="orv-page">
-        <OpeningSequence />
         <LandingHeader />
 
         <main id="main-content">
-          {/* ─── HERO ─── */}
-          <section ref={heroRef} className="orv-hero" aria-label="Hero">
-            <motion.div
-              className="orv-hero-core-wrap"
-              style={{ y: coreY, scale: coreScale, opacity: coreOpacity }}
-              aria-hidden="true"
-            >
-              <IntelligenceCore />
-            </motion.div>
-
-            <div className="orv-hero-vignette" aria-hidden="true" />
-
-            <div className="orv-container orv-hero-content">
-              <motion.div
-                className="hero-copy hero-enter"
-                style={{ y: headlineY }}
-              >
-                <p className="orv-hero-kicker">
-                  <span className="orv-dot" aria-hidden="true" />
-                  <span>{BRAND.name} · Workspace Preview</span>
-                </p>
-
-                <h1 className="orv-hero-title">
-                  Intelligence
-                  <br />
-                  Without Boundaries.
-                </h1>
-
-                <p className="orv-hero-sub">
-                  A fast, lightweight online AI platform for chat, research, and sequential planning.
-                </p>
-
-                <div className="orv-hero-actions">
-                  <MagneticButton>
-                    <Link
-                      href="/auth?mode=register"
-                      className="orv-btn orv-btn-primary orv-btn-lg"
-                    >
-                      <span>Get Started</span>
-                      <ArrowUpRight size={16} strokeWidth={2} aria-hidden="true" />
-                    </Link>
-                  </MagneticButton>
-                  <MagneticButton strength={0.18}>
-                    <a
-                      href="#products"
-                      className="orv-btn orv-btn-outline orv-btn-lg"
-                    >
-                      <span>Explore Orivelo</span>
-                    </a>
-                  </MagneticButton>
-                </div>
-              </motion.div>
-
-              <div className="orv-hero-foot">
-                <span className="orv-muted-mono">
-                  Assistant · Agent · Web Search · Qwen 3.8 27B
-                </span>
-                <a href="#products" className="orv-scroll-cue" aria-label="Scroll to product showcase">
-                  <span>Scroll</span>
-                  <ArrowDown size={13} aria-hidden="true" />
-                </a>
-              </div>
-            </div>
-          </section>
+          <RibbonHero />
 
           {/* ─── EDITORIAL STATEMENT ─── */}
           <section className="orv-statement" aria-label="Philosophy">
@@ -173,14 +99,14 @@ export function LandingExperience() {
               <div className="orv-section-intro">
                 <span className="orv-eyebrow">CONNECTED ECOSYSTEM</span>
                 <h2 id="ecosystem-heading">
-                  Six pillars.
+                  A connected workspace.
                   <br />
-                  One minimal platform.
+                  Built around your work.
                 </h2>
               </div>
 
               <div className="orv-eco-grid">
-                {ECOSYSTEM_MODULES.map((mod, i) => (
+                {LANDING_MODULES.map((mod, i) => (
                   <motion.article
                     key={mod.id}
                     className="orv-eco-card"
@@ -319,10 +245,9 @@ export function LandingExperience() {
                 </p>
               </div>
               <div>
-                <h3>Terms &amp; AI Provider</h3>
+                <h3>Terms &amp; Security</h3>
                 <p>
-                  {BRAND.name} is powered solely by Qwen 3.8 27B via Cloudflare Workers AI
-                  with free-only quota safeguards and row-level-secured persistence.
+                  {BRAND.name} uses server-side usage safeguards and row-level-secured persistence.
                   Review AI output independently and never upload secrets.{" "}
                   <Link href="/terms">Terms of Service</Link> ·{" "}
                   <Link href="/security">Security</Link>.
