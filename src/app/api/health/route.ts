@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import { getBloodRuntimeStatus } from "@/lib/blood/runtime";
 import { BUILD_META } from "@/lib/build-meta.generated";
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { getSearchProviderStatus } from "@/server/research";
@@ -9,8 +8,9 @@ import { isWorkersAiAvailable, workersAiQuota } from "@/server/workers-ai";
 export const dynamic = "force-dynamic";
 
 /**
- * Lightweight, privacy-safe production health endpoint.
- * Exposes zero secrets, user data, or exact quota utilization counts.
+ * Lightweight, privacy-safe public health endpoint.
+ * Exposes zero secrets, user data, quota counts, or internal runtime/architecture identifiers.
+ * Detailed runtime telemetry is restricted to the authorized `/api/admin` endpoint.
  */
 export async function GET() {
   const aiConfigured = await isWorkersAiAvailable();
@@ -20,7 +20,6 @@ export async function GET() {
   const aiExhausted = aiConfigured
     ? workersAiQuota.snapshot({ freeOnly: true }).exhausted
     : false;
-  const bloodStatus = getBloodRuntimeStatus();
 
   const healthy = supabaseConfigured && aiConfigured && !aiExhausted;
 
@@ -44,18 +43,6 @@ export async function GET() {
         supabase: supabaseConfigured ? "configured" : "unavailable",
         webSearch: webSearchConfigured ? "configured" : "unconfigured",
         browserResearch: browserResearchEnabled ? "enabled" : "disabled",
-        bloodRuntime: !bloodStatus.enabled
-          ? "disabled"
-          : bloodStatus.engine === "blood-wasm"
-            ? "wasm"
-            : "fallback",
-      },
-      blood: {
-        engine: bloodStatus.engine,
-        abiVersion: bloodStatus.abiVersion,
-        wasmBytes: bloodStatus.wasmBytes,
-        calls: bloodStatus.calls,
-        fallbacks: bloodStatus.fallbacks,
       },
       searchProviders: getSearchProviderStatus(),
       timestamp: new Date().toISOString(),

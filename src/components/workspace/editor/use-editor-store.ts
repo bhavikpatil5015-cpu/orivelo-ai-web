@@ -1553,6 +1553,35 @@ export function useEditorStore(
 
       const checkpointEntries: EditorCheckpointEntry[] = [];
       const checkpointId = makeId();
+      let durableTask: { id: string; fencingToken: number } | null = null;
+      const journalCall = async (payload: Record<string, unknown>) => {
+        try {
+          const res = await fetch("/api/editor/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) return null;
+          return (await res.json()) as {
+            task?: { id: string; fencingToken: number } | null;
+            ok?: boolean;
+          };
+        } catch {
+          return null;
+        }
+      };
+      const createdDurable = await journalCall({
+        action: "create",
+        projectId,
+        kind: "multi_file_patch",
+        payload: { proposalId: proposal.id, total: preparedList.length },
+      });
+      if (createdDurable?.task?.id) {
+        durableTask = {
+          id: createdDurable.task.id,
+          fencingToken: createdDurable.task.fencingToken,
+        };
+      }
       const checkpointSnapshot = (): EditorCheckpoint => ({
         id: checkpointId, projectId, userId, proposalId: proposal.id,
         summary: proposal.summary || `Updated ${preparedList.length} file(s)`,
@@ -1677,13 +1706,58 @@ export function useEditorStore(
           projectId,
           filesRef.current.filter((f) => f.projectId === projectId),
         );
+        if (durableTask) {
+          void journalCall({
+            action: "checkpoint",
+            taskId: durableTask.id,
+            fencingToken: durableTask.fencingToken,
+            stepIndex: preparedList.length,
+            completedStepIds: [...appliedPaths, ...renamedPaths.map((r) => r.newPath), ...deletedPaths],
+            hasMutations: true,
+            payload: { checkpointId: checkpoint.id },
+          }).then(() =>
+            journalCall({
+              action: "finish",
+              taskId: durableTask!.id,
+              fencingToken: durableTask!.fencingToken,
+              status: "completed",
+            }),
+          );
+        }
+        // Best-effort server-side regression plan & static preflight verification
+        let verificationNote = "";
+        try {
+          const vRes = await fetch("/api/editor/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "regression_plan",
+              projectId,
+              changedPaths: [...appliedPaths, ...renamedPaths.map((r) => r.newPath), ...deletedPaths],
+              files: filesRef.current
+                .filter((f) => f.projectId === projectId && f.kind === "file" && f.loaded)
+                .slice(0, 100)
+                .map((f) => ({ path: f.path, content: f.content, revision: f.revision })),
+            }),
+          });
+          if (vRes.ok) {
+            const vData = (await vRes.json()) as {
+              jsTestPaths?: string[];
+              bloodStaticChecks?: Array<{ errorCount: number }>;
+            };
+            const jsCount = vData.jsTestPaths?.length ?? 0;
+            const bloodErrs = (vData.bloodStaticChecks ?? []).reduce((n, c) => n + c.errorCount, 0);
+            if (bloodErrs > 0) verificationNote = ` ${bloodErrs} static check issue(s) flagged.`;
+            else if (jsCount > 0) verificationNote = ` ${jsCount} test suite(s) affected.`;
+          }
+        } catch { /* Verification hint is non-blocking. */ }
         setProgress({
           proposalId: proposal.id,
           status: "completed",
           total: preparedList.length,
           completed: preparedList.length,
         });
-        onFlash?.(`Applied ${preparedList.length} change(s). Checkpoint saved.`);
+        onFlash?.(`Applied ${preparedList.length} change(s). Checkpoint saved.${verificationNote}`);
         return {
           ok: true,
           checkpointId: checkpoint.id,
@@ -1725,6 +1799,32 @@ export function useEditorStore(
           return { ok: false, checkpointId, appliedPaths, renamedPaths, deletedPaths, error };
         }
         await idbDeleteCheckpoint(userId, projectId, checkpointId).catch(() => undefined);
+        const rawErr = err instanceof Error ? err.message : "Failed to apply multi-file edit.";
+        if (durableTask) {
+          void journalCall({
+            action: "finish",
+            taskId: durableTask.id,
+            fencingToken: durableTask.fencingToken,
+            status: "rolled_back",
+            lastError: rawErr.slice(0, 500),
+          });
+        }
+        let analysisSummary = "";
+        if (!isCancelled) {
+          try {
+            const aRes = await fetch("/api/editor/verify", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "analyze_failure", errorMessage: rawErr }),
+            });
+            if (aRes.ok) {
+              const aData = (await aRes.json()) as { category?: string; retryStrategy?: string };
+              if (aData.category) {
+                analysisSummary = ` [${aData.category}; suggested: ${aData.retryStrategy ?? "retry"}]`;
+              }
+            }
+          } catch { /* Analysis hint is non-blocking. */ }
+        }
         setProgress({
           proposalId: proposal.id,
           status: isCancelled ? "cancelled" : "failed",
@@ -1732,9 +1832,7 @@ export function useEditorStore(
           completed: 0,
           error: isCancelled
             ? "Edit batch cancelled and rolled back cleanly."
-            : err instanceof Error
-              ? err.message
-              : "Failed to apply multi-file edit.",
+            : `${rawErr}${analysisSummary}`,
         });
         return {
           ok: false,
@@ -1744,9 +1842,7 @@ export function useEditorStore(
           cancelled: isCancelled,
           error: isCancelled
             ? "Cancelled and rolled back."
-            : err instanceof Error
-              ? err.message
-              : "Multi-file edit failed and was rolled back.",
+            : `${rawErr}${analysisSummary}`,
         };
       }
     },
@@ -1789,6 +1885,31 @@ export function useEditorStore(
     [checkpoints, onFlash, restoreCheckpointEntries, userId],
   );
 
+  const recoverInterruptedTasksForProject = useCallback(
+    async (projectId: string) => {
+      try {
+        const res = await fetch("/api/editor/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "recover", projectId, limit: 10 }),
+        });
+        if (!res.ok) return { available: false, claimed: [] };
+        const data = (await res.json()) as {
+          available?: boolean;
+          claimed?: Array<{ id: string; recoveryAction: string; status: string }>;
+        };
+        const count = data.claimed?.length ?? 0;
+        if (count > 0) {
+          onFlash?.(`Recovered ${count} interrupted task(s) from durable journal.`);
+        }
+        return { available: Boolean(data.available), claimed: data.claimed ?? [] };
+      } catch {
+        return { available: false, claimed: [] };
+      }
+    },
+    [onFlash],
+  );
+
   return {
     projects,
     files,
@@ -1808,6 +1929,7 @@ export function useEditorStore(
     prepareProposal,
     applyMultiFileProposal,
     rollbackCheckpoint,
+    recoverInterruptedTasksForProject,
     updateFileContent,
     persistFileNow,
     flushAllDirty,

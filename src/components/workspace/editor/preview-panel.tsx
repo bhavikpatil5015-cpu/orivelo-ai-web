@@ -11,6 +11,7 @@ import {
   readRunnerMessage,
   type RunnerMessage,
 } from "@/lib/editor/preview";
+import { buildMultiFileRunnerDocument } from "@/lib/editor/module-runtime";
 import type { EditorFileEntry } from "@/lib/editor/types";
 
 interface PreviewPanelProps {
@@ -117,7 +118,30 @@ export function PreviewPanel({ projectId, files, activeFilePath, loadingFiles, o
       if (request.current !== token) return;
       const file = assertPreviewFile(loaded, projectId, jsPath);
       const id = crypto.randomUUID();
-      const srcDoc = buildRunnerDocument(id, file.content);
+      let srcDoc: string;
+      const usesModules = /(?:^|\n)\s*(?:import|export)\s+/m.test(file.content);
+      if (usesModules) {
+        const projectJsFiles: Array<{ path: string; content: string; kind: "file" }> = [];
+        for (const f of files) {
+          if (f.projectId !== projectId || f.kind !== "file" || !/\.(?:m?js|cjs)$/i.test(f.path)) continue;
+          const entry = f.loaded === true || f.dirty ? f : await onLoadFile(projectId, f.path);
+          if (request.current !== token) return;
+          if (entry && (entry.loaded === true || entry.dirty)) {
+            projectJsFiles.push({ path: entry.path, content: entry.content, kind: "file" });
+          }
+          if (projectJsFiles.length >= 64) break;
+        }
+        const bundled = buildMultiFileRunnerDocument(id, file.path, projectJsFiles);
+        if (!bundled.ok) {
+          throw new Error(bundled.error);
+        }
+        if (bundled.warnings.length > 0) {
+          setOutput(bundled.warnings.map((w) => ({ kind: "warn" as const, text: w })));
+        }
+        srcDoc = bundled.srcDoc;
+      } else {
+        srcDoc = buildRunnerDocument(id, file.content);
+      }
       runId.current = id;
       setRunner({ id, srcDoc });
       setRunStatus("Running…");
@@ -154,7 +178,7 @@ export function PreviewPanel({ projectId, files, activeFilePath, loadingFiles, o
             busy ? <button type="button" className="ed-chip-btn" onClick={() => stopRun("Stopped")}><Square size={13} aria-hidden="true" /> Stop</button> :
               <button type="button" className="ed-chip-btn is-accent" disabled={!jsPath || loadingFiles} onClick={() => void runSelected()}><Play size={13} aria-hidden="true" /> Run</button>}
         </div>
-        <p className="ed-preview-note">{mode === "preview" ? "Isolated HTML/CSS preview. Auto-updates from project edits. Scripts, forms and external resources are blocked." : "Local standalone JavaScript, without DOM, network, Node or package imports. Synchronous execution only; stops after 5 seconds. Output stays in this tab."}</p>
+        <p className="ed-preview-note">{mode === "preview" ? "Isolated HTML/CSS preview. Auto-updates from project edits. Scripts, forms and external resources are blocked." : "Isolated local JavaScript (supports multi-file relative ES module imports), without DOM, network, Node or external package imports. Stops after 5 seconds."}</p>
       </div>
       {mode === "preview" ? <>
         {previewError ? <p className="ed-preview-message" role="alert">{previewError}</p> : !htmlPath ? <p className="ed-preview-message">Create an HTML file to preview your project.</p> :
