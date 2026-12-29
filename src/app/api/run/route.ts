@@ -126,13 +126,7 @@ export const POST = route(async (req) => {
     // while preventing Indic/CJK/Arabic (3 bytes/char) from hitting HTTP 413.
     const edCtx = input.clientContext?.editorContext;
     const editorBytesReserve = edCtx
-      ? Math.min(
-          28_000,
-          (edCtx.selectedCode?.length ?? 0) +
-            (edCtx.projectSummary?.length ?? 0) +
-            (edCtx.relevantFiles ?? []).reduce((acc, r) => acc + (r.snippet?.length ?? 0) + 120, 0) +
-            (edCtx.fileRefs ?? []).reduce((acc, r) => acc + (r.snippet?.length ?? 0) + 64, 0),
-        )
+      ? new TextEncoder().encode(JSON.stringify(edCtx)).length
       : 0;
     const attachmentBytesReserve = (input.files.length ? 30_000 : 0) + editorBytesReserve;
     const availableHistoryBytes = Math.max(
@@ -495,7 +489,14 @@ export const POST = route(async (req) => {
                     model_id: usedModelId,
                   }).catch(() => {});
                 }
-                if (streamedLength > 0) send({ reset: true });
+                // A visible partial answer is useful; resetting it and retrying
+                // the whole turn can erase or duplicate it. Verification failures
+                // below still reset unsafe/unverified output.
+                if (streamedLength > 0 && !signal.aborted) {
+                  throw new Problem(502, "Generation interrupted. Partial response preserved.", {
+                    code: "partial_stream_interrupted",
+                  });
+                }
                 throw stageErr;
               }
               const resolvedIn =
