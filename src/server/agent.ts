@@ -368,7 +368,8 @@ export function orchestrate(
       } catch (err) {
         // Graceful degradation: if Qwen synthesis fails during web research,
         // still return the verified cited excerpts directly instead of losing the search.
-        if (webMarkdown && !signal.aborted) {
+        if (webMarkdown && !signal.aborted &&
+            !(err instanceof Problem && err.code === "partial_stream_interrupted")) {
           return webMarkdown;
         }
         throw err;
@@ -397,6 +398,52 @@ export function stages(input: Job): readonly (readonly [string, string])[] {
       "Deliver a clear final Markdown report with Summary, Plan/Deliverables, Verification, and Limitations.",
     ],
   ];
+}
+
+/**
+ * Fit the exact serialized turn array to the existing Workers AI 24K-token
+ * guard (3 UTF-8 bytes/token). Keep the user's request and system instructions
+ * intact. Prefer attached evidence to old history; never silently truncate
+ * JSON/citation records or imply omitted documents were read.
+ */
+export function fitAgentContext(
+  system: string,
+  history: Turn[],
+  documents: string[],
+  userContent: (docs: string[], omitted?: boolean) => string,
+  verifiedResearch = false,
+  maxBytes = 72_000,
+): Turn[] {
+  const encoder = new TextEncoder();
+  const build = (from: number, docs: string[], omitted = false): Turn[] => [
+    { role: "system", content: system },
+    ...history.slice(from),
+    { role: "user", content: userContent(docs, omitted) },
+  ];
+  const fits = (turns: Turn[]) => encoder.encode(JSON.stringify(turns)).length <= maxBytes;
+  const full = build(0, documents);
+  if (fits(full)) return full;
+  if (fits(build(history.length, documents))) {
+    let low = 0, high = history.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (fits(build(mid, documents))) high = mid;
+      else low = mid + 1;
+    }
+    // Avoid starting a trimmed history with an assistant answer to a missing user turn.
+    while (low < history.length && history[low].role === "assistant") low++;
+    return build(low, documents);
+  }
+  if (verifiedResearch || !fits(build(history.length, [], documents.length > 0))) {
+    throw new Problem(413, "Shorten the request or attachments to fit the model context.", {
+      code: "context_too_large",
+    });
+  }
+  const selected: string[] = [];
+  for (const doc of documents) {
+    if (fits(build(history.length, [...selected, doc], true))) selected.push(doc);
+  }
+  return build(history.length, selected, selected.length < documents.length);
 }
 
 export async function execute(
@@ -541,33 +588,25 @@ export async function execute(
             fileRefPaths: ed.fileRefs?.map((r) => r.path),
           }
         : undefined,
-      skillContext: [
-        skillContext,
-        isPlainTurn && preferences ? `Preferences (data): ${preferences}` : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
+      skillContext,
       structured: input.structured && last,
     });
-    const userContent = isPlainTurn && !hasExtraDocs
-      ? input.prompt
-      : JSON.stringify({
-          request: input.prompt,
-          ...(preferences ? { preferences } : {}),
-          ...(allDocs.length ? { documents: allDocs } : {}),
-          ...(compactProposal ? { proposal: compactProposal } : {}),
-          previous: shared,
-          role: label,
-          task,
-        });
-    const messages: Turn[] = [
-      { role: "system", content: system },
-      ...history,
-      {
-        role: "user",
-        content: userContent,
-      },
-    ];
+    const userContent = (selectedDocs: string[], omitted = false) =>
+      isPlainTurn && !hasExtraDocs && !preferences
+        ? input.prompt
+        : JSON.stringify({
+            request: input.prompt,
+            ...(preferences ? { preferences } : {}),
+            ...(selectedDocs.length ? { documents: selectedDocs } : {}),
+            ...(omitted ? { contextNotice: "Some optional document context was omitted to fit the model input. Do not assume you have seen it." } : {}),
+            ...(compactProposal ? { proposal: compactProposal } : {}),
+            previous: shared,
+            role: label,
+            task,
+          });
+    const messages = boundedFreeTurn
+      ? fitAgentContext(system, history, allDocs, userContent, verifiedResearch)
+      : [{ role: "system", content: system }, ...history, { role: "user", content: userContent(allDocs) }] as Turn[];
     for (let attempt = 0; ; attempt++) {
       try {
         result = await run(label, messages, last, i, proposal, verifiedResearch);
@@ -577,6 +616,7 @@ export async function execute(
           attempt === 0 &&
           !signal.aborted &&
           err instanceof Problem &&
+          err.code !== "partial_stream_interrupted" &&
           (err.status === 502 || err.status === 503 || err.status === 504)
         ) {
           continue;
