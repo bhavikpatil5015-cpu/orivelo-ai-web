@@ -124,7 +124,15 @@ export const POST = route(async (req) => {
     // Byte-aware history budget inside the free Workers AI input window
     // (24K est tokens = ~72 KB JSON). Gives English chats up to 48K chars
     // while preventing Indic/CJK/Arabic (3 bytes/char) from hitting HTTP 413.
-    const attachmentBytesReserve = input.files.length ? 30_000 : 0;
+    const edCtx = input.clientContext?.editorContext;
+    const editorBytesReserve = edCtx
+      ? Math.min(
+          28_000,
+          (edCtx.selectedCode?.length ?? 0) +
+            (edCtx.fileRefs ?? []).reduce((acc, r) => acc + (r.snippet?.length ?? 0) + 64, 0),
+        )
+      : 0;
+    const attachmentBytesReserve = (input.files.length ? 30_000 : 0) + editorBytesReserve;
     const availableHistoryBytes = Math.max(
       0,
       68_000 - promptBytes - 6_000 - attachmentBytesReserve,

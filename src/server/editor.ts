@@ -1,0 +1,208 @@
+/**
+ * Orivelo AI — Server helpers for Phase 7.1 AI Code Editor APIs
+ *
+ * Uses the caller's authenticated Supabase client so PostgreSQL RLS
+ * (`user_id = (select auth.uid())`) enforces strict per-user isolation.
+ */
+
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { z } from "zod";
+import {
+  EDITOR_LIMITS,
+  computeContentHash,
+  detectLanguageFromPath,
+  utf8ByteLength,
+  validateEditorPath,
+} from "../lib/editor/paths.ts";
+import { Problem } from "./security.ts";
+
+export const uuidSchema = z.string().uuid();
+
+export const editorPathSchema = z
+  .string()
+  .min(1)
+  .max(EDITOR_LIMITS.MAX_PATH_LENGTH)
+  .refine((val) => validateEditorPath(val).ok, {
+    message: "Invalid or unsafe file path.",
+  });
+
+export const createProjectSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(500).default(""),
+  template: z
+    .enum(["empty", "typescript", "python", "web", "sql-notes"])
+    .optional(),
+});
+
+export const updateProjectSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+});
+
+export const saveFileSchema = z.object({
+  path: editorPathSchema,
+  kind: z.enum(["file", "folder"]).default("file"),
+  content: z.string().max(EDITOR_LIMITS.MAX_FILE_BYTES).default(""),
+  language: z.string().trim().min(1).max(40).optional(),
+  expectedRevision: z.int().min(1).nullable().optional(),
+  summary: z.string().max(200).optional(),
+});
+
+export const fileActionSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("rename"),
+    oldPath: editorPathSchema,
+    newPath: editorPathSchema,
+  }),
+  z.object({
+    action: z.literal("batch_import"),
+    files: z
+      .array(
+        z.object({
+          path: editorPathSchema,
+          kind: z.enum(["file", "folder"]).default("file"),
+          content: z.string().max(EDITOR_LIMITS.MAX_FILE_BYTES).default(""),
+          language: z.string().trim().min(1).max(40).optional(),
+        }),
+      )
+      .min(1)
+      .max(100),
+  }),
+]);
+
+export const restoreRevisionSchema = z.object({
+  path: editorPathSchema,
+  revision: z.int().min(1),
+});
+
+export function mapEditorDbError(err: unknown): never {
+  const e = (err && typeof err === "object" ? err : {}) as {
+    code?: string;
+    message?: string;
+  };
+  const code = String(e.code ?? "");
+  const msg = String(e.message ?? "");
+
+  if (
+    code === "PGRST205" ||
+    code === "PGRST202" ||
+    code === "42P01" ||
+    code === "42883" ||
+    /relation.*editor_.*does not exist|could not find the table.*editor_|could not find the function.*editor_/i.test(
+      msg,
+    )
+  ) {
+    throw new Problem(
+      503,
+      "Editor cloud tables are not migrated yet. Changes remain saved locally in your browser.",
+      { code: "migration_pending" },
+    );
+  }
+  if (msg.includes("editor_revision_conflict") || code === "40001") {
+    throw new Problem(
+      409,
+      "This file was modified elsewhere. Refresh to review the latest revision.",
+      { code: "revision_conflict" },
+    );
+  }
+  if (msg.includes("editor_path_conflict") || code === "23505") {
+    throw new Problem(409, "A file or folder already exists at that path.", {
+      code: "path_conflict",
+    });
+  }
+  if (msg.includes("editor_project_not_found") || code === "42501") {
+    throw new Problem(404, "Project not found.", { code: "not_found" });
+  }
+  if (msg.includes("editor_path_not_found") || code === "P0002") {
+    throw new Problem(404, "File or folder not found.", { code: "not_found" });
+  }
+  if (
+    msg.includes("editor_project_file_limit") ||
+    msg.includes("editor_project_size_limit") ||
+    msg.includes("editor_file_too_large")
+  ) {
+    throw new Problem(413, "Project or file size quota exceeded.", {
+      code: "quota_exceeded",
+    });
+  }
+  if (
+    msg.includes("editor_invalid_path") ||
+    msg.includes("editor_cannot_move_into_self") ||
+    msg.includes("editor_kind_mismatch") ||
+    code === "22023"
+  ) {
+    throw new Problem(400, "Invalid path or file operation.", {
+      code: "invalid_path",
+    });
+  }
+  throw new Problem(503, "Editor storage is temporarily unavailable.", {
+    code: "editor_storage_error",
+  });
+}
+
+export async function saveEditorFileRecord(
+  client: SupabaseClient,
+  projectId: string,
+  input: {
+    path: string;
+    kind: "file" | "folder";
+    content: string;
+    language?: string;
+    expectedRevision?: number | null;
+    summary?: string;
+  },
+) {
+  const checked = validateEditorPath(input.path);
+  if (!checked.ok) {
+    throw new Problem(400, checked.reason, { code: "invalid_path" });
+  }
+  const cleanContent = input.kind === "folder" ? "" : input.content;
+  const bytes = utf8ByteLength(cleanContent);
+  if (bytes > EDITOR_LIMITS.MAX_FILE_BYTES) {
+    throw new Problem(413, "File exceeds the 512 KiB limit.", {
+      code: "quota_exceeded",
+    });
+  }
+  const language = input.language?.trim() || detectLanguageFromPath(checked.path);
+  const hash = input.kind === "folder" ? "" : await computeContentHash(cleanContent);
+
+  const { data, error } = await client.rpc("editor_save_file", {
+    p_project_id: projectId,
+    p_path: checked.path,
+    p_kind: input.kind,
+    p_content: cleanContent,
+    p_language: language,
+    p_content_hash: hash,
+    p_expected_revision: input.expectedRevision ?? null,
+    p_summary: input.summary ?? "",
+  });
+  if (error) mapEditorDbError(error);
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    throw new Problem(503, "Failed to save file.");
+  }
+  return {
+    id: String(row.file_id),
+    path: checked.path,
+    kind: input.kind,
+    language,
+    byteSize: Number(row.byte_size ?? bytes),
+    contentHash: hash,
+    revision: Number(row.file_revision ?? 1),
+    projectRevision: Number(row.project_revision ?? 1),
+    updatedAt: String(row.updated_at ?? new Date().toISOString()),
+  };
+}
+
+export function serializeProject(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    name: String(row.name),
+    description: String(row.description ?? ""),
+    defaultBranch: String(row.default_branch ?? "main"),
+    revision: Number(row.revision ?? 1),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}

@@ -3,6 +3,7 @@
 /* Hallmark · waive 64: monospace is real material in the IDE, diffs, terminals, and file paths */
 
 @import "tailwindcss" source("..");
+@import "./editor.css";
 
 /* ==========================================================================
    OKLCH Dual-Mode Monochrome Token System

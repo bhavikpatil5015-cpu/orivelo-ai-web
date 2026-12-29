@@ -1,0 +1,346 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import { PGlite } from "@electric-sql/pglite";
+
+import {
+  buildFileTree,
+  detectLanguageFromPath,
+  remapMovedPath,
+  validateEditorPath,
+} from "../src/lib/editor/paths.ts";
+import {
+  detectEditorIntent,
+  parseEditorEvent,
+  shouldAutoOpenEditor,
+} from "../src/lib/editor/events.ts";
+import {
+  computeLayoutMode,
+  initialWorkspacePanelState,
+  workspacePanelReducer,
+} from "../src/lib/editor/workspace-state.ts";
+import {
+  crc32,
+  exportProjectToZip,
+  importProjectFromZip,
+} from "../src/lib/editor/zip.ts";
+import { buildTemplateFiles } from "../src/lib/editor/templates.ts";
+import { buildOriveloSystemPrompt } from "../src/lib/system-context.ts";
+import { execute } from "../src/server/agent.ts";
+
+test("validateEditorPath blocks traversal, unsafe chars, reserved names, and excessive depth", () => {
+  assert.deepEqual(validateEditorPath("src/index.ts"), { ok: true, path: "src/index.ts" });
+  assert.deepEqual(validateEditorPath("README.md"), { ok: true, path: "README.md" });
+  assert.equal(validateEditorPath("../secret.txt").ok, false);
+  assert.equal(validateEditorPath("src/../secret.txt").ok, false);
+  assert.equal(validateEditorPath("/etc/passwd").ok, false);
+  assert.equal(validateEditorPath("src\\index.ts").ok, false);
+  assert.equal(validateEditorPath("src/index.ts/").ok, false);
+  assert.equal(validateEditorPath("C:windows/system.ini").ok, false);
+  assert.equal(validateEditorPath("src/CON.txt").ok, false);
+  assert.equal(validateEditorPath("src/file\0.ts").ok, false);
+  assert.equal(validateEditorPath("a/b/c/d/e/f/g/h/i/j/k/l/m.ts").ok, false);
+  assert.equal(validateEditorPath("src/trailing.").ok, false);
+});
+
+test("detectLanguageFromPath, remapMovedPath, and buildFileTree handle common languages and sorting", () => {
+  assert.equal(detectLanguageFromPath("src/app.ts"), "typescript");
+  assert.equal(detectLanguageFromPath("src/App.tsx"), "tsx");
+  assert.equal(detectLanguageFromPath("main.js"), "javascript");
+  assert.equal(detectLanguageFromPath("Button.jsx"), "jsx");
+  assert.equal(detectLanguageFromPath("script.py"), "python");
+  assert.equal(detectLanguageFromPath("index.html"), "html");
+  assert.equal(detectLanguageFromPath("styles.css"), "css");
+  assert.equal(detectLanguageFromPath("package.json"), "json");
+  assert.equal(detectLanguageFromPath("schema.sql"), "sql");
+  assert.equal(detectLanguageFromPath("README.md"), "markdown");
+
+  assert.equal(remapMovedPath("src/a/b.ts", "src/a", "lib/x"), "lib/x/b.ts");
+  assert.equal(remapMovedPath("src/ab.ts", "src/a", "lib/x"), "src/ab.ts");
+
+  const tree = buildFileTree([
+    { id: "1", projectId: "p", path: "README.md", kind: "file", language: "markdown", content: "", byteSize: 0, contentHash: "", revision: 1, updatedAt: "" },
+    { id: "2", projectId: "p", path: "src/index.ts", kind: "file", language: "typescript", content: "", byteSize: 0, contentHash: "", revision: 1, updatedAt: "" },
+    { id: "3", projectId: "p", path: "app.css", kind: "file", language: "css", content: "", byteSize: 0, contentHash: "", revision: 1, updatedAt: "" },
+  ]);
+  assert.equal(tree[0].name, "src");
+  assert.equal(tree[0].kind, "folder");
+  assert.equal(tree[1].name, "app.css");
+  assert.equal(tree[2].name, "README.md");
+});
+
+test("editor event validation and intent detection stay strict and safe", () => {
+  assert.deepEqual(
+    parseEditorEvent(JSON.stringify({ type: "open_file", path: "src/index.ts", line: 12 })),
+    { type: "open_file", path: "src/index.ts", line: 12 },
+  );
+  assert.equal(
+    parseEditorEvent(JSON.stringify({ type: "open_file", path: "../../etc/passwd" })),
+    null,
+  );
+  assert.equal(
+    parseEditorEvent(JSON.stringify({ type: "exec_shell", command: "rm -rf /" })),
+    null,
+  );
+  assert.equal(parseEditorEvent("{broken json"), null);
+
+  assert.equal(detectEditorIntent("What is the weather in Tokyo?"), "general_chat");
+  assert.equal(shouldAutoOpenEditor("general_chat"), false);
+
+  assert.equal(detectEditorIntent("Create a new TypeScript app with login"), "project_creation");
+  assert.equal(shouldAutoOpenEditor("project_creation"), true);
+
+  assert.equal(detectEditorIntent("Debug this TypeError in my function"), "debugging");
+  assert.equal(shouldAutoOpenEditor("debugging"), true);
+
+  assert.equal(detectEditorIntent("Edit src/index.ts to export greet"), "file_editing");
+  assert.equal(shouldAutoOpenEditor("file_editing"), true);
+});
+
+test("workspace state controller respects manual lock/close and classifies all breakpoints", () => {
+  let state = initialWorkspacePanelState;
+
+  // Unlocked + no manual close -> auto-opens for project creation
+  state = workspacePanelReducer(state, { type: "APPLY_INTENT", intent: "project_creation", autoOpen: true });
+  assert.equal(state.panelOpen, true);
+
+  // Manual close sets manualOverride='closed' -> next intent MUST NOT override!
+  state = workspacePanelReducer(state, { type: "SET_OPEN", open: false, manual: true });
+  assert.equal(state.panelOpen, false);
+  state = workspacePanelReducer(state, { type: "APPLY_INTENT", intent: "debugging", autoOpen: true });
+  assert.equal(state.panelOpen, false);
+
+  // Manual open + lock -> never auto-overridden
+  state = workspacePanelReducer(state, { type: "SET_OPEN", open: true, manual: true });
+  state = workspacePanelReducer(state, { type: "SET_LOCKED", locked: true });
+  assert.equal(state.panelLocked, true);
+
+  // Multi-file tabs + rename + delete subtree
+  state = workspacePanelReducer(state, { type: "OPEN_FILE", path: "src/a.ts" });
+  state = workspacePanelReducer(state, { type: "OPEN_FILE", path: "src/b.ts" });
+  state = workspacePanelReducer(state, { type: "OPEN_FILE", path: "README.md" });
+  state = workspacePanelReducer(state, { type: "RENAME_PATH", oldPath: "src", newPath: "lib" });
+  assert.deepEqual(state.openFilePaths, ["lib/a.ts", "lib/b.ts", "README.md"]);
+  state = workspacePanelReducer(state, { type: "DELETE_PATH", path: "lib" });
+  assert.deepEqual(state.openFilePaths, ["README.md"]);
+  assert.equal(state.activeFilePath, "README.md");
+
+  // Breakpoint verification across 360, 390, 412, 768, 1024, 1440, 1920
+  assert.equal(computeLayoutMode(360, 740), "mobile-portrait");
+  assert.equal(computeLayoutMode(390, 844), "mobile-portrait");
+  assert.equal(computeLayoutMode(412, 915), "mobile-portrait");
+  assert.equal(computeLayoutMode(768, 1024), "tablet");
+  assert.equal(computeLayoutMode(844, 390), "mobile-landscape-split");
+  assert.equal(computeLayoutMode(1024, 768), "laptop");
+  assert.equal(computeLayoutMode(1440, 900), "large-desktop");
+  assert.equal(computeLayoutMode(1920, 1080), "large-desktop");
+});
+
+test("ZIP export and import round-trip safely and reject tampered/unsafe archives", async () => {
+  const starter = buildTemplateFiles("typescript", "DemoApp").map((f) => ({
+    path: `DemoApp/${f.path}`,
+    content: f.content,
+  }));
+  starter.push({ path: "DemoApp/docs/नमस्ते.md", content: "# नमस्ते\nMultilingual UTF-8 content." });
+
+  const archive = await exportProjectToZip(starter);
+  assert.ok(archive.byteLength > 100);
+
+  const imported = await importProjectFromZip(archive);
+  assert.equal(imported.files.length, starter.length);
+  assert.equal(imported.skipped.length, 0);
+  // Common top-level wrapper folder stripped automatically
+  assert.ok(imported.files.some((f) => f.path === "src/index.ts"));
+  assert.ok(imported.files.some((f) => f.path === "docs/नमस्ते.md"));
+
+  // Corrupted file payload byte must fail CRC32 integrity check
+  const tampered = new Uint8Array(archive);
+  tampered[50] ^= 0xff;
+  await assert.rejects(() => importProjectFromZip(tampered));
+
+  // Verify CRC32 determinism
+  assert.equal(crc32(new TextEncoder().encode("123456789")), 0xcbf43926);
+
+  // Empty buffer must fail
+  await assert.rejects(() => importProjectFromZip(new Uint8Array(0)));
+});
+
+test("editor SQL migration enforces strict per-user RLS, ownership, revisions, rename & delete", async () => {
+  const db = new PGlite();
+  await db.exec(`
+    create schema if not exists auth;
+    create role anon;
+    create role authenticated;
+    create table auth.users (id uuid primary key);
+    insert into auth.users values
+      ('00000000-0000-4000-8000-00000000000a'),
+      ('00000000-0000-4000-8000-00000000000b');
+    create or replace function auth.uid() returns uuid language sql stable as $$
+      select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+    $$;
+    grant usage on schema auth to anon, authenticated;
+    grant usage on schema public to anon, authenticated;
+    grant execute on function auth.uid() to anon, authenticated;
+  `);
+
+  const sql = fs.readFileSync(
+    "supabase/migrations/20261229140000_editor_foundation.sql",
+    "utf8",
+  );
+  await db.exec(sql);
+
+  // Act as User A
+  await db.exec(`
+    set role authenticated;
+    set request.jwt.claim.sub = '00000000-0000-4000-8000-00000000000a';
+  `);
+  const projRes = await db.query(
+    `insert into public.editor_projects (user_id, name) values (auth.uid(), 'Alpha') returning id`,
+  );
+  const projectId = projRes.rows[0].id;
+
+  const save1 = await db.query(
+    `select * from public.editor_save_file($1, 'src/index.ts', 'file', 'const x = 1;', 'typescript', 'h1', null, 'init')`,
+    [projectId],
+  );
+  assert.equal(save1.rows[0].file_revision, 1);
+
+  const save2 = await db.query(
+    `select * from public.editor_save_file($1, 'src/index.ts', 'file', 'const x = 2;', 'typescript', 'h2', 1, 'update')`,
+    [projectId],
+  );
+  assert.equal(save2.rows[0].file_revision, 2);
+
+  // Stale expected_revision must fail with conflict
+  await assert.rejects(() =>
+    db.query(
+      `select * from public.editor_save_file($1, 'src/index.ts', 'file', 'stale', 'typescript', 'h3', 1, 'stale')`,
+      [projectId],
+    ),
+  );
+
+  // Revision snapshot recorded
+  const revs = await db.query(`select revision, content from public.editor_file_revisions`);
+  assert.equal(revs.rows.length, 1);
+  assert.equal(revs.rows[0].revision, 1);
+  assert.equal(revs.rows[0].content, "const x = 1;");
+
+  // Path traversal blocked by CHECK & RPC
+  await assert.rejects(() =>
+    db.query(
+      `select * from public.editor_save_file($1, '../evil.ts', 'file', 'bad', 'typescript', 'hb', null, '')`,
+      [projectId],
+    ),
+  );
+
+  // Rename folder subtree
+  await db.query(
+    `select * from public.editor_save_file($1, 'src', 'folder', '', 'plaintext', '', null, '')`,
+    [projectId],
+  );
+  const moved = await db.query(
+    `select * from public.editor_rename_path($1, 'src', 'lib')`,
+    [projectId],
+  );
+  assert.equal(moved.rows[0].moved_count, 2);
+
+  // Act as User B — MUST NOT see or touch User A's project/files
+  await db.exec(`set request.jwt.claim.sub = '00000000-0000-4000-8000-00000000000b';`);
+  const seenProjects = await db.query(`select * from public.editor_projects`);
+  const seenFiles = await db.query(`select * from public.editor_files`);
+  assert.equal(seenProjects.rows.length, 0);
+  assert.equal(seenFiles.rows.length, 0);
+
+  await assert.rejects(() =>
+    db.query(
+      `select * from public.editor_save_file($1, 'hack.ts', 'file', 'evil', 'typescript', 'he', null, '')`,
+      [projectId],
+    ),
+  );
+
+  // User A can cleanly delete subtree
+  await db.exec(`set request.jwt.claim.sub = '00000000-0000-4000-8000-00000000000a';`);
+  const deleted = await db.query(
+    `select * from public.editor_delete_path($1, 'lib')`,
+    [projectId],
+  );
+  assert.equal(deleted.rows[0].deleted_count, 2);
+});
+
+test("chat integration preserves honest baseline prompt and attaches editor context safely", async () => {
+  const baseline = buildOriveloSystemPrompt({
+    mode: "assistant",
+    prompt: "Hi",
+    tools: { tavilyConfigured: false, browserEnabled: false, supabaseConfigured: true },
+  });
+  assert.match(baseline, /no IDE, terminal, sandbox, shell, or code execution/i);
+  assert.doesNotMatch(baseline, /Connected Editor Panel/);
+
+  const withEditor = buildOriveloSystemPrompt({
+    mode: "assistant",
+    prompt: "Explain this function",
+    tools: { tavilyConfigured: false, browserEnabled: false, supabaseConfigured: true },
+    editorContext: {
+      projectName: "Alpha",
+      activeFilePath: "src/index.ts",
+      selectedRange: { startLine: 2, endLine: 10, language: "typescript" },
+      fileRefPaths: ["src/utils.ts"],
+    },
+  });
+  assert.match(withEditor, /Connected Editor Panel/);
+  assert.match(withEditor, /project="Alpha"/);
+  assert.match(withEditor, /src\/index\.ts/);
+  assert.match(withEditor, /orivelo-editor/);
+
+  let capturedUser = "";
+  await execute(
+    {
+      request: "00000000-0000-4000-8000-000000000009",
+      kind: "assistant",
+      prompt: "Explain this",
+      conversation: "conv-1",
+      promptId: "p-1",
+      files: [],
+      structured: false,
+      clientContext: {
+        editorContext: {
+          projectId: "proj-1",
+          projectName: "Alpha",
+          activeFilePath: "src/index.ts",
+          selectedCode: "export const a = 1;",
+          selectedLanguage: "typescript",
+          selectedStartLine: 1,
+          selectedEndLine: 1,
+          fileRefs: [{ path: "README.md", language: "markdown", snippet: "# Alpha" }],
+        },
+      },
+    },
+    [],
+    [],
+    "",
+    new AbortController().signal,
+    async (_label, messages) => {
+      capturedUser = messages.at(-1)?.content ?? "";
+      return "Looks clean.";
+    },
+    true,
+  );
+  assert.match(capturedUser, /EDITOR SELECTION/);
+  assert.match(capturedUser, /export const a = 1;/);
+  assert.match(capturedUser, /EDITOR FILE REF/);
+});
+
+test("editor UI avoids window.prompt/confirm/alert and keeps legacy studio_push locked", () => {
+  const editorFiles = [
+    "src/components/workspace/editor/editor-panel.tsx",
+    "src/components/workspace/editor/file-explorer.tsx",
+    "src/components/workspace/editor/code-editor.tsx",
+    "src/components/workspace/editor/use-editor-store.ts",
+    "src/components/workspace/editor/use-workspace-layout.ts",
+  ];
+  for (const file of editorFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(content, /window\.(prompt|confirm|alert)\s*\(/, file);
+    assert.doesNotMatch(content, /studio_push|studio_projects|engine_jobs|cloud_sandboxes/i, file);
+  }
+});

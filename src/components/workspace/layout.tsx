@@ -1,19 +1,38 @@
 "use client";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Menu, RefreshCw, WifiOff, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Code2, Menu, RefreshCw, WifiOff, X } from "lucide-react";
 import {
   initialState,
   type Conversation,
   type Mode,
   type View,
 } from "@/lib/workspace";
+import {
+  detectEditorIntent,
+  shouldAutoOpenEditor,
+  type EditorEvent,
+} from "@/lib/editor/events";
+import type {
+  EditorChatContext,
+  EditorFileEntry,
+  EditorFileRef,
+  EditorSelectionRef,
+} from "@/lib/editor/types";
 import { NavRail } from "./nav-rail";
 import { Sidebar, names } from "./sidebar";
 import { useWorkspace } from "./use-workspace";
 import { useConversations } from "./use-conversations";
 import { clearAllConversationsLocal, onConversationDeletedLocal } from "@/lib/data-controls";
 import { AgentWorkspace, AssistantWorkspace } from "./chat-workspace";
+import { useWorkspaceLayout } from "./editor/use-workspace-layout";
+import { useEditorStore } from "./editor/use-editor-store";
+import type { CodeEditorHandle } from "./editor/code-editor";
+import {
+  EXPLORER_MIN_WIDTH,
+  PANEL_MAX_WIDTH,
+  PANEL_MIN_WIDTH,
+} from "@/lib/editor/workspace-state";
 
 const Modules = dynamic(() => import("./modules").then((m) => m.Modules), {
   loading: () => (
@@ -22,6 +41,24 @@ const Modules = dynamic(() => import("./modules").then((m) => m.Modules), {
     </div>
   ),
 });
+
+// Lazy-load the CodeMirror 6 editor panel only when opened.
+const EditorPanel = dynamic(
+  () => import("./editor/editor-panel").then((m) => m.EditorPanel),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        className="ed-panel ed-placeholder muted"
+        style={{ width: 480 }}
+        role="status"
+        aria-busy="true"
+      >
+        Loading Code Editor…
+      </div>
+    ),
+  },
+);
 
 export function Workspace({
   userId,
@@ -53,7 +90,27 @@ export function Workspace({
   const [mobile, setMobile] = useState(false);
   const menuButton = useRef<HTMLButtonElement>(null);
   const drawer = useRef<HTMLDivElement>(null);
+  const editorHandleRef = useRef<CodeEditorHandle | null>(null);
   const isChat = view === "assistant" || view === "agent";
+
+  const {
+    layout,
+    dispatch: dispatchLayout,
+    layoutMode,
+    effectivePanelWidth,
+    isResizing,
+    startResize,
+    onResizeMove,
+    endResize,
+    onResizeKeyDown,
+    saveScroll,
+    applyIntent,
+    isMobilePortrait,
+  } = useWorkspaceLayout(userId);
+
+  const [editorSelection, setEditorSelection] = useState<EditorSelectionRef | null>(null);
+  const [attachedSelection, setAttachedSelection] = useState<EditorSelectionRef | null>(null);
+  const [attachedFileRefs, setAttachedFileRefs] = useState<EditorFileRef[]>([]);
 
   const closeMenu = useCallback(() => {
     setMobile(false);
@@ -61,6 +118,46 @@ export function Workspace({
       if (menuButton.current?.getClientRects().length) menuButton.current.focus();
     });
   }, []);
+
+  const flashRef = useRef<(text: string) => void>(() => {});
+  const editor = useEditorStore(userId, layout.activeProjectId, (msg) =>
+    flashRef.current(msg),
+  );
+
+  const activeProject = useMemo(
+    () => editor.projects.find((p) => p.id === layout.activeProjectId) ?? null,
+    [editor.projects, layout.activeProjectId],
+  );
+
+  const getEditorContext = useCallback((): EditorChatContext | undefined => {
+    if (!activeProject && !attachedSelection && attachedFileRefs.length === 0) {
+      return undefined;
+    }
+    return {
+      projectId: activeProject?.id,
+      projectName: activeProject?.name,
+      activeFilePath: layout.activeFilePath ?? undefined,
+      openFilePaths: layout.openFilePaths.slice(0, 10),
+      selection: attachedSelection ?? undefined,
+      fileRefs: attachedFileRefs.length > 0 ? attachedFileRefs : undefined,
+    };
+  }, [activeProject, layout.activeFilePath, layout.openFilePaths, attachedSelection, attachedFileRefs]);
+
+  const onPromptIntent = useCallback(
+    (promptText: string) => {
+      const intent = detectEditorIntent(promptText);
+      if (intent !== "general_chat") {
+        applyIntent(intent, shouldAutoOpenEditor(intent));
+      }
+    },
+    [applyIntent],
+  );
+
+  const editorHooks = useMemo(
+    () => ({ getEditorContext, onPromptIntent }),
+    [getEditorContext, onPromptIntent],
+  );
+
   const chat = useConversations(
     state.conversations,
     current,
@@ -68,8 +165,12 @@ export function Workspace({
     update,
     userId,
     setCurrentId,
+    editorHooks,
   );
-  const { notice, discard } = chat;
+  const { notice, discard, flash } = chat;
+  useEffect(() => {
+    flashRef.current = flash;
+  }, [flash]);
 
   const navigate = useCallback(
     (v: View, fresh = false) => {
@@ -141,6 +242,139 @@ export function Workspace({
     chat.clearDrafts();
   }
 
+  const handleSelectFile = useCallback(
+    (path: string) => {
+      dispatchLayout({ type: "OPEN_FILE", path, openPanel: true });
+      if (layout.activeProjectId) {
+        void editor.ensureFileLoaded(layout.activeProjectId, path);
+      }
+    },
+    [dispatchLayout, layout.activeProjectId, editor],
+  );
+
+  const handleCreateProject = useCallback(
+    async (
+      name: string,
+      template: Parameters<typeof editor.createProject>[1],
+      description?: string,
+    ) => {
+      const created = await editor.createProject(name, template, description);
+      if (created) {
+        setAttachedFileRefs([]);
+        setAttachedSelection(null);
+        dispatchLayout({ type: "SET_PROJECT", projectId: created.project.id });
+        dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+        if (created.initialFile) {
+          dispatchLayout({ type: "OPEN_FILE", path: created.initialFile, openPanel: true });
+        }
+      }
+    },
+    [editor, dispatchLayout],
+  );
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string) => {
+      await editor.deleteProject(projectId);
+      if (layout.activeProjectId === projectId) {
+        setAttachedFileRefs([]);
+        setAttachedSelection(null);
+        dispatchLayout({ type: "SET_PROJECT", projectId: null });
+      }
+    },
+    [editor, layout.activeProjectId, dispatchLayout],
+  );
+
+  const handleAttachFileToChat = useCallback(
+    (file: EditorFileEntry) => {
+      setAttachedFileRefs((prev) => {
+        if (prev.some((r) => r.filePath === file.path)) {
+          return prev.filter((r) => r.filePath !== file.path);
+        }
+        if (prev.length >= 5) {
+          flash("You can attach up to 5 editor file references per message.");
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            filePath: file.path,
+            language: file.language,
+            snippet: file.content.slice(0, 4000),
+          },
+        ];
+      });
+      if (isMobilePortrait) {
+        dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
+      }
+    },
+    [flash, isMobilePortrait, dispatchLayout],
+  );
+
+  const handleAttachSelectionToChat = useCallback(
+    (sel: EditorSelectionRef) => {
+      setAttachedSelection(sel);
+      flash(`Attached ${sel.filePath}:${sel.startLine}-${sel.endLine} to chat.`);
+      if (isMobilePortrait) {
+        dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
+      }
+    },
+    [flash, isMobilePortrait, dispatchLayout],
+  );
+
+  const handleEditorEvent = useCallback(
+    (event: EditorEvent) => {
+      if (event.type === "navigate_panel") {
+        if (event.panel === "chat") {
+          dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
+        } else if (event.panel === "fullscreen") {
+          dispatchLayout({ type: "SET_FULLSCREEN", fullscreen: true });
+        } else if (event.panel === "files") {
+          dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+          dispatchLayout({ type: "SET_EXPLORER_OPEN", open: true });
+          dispatchLayout({ type: "SET_TAB", tab: "files" });
+        } else {
+          dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+          dispatchLayout({ type: "SET_TAB", tab: "editor" });
+        }
+        return;
+      }
+      if (event.type === "create_project") {
+        void handleCreateProject(
+          event.name,
+          event.template ?? "typescript",
+          event.description ?? "",
+        );
+        return;
+      }
+      if (event.type === "open_file") {
+        const targetProject = event.projectId ?? layout.activeProjectId;
+        if (event.projectId && event.projectId !== layout.activeProjectId) {
+          dispatchLayout({ type: "SET_PROJECT", projectId: event.projectId });
+        }
+        dispatchLayout({ type: "OPEN_FILE", path: event.path, openPanel: true });
+        if (targetProject) {
+          void editor.ensureFileLoaded(targetProject, event.path);
+        }
+        if (event.line) {
+          setTimeout(() => editorHandleRef.current?.jumpToLine(event.line!), 160);
+        }
+      }
+    },
+    [dispatchLayout, handleCreateProject, layout.activeProjectId, editor],
+  );
+
+  // Sync activeProjectId to first available project when panel opens with none selected
+  useEffect(() => {
+    if (
+      layout.panelOpen &&
+      !layout.activeProjectId &&
+      editor.projects.length > 0 &&
+      !editor.loadingProjects
+    ) {
+      dispatchLayout({ type: "SET_PROJECT", projectId: editor.projects[0].id });
+    }
+  }, [layout.panelOpen, layout.activeProjectId, editor.projects, editor.loadingProjects, dispatchLayout]);
+
   useEffect(() => {
     if (!mobile) return;
     drawer.current?.querySelector<HTMLButtonElement>(".drawer-close")?.focus();
@@ -188,6 +422,8 @@ export function Workspace({
           ? "New agent task"
           : "New chat"
         : names[view];
+
+  const showEditorPanel = isChat && layout.panelOpen;
 
   return (
     <div className={`workspace ${isChat ? "workspace-chat" : "workspace-module"}`}>
@@ -243,6 +479,24 @@ export function Workspace({
             </button>
             <strong className="app-top-title">{ready ? title : ""}</strong>
           </div>
+          {isChat && (
+            <div className="app-top-right">
+              <button
+                type="button"
+                className={`ed-toggle-btn ${showEditorPanel ? "is-active" : ""}`}
+                aria-label={showEditorPanel ? "Close code editor" : "Open code editor"}
+                aria-pressed={showEditorPanel}
+                title="Toggle AI Code Editor"
+                onClick={() => dispatchLayout({ type: "TOGGLE_OPEN" })}
+              >
+                <Code2 size={14} aria-hidden="true" />
+                <span className="ed-toggle-label">Editor</span>
+                {editor.hasDirtyFiles && (
+                  <span className="ed-toggle-dot" aria-label="Unsaved changes" />
+                )}
+              </button>
+            </div>
+          )}
         </header>
 
         {warning && (syncState === "error" || syncState === "offline") && (
@@ -262,7 +516,13 @@ export function Workspace({
           </div>
         )}
 
-        <div className="app-workspace-row">
+        <div
+          className={`app-workspace-row ${isResizing ? "is-resizing" : ""} ${
+            showEditorPanel && layout.panelFullscreen && !isMobilePortrait
+              ? "has-fullscreen-editor"
+              : ""
+          }`}
+        >
           <main className="app-content">
             {!ready ? null : view === "assistant" ? (
               <AssistantWorkspace
@@ -272,6 +532,13 @@ export function Workspace({
                 displayName={state.name}
                 onModeChange={handleModeChange}
                 onOpenAutomations={() => navigate("automations")}
+                editorFileRefs={attachedFileRefs}
+                editorSelection={attachedSelection}
+                onRemoveEditorRef={(path) =>
+                  setAttachedFileRefs((prev) => prev.filter((r) => r.filePath !== path))
+                }
+                onRemoveEditorSelection={() => setAttachedSelection(null)}
+                onEditorEvent={handleEditorEvent}
               />
             ) : view === "agent" ? (
               <AgentWorkspace
@@ -281,6 +548,13 @@ export function Workspace({
                 displayName={state.name}
                 onModeChange={handleModeChange}
                 onOpenAutomations={() => navigate("automations")}
+                editorFileRefs={attachedFileRefs}
+                editorSelection={attachedSelection}
+                onRemoveEditorRef={(path) =>
+                  setAttachedFileRefs((prev) => prev.filter((r) => r.filePath !== path))
+                }
+                onRemoveEditorSelection={() => setAttachedSelection(null)}
+                onEditorEvent={handleEditorEvent}
               />
             ) : (
               <Modules
@@ -303,6 +577,123 @@ export function Workspace({
               />
             )}
           </main>
+
+          {showEditorPanel && !isMobilePortrait && !layout.panelFullscreen && (
+            <button
+              type="button"
+              className={`ed-resizer ${layout.panelLocked ? "is-locked" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize code editor panel"
+              aria-valuemin={PANEL_MIN_WIDTH}
+              aria-valuemax={PANEL_MAX_WIDTH}
+              aria-valuenow={layout.panelWidth}
+              onPointerDown={startResize}
+              onPointerMove={onResizeMove}
+              onPointerUp={endResize}
+              onPointerCancel={endResize}
+              onKeyDown={onResizeKeyDown}
+            />
+          )}
+
+          {showEditorPanel && (
+            <div
+              className="ed-panel-slot"
+              style={
+                isMobilePortrait
+                  ? { display: "contents" }
+                  : {
+                      width: effectivePanelWidth,
+                      minWidth: layout.panelFullscreen ? 0 : EXPLORER_MIN_WIDTH + 140,
+                      display: "flex",
+                      flex: layout.panelFullscreen ? "1 1 100%" : "0 0 auto",
+                      minHeight: 0,
+                    }
+              }
+            >
+              <EditorPanel
+                theme={state.theme}
+                layout={layout}
+                layoutMode={layoutMode}
+                projects={editor.projects}
+                files={editor.files}
+                loadingProjects={editor.loadingProjects}
+                loadingFiles={editor.loadingFiles}
+                syncMode={editor.syncMode}
+                cloudNotice={editor.cloudNotice}
+                hasDirtyFiles={editor.hasDirtyFiles}
+                revisions={editor.revisions}
+                loadingRevisions={editor.loadingRevisions}
+                selection={editorSelection}
+                attachedRefs={attachedFileRefs}
+                onClose={() => dispatchLayout({ type: "SET_OPEN", open: false, manual: true })}
+                onToggleFullscreen={() => dispatchLayout({ type: "TOGGLE_FULLSCREEN" })}
+                onToggleLocked={() => dispatchLayout({ type: "TOGGLE_LOCKED" })}
+                onToggleExplorer={() => dispatchLayout({ type: "TOGGLE_EXPLORER" })}
+                onSetTab={(tab) => dispatchLayout({ type: "SET_TAB", tab })}
+                onSelectProject={(projectId) => {
+                  setAttachedFileRefs([]);
+                  setAttachedSelection(null);
+                  dispatchLayout({ type: "SET_PROJECT", projectId });
+                }}
+                onCreateProject={handleCreateProject}
+                onDeleteProject={handleDeleteProject}
+                onSelectFile={handleSelectFile}
+                onCloseFile={(path) => dispatchLayout({ type: "CLOSE_FILE", path })}
+                onChangeFile={(path, content) => {
+                  if (layout.activeProjectId) {
+                    editor.updateFileContent(layout.activeProjectId, path, content);
+                  }
+                }}
+                onSaveFile={(path) => {
+                  if (layout.activeProjectId) {
+                    void editor.persistFileNow(layout.activeProjectId, path);
+                  }
+                }}
+                onCreateEntry={async (path, kind) => {
+                  if (!layout.activeProjectId) return null;
+                  return editor.createEntry(layout.activeProjectId, path, kind);
+                }}
+                onRenamePath={async (oldPath, newPath) => {
+                  if (!layout.activeProjectId) return null;
+                  const moved = await editor.renamePath(layout.activeProjectId, oldPath, newPath);
+                  if (moved) {
+                    dispatchLayout({ type: "RENAME_PATH", oldPath, newPath: moved });
+                  }
+                  return moved;
+                }}
+                onDeletePath={async (path) => {
+                  if (!layout.activeProjectId) return;
+                  await editor.deletePath(layout.activeProjectId, path);
+                  dispatchLayout({ type: "DELETE_PATH", path });
+                  setAttachedFileRefs((prev) =>
+                    prev.filter((r) => r.filePath !== path && !r.filePath.startsWith(`${path}/`)),
+                  );
+                }}
+                onImportZip={async (file) => {
+                  if (!layout.activeProjectId) return;
+                  await editor.importZip(layout.activeProjectId, file);
+                }}
+                onExportZip={async () => {
+                  if (!layout.activeProjectId) return;
+                  await editor.exportZip(layout.activeProjectId);
+                }}
+                onLoadRevisions={async (path) => {
+                  if (!layout.activeProjectId) return;
+                  await editor.loadRevisions(layout.activeProjectId, path);
+                }}
+                onRestoreRevision={async (path, revision) => {
+                  if (!layout.activeProjectId) return false;
+                  return editor.restoreRevision(layout.activeProjectId, path, revision);
+                }}
+                onSelectionChange={setEditorSelection}
+                onAttachFileToChat={handleAttachFileToChat}
+                onAttachSelectionToChat={handleAttachSelectionToChat}
+                onScrollSave={saveScroll}
+                editorHandleRef={editorHandleRef}
+              />
+            </div>
+          )}
         </div>
 
         {notice && (

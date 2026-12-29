@@ -17,6 +17,8 @@ import {
   type OriveloState,
 } from "@/lib/workspace";
 
+import type { EditorChatContext } from "@/lib/editor/types";
+
 export function useConversations(
   conversations: Conversation[],
   current: Conversation | undefined,
@@ -27,6 +29,10 @@ export function useConversations(
   ) => Promise<void>,
   userId: string,
   select: (id: string) => void,
+  editorHooks?: {
+    getEditorContext?: () => EditorChatContext | undefined;
+    onPromptIntent?: (promptText: string) => void;
+  },
 ) {
   const [streams, setStreams] = useState<Record<string, Progress>>({});
   const selectedModel = DEFAULT_WORKERS_AI_MODEL;
@@ -257,6 +263,34 @@ export function useConversations(
         }
 
         const runId = crypto.randomUUID();
+        const edCtx = editorHooks?.getEditorContext?.();
+        const serializedEditorContext =
+          edCtx &&
+          (edCtx.projectId || edCtx.activeFilePath || edCtx.selection || edCtx.fileRefs?.length)
+            ? {
+                projectId: edCtx.projectId,
+                projectName: edCtx.projectName,
+                activeFilePath: edCtx.activeFilePath,
+                openFilePaths: edCtx.openFilePaths?.slice(0, 10),
+                ...(edCtx.selection
+                  ? {
+                      selectedCode: edCtx.selection.text.slice(0, 8000),
+                      selectedLanguage: edCtx.selection.language,
+                      selectedStartLine: edCtx.selection.startLine,
+                      selectedEndLine: edCtx.selection.endLine,
+                    }
+                  : {}),
+                ...(edCtx.fileRefs?.length
+                  ? {
+                      fileRefs: edCtx.fileRefs.slice(0, 5).map((r) => ({
+                        path: r.filePath,
+                        language: r.language,
+                        ...(r.snippet ? { snippet: r.snippet.slice(0, 4000) } : {}),
+                      })),
+                    }
+                  : {}),
+              }
+            : undefined;
         const generated = await generateText(
           userId,
           {
@@ -268,6 +302,9 @@ export function useConversations(
             structured: false,
             automatic: false,
             model: selectedModel,
+            ...(serializedEditorContext
+              ? { clientContext: { editorContext: serializedEditorContext } }
+              : {}),
           },
           signal,
           report,
@@ -354,7 +391,7 @@ export function useConversations(
         }
       }
     },
-    [current?.mode, mode, update, flash, pending, userId, selectedModel],
+    [current?.mode, mode, update, flash, pending, userId, selectedModel, editorHooks],
   );
 
   const submitting = useRef(false);
@@ -405,6 +442,7 @@ export function useConversations(
       return;
     }
     const effectiveMode: Mode = current?.mode ?? mode;
+    editorHooks?.onPromptIntent?.(content);
     const id = current?.id ?? makeId();
     const signal = pending.begin(id);
     if (!signal) return;

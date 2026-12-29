@@ -6,6 +6,8 @@ import {
   BrowserActivityCard,
   BrowserLivePanel,
 } from "./browser/browser-activity-card";
+import { EditorEventCard } from "./editor/editor-event-card";
+import type { EditorEvent } from "@/lib/editor/events";
 import {
   Paperclip,
   Copy,
@@ -72,6 +74,7 @@ function humanizeStage(stage?: string): string {
 const AutomationCardContext = createContext<{
   userId?: string;
   onOpenAutomations?: () => void;
+  onEditorEvent?: (event: EditorEvent) => void;
 }>({});
 
 const CodeBlock = memo(function CodeBlock({
@@ -123,6 +126,7 @@ const CodeBlock = memo(function CodeBlock({
     if (
       language === "orivelo-automation" ||
       language === "orivelo-browser" ||
+      language === "orivelo-editor" ||
       !rawCode ||
       rawCode.length > limit
     ) {
@@ -157,6 +161,15 @@ const CodeBlock = memo(function CodeBlock({
   if (language === "orivelo-browser" && rawCode.trim()) {
     return (
       <BrowserActivityCard rawJson={rawCode.trim()} userId={autoCtx.userId} />
+    );
+  }
+
+  if (language === "orivelo-editor" && rawCode.trim()) {
+    return (
+      <EditorEventCard
+        rawJson={rawCode.trim()}
+        onAction={autoCtx.onEditorEvent}
+      />
     );
   }
 
@@ -621,6 +634,7 @@ export const MessageList = memo(function MessageList({
   progress,
   userId,
   onOpenAutomations,
+  onEditorEvent,
   ...actions
 }: Actions & {
   messages: Message[];
@@ -629,10 +643,11 @@ export const MessageList = memo(function MessageList({
   onStop?: () => void;
   userId?: string;
   onOpenAutomations?: () => void;
+  onEditorEvent?: (event: EditorEvent) => void;
 }) {
   const autoCtxValue = useMemo(
-    () => ({ userId, onOpenAutomations }),
-    [userId, onOpenAutomations],
+    () => ({ userId, onOpenAutomations, onEditorEvent }),
+    [userId, onOpenAutomations, onEditorEvent],
   );
   const containerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);

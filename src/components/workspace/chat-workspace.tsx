@@ -5,6 +5,8 @@ import { formatWelcomeGreeting, type Conversation, type Mode } from "@/lib/works
 import { MessageList } from "./messages";
 import { Composer } from "./composer";
 import type { Chat } from "./use-conversations";
+import type { EditorEvent } from "@/lib/editor/events";
+import type { EditorFileRef, EditorSelectionRef } from "@/lib/editor/types";
 
 type Props = {
   current?: Conversation;
@@ -13,6 +15,11 @@ type Props = {
   displayName?: string;
   onModeChange: (mode: Mode) => void;
   onOpenAutomations?: () => void;
+  editorFileRefs?: EditorFileRef[];
+  editorSelection?: EditorSelectionRef | null;
+  onRemoveEditorRef?: (path: string) => void;
+  onRemoveEditorSelection?: () => void;
+  onEditorEvent?: (event: EditorEvent) => void;
 };
 
 export function AssistantWorkspace(props: Props) {
@@ -62,6 +69,11 @@ function ChatWorkspace({
   displayName,
   onModeChange,
   onOpenAutomations,
+  editorFileRefs,
+  editorSelection,
+  onRemoveEditorRef,
+  onRemoveEditorSelection,
+  onEditorEvent,
 }: { view: Mode } & Props) {
   const { busy, regenerate, flash } = chat;
   const composerInput = useRef<HTMLTextAreaElement>(null);
@@ -86,6 +98,10 @@ function ChatWorkspace({
       chat={chat}
       onModeChange={onModeChange}
       inputRef={composerInput}
+      editorFileRefs={editorFileRefs}
+      editorSelection={editorSelection}
+      onRemoveEditorRef={onRemoveEditorRef}
+      onRemoveEditorSelection={onRemoveEditorSelection}
     />
   );
 
@@ -134,6 +150,7 @@ function ChatWorkspace({
             onStop={chat.stop}
             userId={userId}
             onOpenAutomations={onOpenAutomations}
+            onEditorEvent={onEditorEvent}
           />
       </div>
 

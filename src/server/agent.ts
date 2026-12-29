@@ -19,6 +19,29 @@ import { MAX_PROMPT_CHARS } from "../lib/workspace.ts";
 import { z } from "zod";
 import type { Turn } from "./intelligence.ts";
 
+export const editorContextSchema = z
+  .object({
+    projectId: z.string().max(100).optional(),
+    projectName: z.string().max(120).optional(),
+    activeFilePath: z.string().max(240).optional(),
+    openFilePaths: z.array(z.string().max(240)).max(10).optional(),
+    selectedCode: z.string().max(8000).optional(),
+    selectedLanguage: z.string().max(40).optional(),
+    selectedStartLine: z.int().min(1).max(1_000_000).optional(),
+    selectedEndLine: z.int().min(1).max(1_000_000).optional(),
+    fileRefs: z
+      .array(
+        z.object({
+          path: z.string().max(240),
+          language: z.string().max(40).optional(),
+          snippet: z.string().max(4000).optional(),
+        }),
+      )
+      .max(5)
+      .optional(),
+  })
+  .optional();
+
 export const job = z.object({
   request: z.uuid(),
   kind: z.enum(["assistant", "agent"]),
@@ -33,6 +56,7 @@ export const job = z.object({
     .object({
       timezone: z.string().max(80).optional(),
       disableAutomationSuggestions: z.boolean().optional(),
+      editorContext: editorContextSchema,
     })
     .optional(),
 });
@@ -427,6 +451,26 @@ export async function execute(
     signal.throwIfAborted();
     const last = i === plan.length - 1;
     const isPlainTurn = plainAssistant && shared.length === 0;
+    const ed = input.clientContext?.editorContext;
+    const editorDocs: string[] = [];
+    if (ed) {
+      if (ed.selectedCode?.trim()) {
+        editorDocs.push(
+          `[EDITOR SELECTION] ${ed.activeFilePath ?? "active file"}${ed.selectedStartLine ? `:${ed.selectedStartLine}-${ed.selectedEndLine ?? ed.selectedStartLine}` : ""} (${ed.selectedLanguage ?? "text"})\n${ed.selectedCode.slice(0, 6000)}`,
+        );
+      }
+      if (ed.fileRefs?.length) {
+        for (const ref of ed.fileRefs.slice(0, 5)) {
+          if (ref.snippet?.trim()) {
+            editorDocs.push(
+              `[EDITOR FILE REF] ${ref.path} (${ref.language ?? "text"})\n${ref.snippet.slice(0, 3500)}`,
+            );
+          }
+        }
+      }
+    }
+    const allDocs = editorDocs.length ? [...editorDocs, ...documents] : documents;
+    const hasExtraDocs = allDocs.length > 0;
     const system = buildOriveloSystemPrompt({
       mode: input.kind,
       prompt: input.prompt,
@@ -437,6 +481,24 @@ export async function execute(
         browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
         supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
       },
+      editorContext: ed
+        ? {
+            projectId: ed.projectId,
+            projectName: ed.projectName,
+            activeFilePath: ed.activeFilePath,
+            openFilePaths: ed.openFilePaths,
+            selectedRange:
+              ed.selectedStartLine && ed.selectedEndLine
+                ? {
+                    startLine: ed.selectedStartLine,
+                    endLine: ed.selectedEndLine,
+                    language: ed.selectedLanguage,
+                  }
+                : undefined,
+            hasSelectedCode: Boolean(ed.selectedCode?.trim()),
+            fileRefPaths: ed.fileRefs?.map((r) => r.path),
+          }
+        : undefined,
       skillContext: [
         skillContext,
         isPlainTurn && preferences ? `Preferences (data): ${preferences}` : "",
@@ -445,12 +507,12 @@ export async function execute(
         .join(" "),
       structured: input.structured && last,
     });
-    const userContent = isPlainTurn
+    const userContent = isPlainTurn && !hasExtraDocs
       ? input.prompt
       : JSON.stringify({
           request: input.prompt,
           ...(preferences ? { preferences } : {}),
-          ...(documents.length ? { documents } : {}),
+          ...(allDocs.length ? { documents: allDocs } : {}),
           ...(compactProposal ? { proposal: compactProposal } : {}),
           previous: shared,
           role: label,
