@@ -374,7 +374,7 @@ export function cycleCheckFallback(adj: Uint8Array, nodeCount: number): boolean 
 
 export function getBloodRuntimeStatus(): BloodRuntimeStatus {
   const flagEnabled = readFlagEnabled();
-  const active = flagEnabled && !circuitOpen && cachedExports !== null;
+  const active = flagEnabled && getActiveExports() !== null;
   return {
     enabled: flagEnabled,
     engine: active ? "blood-wasm" : "typescript-fallback",
