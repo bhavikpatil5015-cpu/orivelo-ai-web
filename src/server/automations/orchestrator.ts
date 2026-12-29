@@ -216,6 +216,14 @@ export async function listAutomationsDashboard(
 
   dbError(autoRes.error, "Unable to list automations.");
   dbError(runsRes.error, "Unable to list automation runs.");
+  if (notifRes.error) {
+    logDiagnosticEvent("warn", {
+      scope: "automations",
+      event: "notifications_query_failed",
+      errorCode: notifRes.error.code ?? null,
+      errorCategory: notifRes.error.message ?? "db_error",
+    });
+  }
 
   const allLoaded = autoRes.data ?? [];
   const automationNames: Record<string, string> = {};

@@ -1,5 +1,5 @@
 import { useSignal } from "./realtime";
-import { useMemo, useState, useEffect } from "react";
+import { useMemo, useRef, useState, useEffect } from "react";
 import Link from "next/link";
 import {
   Activity,
@@ -236,6 +236,50 @@ export function Settings({
   const [actionBusy, setActionBusy] = useState(false);
   const filesRevision = useSignal(user, "files");
   const [usage, setUsage] = useState("Loading usage…");
+  const [languageDraft, setLanguageDraft] = useState(state.language ?? "English");
+  const [instructionsDraft, setInstructionsDraft] = useState(state.instructions ?? "");
+  const [langDirty, setLangDirty] = useState(false);
+  const [instDirty, setInstDirty] = useState(false);
+  const [prevRemoteLang, setPrevRemoteLang] = useState(state.language ?? "English");
+  const [prevRemoteInst, setPrevRemoteInst] = useState(state.instructions ?? "");
+  const langTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const instTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const latestLangRef = useRef(languageDraft);
+  const latestInstRef = useRef(instructionsDraft);
+
+  const remoteLang = state.language ?? "English";
+  const remoteInst = state.instructions ?? "";
+  if (remoteLang !== prevRemoteLang) {
+    setPrevRemoteLang(remoteLang);
+    if (!langDirty) setLanguageDraft(remoteLang);
+  }
+  if (remoteInst !== prevRemoteInst) {
+    setPrevRemoteInst(remoteInst);
+    if (!instDirty) setInstructionsDraft(remoteInst);
+  }
+
+  useEffect(() => {
+    latestLangRef.current = languageDraft;
+  }, [languageDraft]);
+  useEffect(() => {
+    latestInstRef.current = instructionsDraft;
+  }, [instructionsDraft]);
+  useEffect(() => {
+    return () => {
+      if (langTimerRef.current) {
+        clearTimeout(langTimerRef.current);
+        langTimerRef.current = undefined;
+        const val = latestLangRef.current;
+        update((s) => ((s.language ?? "English") === val ? s : { ...s, language: val }));
+      }
+      if (instTimerRef.current) {
+        clearTimeout(instTimerRef.current);
+        instTimerRef.current = undefined;
+        const val = latestInstRef.current;
+        update((s) => ((s.instructions ?? "") === val ? s : { ...s, instructions: val }));
+      }
+    };
+  }, [update]);
 
   useEffect(() => {
     let live = true;
@@ -361,7 +405,7 @@ export function Settings({
       </span>
     );
 
-  const instructionsLength = (state.instructions ?? "").length;
+  const instructionsLength = instructionsDraft.length;
 
   return (
     <div className={`settings-layout ${mobileDetail ? "is-mobile-detail" : ""}`}>
@@ -436,12 +480,29 @@ export function Settings({
                 aria-labelledby="pref-lang-label"
                 maxLength={48}
                 placeholder="English"
-                value={state.language ?? "English"}
+                value={languageDraft}
                 onChange={(e) => {
                   const language = e.target.value;
-                  update((s) =>
-                    s.language === state.language ? { ...s, language } : s,
-                  );
+                  setLanguageDraft(language);
+                  setLangDirty(true);
+                  latestLangRef.current = language;
+                  clearTimeout(langTimerRef.current);
+                  langTimerRef.current = setTimeout(() => {
+                    langTimerRef.current = undefined;
+                    setLangDirty(false);
+                    update((s) => ({ ...s, language }));
+                  }, 500);
+                }}
+                onBlur={() => {
+                  if (langTimerRef.current) {
+                    clearTimeout(langTimerRef.current);
+                    langTimerRef.current = undefined;
+                  }
+                  setLangDirty(false);
+                  const language = latestLangRef.current;
+                  if ((state.language ?? "English") !== language) {
+                    update((s) => ({ ...s, language }));
+                  }
                 }}
               />
               <datalist id="orivelo-language-options">
@@ -464,14 +525,29 @@ export function Settings({
                   rows={3}
                   maxLength={1200}
                   placeholder="Optional guidance for tone, formatting, or level of detail."
-                  value={state.instructions ?? ""}
+                  value={instructionsDraft}
                   onChange={(e) => {
                     const instructions = e.target.value;
-                    update((s) =>
-                      s.instructions === state.instructions
-                        ? { ...s, instructions }
-                        : s,
-                    );
+                    setInstructionsDraft(instructions);
+                    setInstDirty(true);
+                    latestInstRef.current = instructions;
+                    clearTimeout(instTimerRef.current);
+                    instTimerRef.current = setTimeout(() => {
+                      instTimerRef.current = undefined;
+                      setInstDirty(false);
+                      update((s) => ({ ...s, instructions }));
+                    }, 500);
+                  }}
+                  onBlur={() => {
+                    if (instTimerRef.current) {
+                      clearTimeout(instTimerRef.current);
+                      instTimerRef.current = undefined;
+                    }
+                    setInstDirty(false);
+                    const instructions = latestInstRef.current;
+                    if ((state.instructions ?? "") !== instructions) {
+                      update((s) => ({ ...s, instructions }));
+                    }
                   }}
                 />
               </label>

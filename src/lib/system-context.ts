@@ -11,6 +11,7 @@
 export type UserLanguage =
   | "english"
   | "hindi"
+  | "marathi"
   | "hinglish"
   | "gujarati"
   | "bengali"
@@ -129,19 +130,27 @@ const CJK_SCRIPT_RE = /[\u4E00-\u9FFF]/;
 const HINGLISH_HINT_RE =
   /\b(?:aaj|aj|kya|ky|hai|hain|hua|hui|huya|tum|aap|ap|kaise|kaisa|kaisi|banao|banado|bnao|bnado|bana|kar|karo|kr|krdo|karu|karna|skte|sakte|sakta|mera|mere|meri|mujhe|hum|apna|apne|bhai|yaar|dost|nahi|nhi|haan|han|tareekh|tarikh|din|samay|waqt|kaun|kyu|kyun|kaha|mein|me|chahiye|theek|thik|chal|raha|rha|rahega|hoga|bata|batao|btao|batana|dikhao|khol|hota|kuch|sab|abhi|yeh|ye|woh|wo|aur|par|se|ko|ka|ki|ke|hi|bhi|bohot|bahut|accha|achha|acha|namaste|shukriya|dhanyawad|samjhao|samjha|samajh|seekhna|liye|ek|likho|likhna|jawab|sawal|iska|uska|mausam|khabar|taza|taaza|wala|wali|wale)\b/i;
 
+const MARATHI_DEVANAGARI_HINT_RE =
+  /[\u0933]|(?:^|[\s,.!?।])(?:आहे|आहेत|नाही|नाहीत|काय|मला|तुम्ही|तुमचे|तुमचा|तुमची|माझे|माझा|माझी|माझ्या|सांगा|करा|कसे|कसा|कशी|आणि|पण|साठी|बद्दल|शकता|शकतो|हवे|झाले|झाला|झाली|कोण|कुठे|केव्हा|कधी|का|बरं|धन्यवाद|नमस्कार|समजावून|माहिती|तयार)(?:$|[\s,.!?।])/u;
+
+const MARATHI_ROMAN_HINT_RE =
+  /\b(?:kasa\s+ahes|kase\s+aahat|kay\s+ahe|kay\s+aahe|marathi\s+madhe|tumhi|majha|majhi|majhe|maza|mazi|mala|sanga|sathi|baddal|aani|aahe|aahet|nahi|shakta|pahije|dhanyawad|samjavun|krupa|aajchi)\b/i;
+
 const GUJARATI_ROMAN_HINT_RE =
   /\b(?:kem\s+cho|su\s+che|shu\s+che|gujarati\s+ma|aaje|aje|aajnu|tame|maru|mane|banavo|banavi|karvu|nathi|chhe|che|chho|majama|aabhar|samjavo|jawab\s+aapo|aapo|kevi|kevu|keva)\b/i;
 
 /**
  * Lightweight deterministic detector for the user's preferred reply language.
  * Uses Unicode script blocks (covering major Indian and international scripts)
- * plus high-precision Romanized Hinglish/Gujarati cues.
+ * plus high-precision Marathi, Romanized Hinglish, and Gujarati cues.
  */
 export function detectUserLanguage(prompt: string): UserLanguage {
   const text = prompt.trim();
   if (!text) return "english";
   if (GUJARATI_SCRIPT_RE.test(text)) return "gujarati";
-  if (DEVANAGARI_SCRIPT_RE.test(text)) return "hindi";
+  if (DEVANAGARI_SCRIPT_RE.test(text)) {
+    return MARATHI_DEVANAGARI_HINT_RE.test(text) ? "marathi" : "hindi";
+  }
   if (BENGALI_SCRIPT_RE.test(text)) return "bengali";
   if (GURMUKHI_SCRIPT_RE.test(text)) return "punjabi";
   if (ODIA_SCRIPT_RE.test(text)) return "odia";
@@ -158,6 +167,7 @@ export function detectUserLanguage(prompt: string): UserLanguage {
   if (JAPANESE_KANA_RE.test(text)) return "japanese";
   if (CJK_SCRIPT_RE.test(text)) return "chinese";
   if (GUJARATI_ROMAN_HINT_RE.test(text)) return "gujarati";
+  if (MARATHI_ROMAN_HINT_RE.test(text)) return "marathi";
   const words = text.toLowerCase().match(/[a-z]+/g) ?? [];
   const hinglishHits = words.filter((w) => HINGLISH_HINT_RE.test(w)).length;
   if (hinglishHits >= 2 || (words.length <= 6 && hinglishHits >= 1)) {
@@ -173,6 +183,8 @@ function languageInstruction(lang: UserLanguage, preferredLanguage?: string): st
   switch (lang) {
     case "hindi":
       return `Follow any explicit language request. Devanagari can be Hindi, Marathi, Nepali, or another language: infer the exact language from words and context, and reply naturally in that language and script.${pref}`;
+    case "marathi":
+      return `Follow any explicit language request; otherwise reply naturally in Marathi (matching the user's script: Devanagari Marathi or Roman Marathi), using natural Marathi grammar and vocabulary rather than Hindi.${pref}`;
     case "hinglish":
       return `Follow any explicit language request; otherwise reply naturally in Hinglish (Roman Hindi + simple English) matching the user's tone.${pref}`;
     case "gujarati":

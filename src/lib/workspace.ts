@@ -193,7 +193,22 @@ export function deliver(
     if (target <= index || promptFor(messages, original)?.id !== answer.replyTo)
       return state;
     messages[target] = answer;
-  } else messages.splice(index + 1, 0, answer);
+  } else {
+    // Prevent duplicate identical assistant replies from reconnect/stop races.
+    if (
+      answer.role === "assistant" &&
+      answer.replyTo &&
+      messages.some(
+        (m) =>
+          m.role === "assistant" &&
+          m.replyTo === answer.replyTo &&
+          m.content === answer.content,
+      )
+    ) {
+      return state;
+    }
+    messages.splice(index + 1, 0, answer);
+  }
   return {
     ...state,
     conversations: state.conversations.map((c) =>

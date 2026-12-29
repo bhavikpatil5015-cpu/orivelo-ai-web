@@ -67,6 +67,31 @@ function valid(v: unknown): v is OriveloState {
     (v.theme === "light" || v.theme === "dark")
   );
 }
+export function validateUniqueWorkspaceIds(state: {
+  conversations: ReadonlyArray<{
+    id: string;
+    messages: ReadonlyArray<{ id: string }>;
+  }>;
+  tasks: ReadonlyArray<{ id: string }>;
+}): boolean {
+  const convIds = new Set<string>();
+  for (const c of state.conversations) {
+    if (convIds.has(c.id)) return false;
+    convIds.add(c.id);
+    const msgIds = new Set<string>();
+    for (const m of c.messages) {
+      if (msgIds.has(m.id)) return false;
+      msgIds.add(m.id);
+    }
+  }
+  const taskIds = new Set<string>();
+  for (const t of state.tasks) {
+    if (taskIds.has(t.id)) return false;
+    taskIds.add(t.id);
+  }
+  return true;
+}
+
 export function decode(raw: string | null): Snapshot {
   if (raw === null) return { version: 2, revision: 0, state: initialState };
   const data: unknown = JSON.parse(raw);

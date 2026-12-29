@@ -7,7 +7,7 @@ import {
 } from "@/server/security";
 import { checked } from "@/server/database";
 import { readWorkspace, saveSchema } from "@/server/conversations";
-import { decode } from "@/lib/storage";
+import { validateUniqueWorkspaceIds } from "@/lib/storage";
 export const GET = route(async (req) => {
   const { id, user, client } = await identity(req);
   const rawRevision = new URL(req.url).searchParams.get("revision");
@@ -46,9 +46,7 @@ export const PUT = route(async (req) => {
     saveSchema,
     2 * 1024 * 1024,
   );
-  try {
-    decode(JSON.stringify(state));
-  } catch {
+  if (!validateUniqueWorkspaceIds(state)) {
     throw new Problem(400, "Invalid or duplicate records.");
   }
   const next = checked(

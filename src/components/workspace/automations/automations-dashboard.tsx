@@ -150,6 +150,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
   const signalRev = useSignal(userId, "operations");
   const [tab, setTab] = useState<Tab>("mine");
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [summary, setSummary] = useState<Summary>({
@@ -200,6 +201,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
   const [newWebhookToken, setNewWebhookToken] = useState<{ name: string; token: string; url: string } | null>(null);
   const [selectedRun, setSelectedRun] = useState<{ run: RunRecord; steps: RunStepRecord[] } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const loadSeqRef = useRef(0);
 
   const notify = (msg: string) => {
     clearTimeout(toastTimerRef.current);
@@ -226,6 +228,7 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
   }, [selectedRun]);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const qs = new URLSearchParams();
       if (debouncedSearch) qs.set("search", debouncedSearch);
@@ -244,7 +247,10 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
         capabilities: Capabilities;
         isAdmin: boolean;
       };
+      // Discard out-of-order stale responses so rapid searches/filters never regress UI.
+      if (seq !== loadSeqRef.current) return;
       setError("");
+      setHasLoaded(true);
       setSummary(data.summary);
       setAutomations(data.automations);
       if (data.automationNames) {
@@ -256,9 +262,13 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
       setCapabilities(data.capabilities);
       setIsAdmin(data.isAdmin);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      // Preserve previously loaded cloud data — never wipe with empty defaults.
       setError(err instanceof Error ? err.message : "Failed to load automations.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [userId, debouncedSearch, statusFilter]);
 
@@ -272,6 +282,18 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
       clearTimeout(timer);
     };
   }, [load, signalRev]);
+
+  // Fallback visible-tab polling ONLY while runs are actively queued/running so
+  // status stays synchronized even if Supabase Realtime drops on mobile networks.
+  useEffect(() => {
+    if (!hasLoaded || summary.running <= 0) return;
+    const id = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        void load();
+      }
+    }, 10_000);
+    return () => clearInterval(id);
+  }, [hasLoaded, summary.running, load]);
 
   async function handleInterpret(e: React.FormEvent) {
     e.preventDefault();
@@ -795,6 +817,25 @@ export function AutomationsDashboard({ userId }: { userId: string }) {
       {/* Tab content */}
       {loading ? (
         <div className="card auto-empty">Loading automations…</div>
+      ) : !hasLoaded && error ? (
+        <div className="card auto-empty" role="alert">
+          <ShieldAlert size={20} className="muted" aria-hidden="true" />
+          <strong>Could not load automations from cloud</strong>
+          <p className="muted">
+            Your existing automations were not modified. Check your connection and retry.
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              setLoading(true);
+              void load();
+            }}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            Retry
+          </button>
+        </div>
       ) : tab === "mine" ? (
         automations.length === 0 ? (
           <div className="card auto-empty">

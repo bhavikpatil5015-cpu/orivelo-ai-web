@@ -4445,7 +4445,9 @@ details.browser-card-details[open] .browser-card-chevron { transform: rotate(90d
   .auto-header { gap: 10px; padding-bottom: 10px; }
   .auto-header-actions { gap: 6px; }
   .auto-modal { max-height: min(92dvh, var(--vvh, 100dvh)); }
-  .auto-nl-input, .auto-search-input, .auto-modal input, .auto-modal select, .auto-modal textarea { font-size: 16px; }
+  .auto-nl-input, .auto-search-input, .auto-modal input, .auto-modal select, .auto-modal textarea, .settings-content input, .settings-content select, .settings-content textarea, .cmp-unified textarea { font-size: 16px; }
+  .chat-feed, .auto-modal-body { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  .app-content { min-height: 0; }
   .cmp-toolbar { flex-wrap: wrap; gap: 4px; }
   .cmp-right { margin-inline-start: auto; }
   .chat-shell { padding-bottom: max(10px, env(safe-area-inset-bottom)); }

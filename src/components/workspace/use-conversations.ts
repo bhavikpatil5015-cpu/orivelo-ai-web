@@ -292,7 +292,18 @@ export function useConversations(
         await update((state) => deliver(state, id, answer, original));
       } catch (error) {
         if (!signal.aborted) {
-          const partial = buffer.stop().trim();
+          const bufferedPartial = buffer.stop().trim();
+          const streamErrPartial =
+            error &&
+            typeof error === "object" &&
+            "partialContent" in error &&
+            typeof (error as { partialContent?: unknown }).partialContent === "string"
+              ? (error as { partialContent: string }).partialContent.trim()
+              : "";
+          const metaPartial = (streamMetaRef.current.get(id)?.content ?? "").trim();
+          const partial = [streamErrPartial, bufferedPartial, metaPartial].sort(
+            (a, b) => b.length - a.length,
+          )[0] ?? "";
           const msg = error instanceof Error ? error.message : "Response failed.";
           flash((original ? "Original response preserved. " : "") + msg);
           if (!original) {
@@ -305,7 +316,9 @@ export function useConversations(
               createdAt: Date.now(),
               replyTo: prompt.id,
             };
-            await update((state) => deliver(state, id, failureAnswer));
+            await update((state) => deliver(state, id, failureAnswer), {
+              immediate: true,
+            });
             delivered = true;
           }
         }

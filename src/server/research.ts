@@ -135,11 +135,11 @@ export function cleanSearchQuery(raw: string): string {
       "",
     )
     .replace(
-      /^(?:वेब\s+पर\s+खोज(?:ो|ें|िए)?|गूगल\s+पर\s+खोज(?:ो|ें|िए)?|ऑनलाइन\s+खोज(?:ो|ें)?|सर्च\s+करो|ગૂગલ\s+પર\s+શોધો|ઓનલાઇન\s+શોધો|સર્ચ\s+કરો)\s+/u,
+      /^(?:वेब\s+पर\s+खोज(?:ो|ें|िए)?|गूगल\s+पर\s+खोज(?:ो|ें|िए)?|ऑनलाइन\s+खोज(?:ो|ें)?|सर्च\s+करो|ગૂગલ\s+પર\s+શોધો|ઓનલાઇન\s+શોધો|સર્ચ\s+કરો|वेबवर\s+शोधा|गुगलवर\s+शोधा|ऑनलाइन\s+शोधा|माहिती\s+शोधा|सर्च\s+करा)\s+/u,
       "",
     )
     .replace(
-      /\s+(?:with citations?|and cite sources?|search karo|google karo|वेब\s+पर\s+खोज(?:ो|ें)?|गूगल\s+पर\s+खोज(?:ो|ें)?|સર્ચ\s+કરો|શોધો)\s*[?.!।]*$/iu,
+      /\s+(?:with citations?|and cite sources?|search karo|google karo|वेब\s+पर\s+खोज(?:ो|ें)?|गूगल\s+पर\s+खोज(?:ो|ें)?|સર્ચ\s+કરો|શોધો|शोधा|सर्च\s+करा)\s*[?.!।]*$/iu,
       "",
     )
     .replace(/\s+/g, " ")
@@ -329,7 +329,7 @@ export function canonicalizeUrl(raw: string): string | null {
     u.hostname = u.hostname.toLowerCase();
     u.hash = "";
     for (const key of [...u.searchParams.keys()]) {
-      if (/^(utm_|fbclid|gclid|mc_cid|mc_eid|ref$)/i.test(key)) {
+      if (/^(utm_|fbclid|gclid|msclkid|igshid|si$|mc_cid|mc_eid|ref$|ref_src$)/i.test(key)) {
         u.searchParams.delete(key);
       }
     }
@@ -379,9 +379,17 @@ export function fingerprintContent(text: string): string {
 const AUTHORITATIVE_HOSTS = new Set([
   "w3.org",
   "ietf.org",
+  "rfc-editor.org",
   "arxiv.org",
   "nodejs.org",
   "typescriptlang.org",
+  "developer.mozilla.org",
+  "react.dev",
+  "nextjs.org",
+  "developers.cloudflare.com",
+  "python.org",
+  "docs.python.org",
+  "kubernetes.io",
   "supabase.com",
   "postgresql.org",
   "developer.chrome.com",
@@ -393,6 +401,9 @@ const AUTHORITATIVE_HOSTS = new Set([
   "who.int",
   "un.org",
   "nist.gov",
+  "gov.in",
+  "nic.in",
+  "europa.eu",
 ]);
 
 export function scoreSourceAuthority(url: string, text: string): {
@@ -743,6 +754,9 @@ const QUERY_STOPWORDS = new Set([
   "what", "when", "where", "which", "with", "from", "that", "this", "have",
   "about", "into", "your", "does", "will", "should", "could", "would",
   "please", "search", "find", "look", "compare", "latest", "current",
+  "क्या", "हैं", "है", "का", "की", "के", "में", "और", "पर", "से", "को", "यह", "वह",
+  "आहे", "आहेत", "काय", "आणि", "पण", "साठी", "बद्दल", "हे", "ते",
+  "છે", "શું", "અને", "પર", "માટે", "આ", "તે", "ની", "નું", "નો",
 ]);
 
 function stripInvisibleChars(value: string): string {
@@ -765,6 +779,7 @@ export async function research(
     record: () => Promise<void>;
   },
   onEvidence?: (items: Array<{ url: string; title?: string; passage: string }>) => void,
+  onVerification?: (meta: ReturnType<typeof computeEvidenceVerification>) => void,
 ) {
   const overall = withTimeout(parent, 35000);
   const signal = overall.signal;
@@ -1038,6 +1053,7 @@ export async function research(
       throw new Problem(422, "Empty source excerpt.");
     onEvidence?.(evidence);
     const verification = computeEvidenceVerification(evidence);
+    onVerification?.(verification);
     if (structured) return JSON.stringify({ evidence, verification });
     const sanitizeText = (value: string) =>
       stripInvisibleChars(value).replace(/[\p{P}\p{S}]/gu, (c) =>

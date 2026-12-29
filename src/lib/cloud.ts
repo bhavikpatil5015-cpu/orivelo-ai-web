@@ -79,6 +79,7 @@ export function mergeWorkspaceStates(
   remote: OriveloState,
   local: OriveloState,
   tombstones?: ConversationTombstones,
+  options?: { preserveLocalSettings?: boolean },
 ): OriveloState {
   const convMap = new Map(
     remote.conversations
@@ -108,8 +109,18 @@ export function mergeWorkspaceStates(
   for (const lt of local.tasks) {
     if (!taskMap.has(lt.id)) taskMap.set(lt.id, lt);
   }
+  const settingsOverride = options?.preserveLocalSettings
+    ? {
+        ...(local.name && local.name !== initialState.name ? { name: local.name } : {}),
+        ...(local.theme ? { theme: local.theme } : {}),
+        ...(local.language !== undefined ? { language: local.language } : {}),
+        ...(local.instructions !== undefined ? { instructions: local.instructions } : {}),
+        ...(typeof local.shareContext === "boolean" ? { shareContext: local.shareContext } : {}),
+      }
+    : {};
   return {
     ...remote,
+    ...settingsOverride,
     conversations: [...convMap.values()].sort((a, b) => b.updatedAt - a.updatedAt),
     tasks: [...taskMap.values()],
   };
@@ -178,11 +189,18 @@ async function confirmAuthExpired(
   headers: Record<string, string> = {},
 ): Promise<Response> {
   if (!authRetryPending) {
-    authRetryPending = new Promise<boolean>((resolve) => {
-      setTimeout(() => resolve(true), 150);
-    }).finally(() => {
-      authRetryPending = null;
-    });
+    // Hit /workspace (covered by proxy.ts getClaims cookie refresh) so an
+    // expired 1h Supabase access token is refreshed cleanly before retrying.
+    authRetryPending = fetch("/workspace", {
+      method: "GET",
+      cache: "no-store",
+      redirect: "manual",
+    })
+      .then(() => true)
+      .catch(() => false)
+      .finally(() => {
+        authRetryPending = null;
+      });
   }
   await authRetryPending;
   return fetch("/api/" + path, {
@@ -455,16 +473,25 @@ export class CloudStore {
               (c) => !isConversationDeleted(c, tombstones),
             ),
           };
-          if (offline && offline.state.conversations.length) {
-            const merged = mergeWorkspaceStates(
-              filteredRemote,
-              offline.state,
-              tombstones,
-            );
-            const changed =
-              JSON.stringify(merged) !== JSON.stringify(this.remote.state);
-            if (changed) {
-              this.edits.push(() => merged);
+          if (offline && offline.state) {
+            const hasOfflineData =
+              offline.state.conversations.length > 0 ||
+              offline.state.tasks.length > 0 ||
+              offline.baseRevision >= 0;
+            if (hasOfflineData) {
+              const merged = mergeWorkspaceStates(
+                filteredRemote,
+                offline.state,
+                tombstones,
+                { preserveLocalSettings: offline.baseRevision === this.remote.revision },
+              );
+              const changed =
+                JSON.stringify(merged) !== JSON.stringify(this.remote.state);
+              if (changed) {
+                this.edits.push(() => merged);
+              } else {
+                clearOfflineSnapshot(this.user);
+              }
             } else {
               clearOfflineSnapshot(this.user);
             }
@@ -472,8 +499,6 @@ export class CloudStore {
             filteredRemote.conversations.length !== this.remote.state.conversations.length
           ) {
             this.edits.push(() => filteredRemote);
-          } else if (offline) {
-            clearOfflineSnapshot(this.user);
           }
         }
         this.edits.push(...this.localEdits);
@@ -635,6 +660,8 @@ export class CloudStore {
         }
       }
     } catch (error) {
+      const status = (error as { status?: number }).status;
+      const nonRetryable = status === 400 || status === 413 || status === 422;
       saveOfflineSnapshot(this.user, this.snapshot.state, this.remote.revision);
       const offline =
         typeof navigator !== "undefined" && navigator.onLine === false;
@@ -647,7 +674,7 @@ export class CloudStore {
         offline ? "offline" : "error",
         detail,
       );
-      this.scheduleRetry();
+      if (!nonRetryable) this.scheduleRetry();
     }
   }
 }

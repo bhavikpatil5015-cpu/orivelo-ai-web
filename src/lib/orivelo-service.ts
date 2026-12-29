@@ -97,52 +97,64 @@ export async function generateText(
   let site: string | undefined, image: string | undefined;
   let browser: BrowserStreamState | undefined;
   const steps: string[] = [];
-  for await (const line of events(response.body, signal)) {
-    if (!line) continue;
-    let event: RuntimeSSEEvent & {
-      site?: string;
-      image?: string;
-      reset?: boolean;
-      browser?: BrowserStreamState;
-    };
-    try {
-      event = JSON.parse(line);
-    } catch {
-      throw new Error("Stream received a corrupted event. Retry the request.");
-    }
-    if (!dedupe.accept(event)) continue;
-    options?.onEvent?.(event);
-    if (event.error) throw Error(event.error);
-    if (event.reset) content = "";
-    if (event.browser) browser = event.browser;
-    if (event.stage) {
-      stage = event.stage;
-      if (steps.at(-1) !== stage) steps.push(stage);
-      if (event.site && event.site !== site) {
-        site = event.site;
-        image = undefined;
+  const makeStreamError = (message: string, retryable = true) =>
+    Object.assign(new Error(message), {
+      ...(content.trim() ? { partialContent: content } : {}),
+      retryable,
+    });
+  try {
+    for await (const line of events(response.body, signal)) {
+      if (!line) continue;
+      let event: RuntimeSSEEvent & {
+        site?: string;
+        image?: string;
+        reset?: boolean;
+        browser?: BrowserStreamState;
+      };
+      try {
+        event = JSON.parse(line);
+      } catch {
+        throw makeStreamError("Stream received a corrupted event. Retry the request.");
       }
-      if (event.image) image = event.image;
+      if (!dedupe.accept(event)) continue;
+      options?.onEvent?.(event);
+      if (event.error) throw makeStreamError(event.error, false);
+      if (event.reset) content = "";
+      if (event.browser) browser = event.browser;
+      if (event.stage) {
+        stage = event.stage;
+        if (steps.at(-1) !== stage) steps.push(stage);
+        if (event.site && event.site !== site) {
+          site = event.site;
+          image = undefined;
+        }
+        if (event.image) image = event.image;
+      }
+      if (event.delta) content += event.delta;
+      if (event.done) {
+        if (content) return content;
+        throw makeStreamError("AI returned an empty response. Please retry.");
+      }
+      if (event.stage || event.delta || event.reset || event.browser) {
+        report({
+          stage,
+          content,
+          site,
+          image,
+          browser,
+          steps: steps.slice(-12),
+          sessionId: event.sessionId ?? requestId,
+          seq: event.seq,
+        });
+      }
     }
-    if (event.delta) content += event.delta;
-    if (event.done) {
-      if (content) return content;
-      throw Error("AI returned an empty response. Please retry.");
-    }
-    if (event.stage || event.delta || event.reset || event.browser) {
-      report({
-        stage,
-        content,
-        site,
-        image,
-        browser,
-        steps: steps.slice(-12),
-        sessionId: event.sessionId ?? requestId,
-        seq: event.seq,
-      });
-    }
+  } catch (err) {
+    if (signal.aborted) throw err;
+    if (err && typeof err === "object" && "partialContent" in err) throw err;
+    const msg = err instanceof Error ? err.message : "Stream interrupted. Retry the request.";
+    throw makeStreamError(msg);
   }
-  throw Error("Stream interrupted. Retry the request.");
+  throw makeStreamError("Stream interrupted. Retry the request.");
 }
 
 export function upload(

@@ -176,8 +176,8 @@ test("api retries a transient 401 once before redirecting (concurrent token refr
     else delete globalThis.window;
   });
 
-  t.mock.method(globalThis, "fetch", async () => {
-    calls.push(calls.length + 1);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    calls.push(String(url));
     if (calls.length === 1) {
       return Response.json({ error: "expired" }, { status: 401 });
     }
@@ -186,7 +186,7 @@ test("api retries a transient 401 once before redirecting (concurrent token refr
 
   const data = await api("user-1", "workspace");
   assert.deepEqual(data, { ok: true });
-  assert.equal(calls.length, 2);
+  assert.deepEqual(calls, ["/api/workspace", "/workspace", "/api/workspace"]);
   assert.deepEqual(replaced, []);
 });
 

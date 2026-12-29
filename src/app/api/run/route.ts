@@ -10,7 +10,7 @@ import {
   privateHeaders,
 } from "@/server/security";
 import { database, checked } from "@/server/database";
-import { readWorkspace } from "@/server/conversations";
+import { readConversationForRun } from "@/server/conversations";
 import {
   complete,
   context,
@@ -66,16 +66,31 @@ export const POST = route(async (req) => {
       { code: "prompt_too_large" },
     );
   }
+  const autoCommand =
+    !input.structured && input.files.length === 0
+      ? parseAutomationManagementCommand(input.prompt)
+      : null;
+  const wantsAutomationCreate =
+    !autoCommand && isAutomationCreationPrompt(input.prompt);
+  const wantsAutomation =
+    Boolean(autoCommand) ||
+    wantsAutomationCreate ||
+    isAutomationPrompt(input.prompt);
+  const isFastAutomationPath =
+    wantsAutomation && !input.structured && input.files.length === 0;
   const freeOnly = isFreeOnlyMode();
-  // Overlap independent pre-inference checks (workspace fetch, model catalog,
-  // Workers AI binding check, distributed burst rate limit, and read-only quota
-  // warm) instead of serializing multiple round trips before first token.
-  const [{ state }, activeCatalog, workersAiReady, rl] = await Promise.all([
-    readWorkspace(client, id),
-    getActiveModelCatalog(freeOnly, req.signal),
-    isWorkersAiAvailable(),
+  // Overlap independent pre-inference checks (indexed single-conversation fetch,
+  // distributed burst rate limit, and only for AI turns: catalog/binding/quota)
+  // instead of deserializing all 500 conversations or running AI checks on
+  // deterministic automation commands.
+  const [loadedRun, activeCatalog, workersAiReady, rl] = await Promise.all([
+    readConversationForRun(client, id, input.conversation),
+    isFastAutomationPath
+      ? Promise.resolve(null)
+      : getActiveModelCatalog(freeOnly, req.signal),
+    isFastAutomationPath ? Promise.resolve(false) : isWorkersAiAvailable(),
     checkDistributedRateLimit("run", id, 20, 60),
-    freeOnly
+    freeOnly && !isFastAutomationPath
       ? checkAccountWideWorkersAiQuota(Date.now(), freeOnly).catch(() => null)
       : Promise.resolve(null),
   ]);
@@ -90,7 +105,8 @@ export const POST = route(async (req) => {
       },
     );
   }
-  const chat = state.conversations.find((c) => c.id === input.conversation);
+  const chat = loadedRun.conversation;
+  const runPrefs = loadedRun.preferences;
   const index = chat?.messages.findIndex(
     (m) =>
       m.id === input.promptId &&
@@ -103,7 +119,7 @@ export const POST = route(async (req) => {
 
   let projectLabel = "";
   let history: Turn[] = [];
-  if (state.shareContext !== false) {
+  if (runPrefs.shareContext !== false) {
     projectLabel = chat.project ?? "";
     // Byte-aware history budget inside the free Workers AI input window
     // (24K est tokens = ~72 KB JSON). Gives English chats up to 48K chars
@@ -130,6 +146,7 @@ export const POST = route(async (req) => {
 
   let historyChars = 0;
   for (const turn of history) historyChars += turn.content.length + 24;
+  const catalogModels = activeCatalog?.models ?? [];
   const routePlanInitial = await planServerRoute(
     {
       prompt: input.prompt,
@@ -139,7 +156,7 @@ export const POST = route(async (req) => {
       structuredOutput: input.structured,
       freeOnly,
     },
-    { catalog: activeCatalog.models, signal: req.signal },
+    { catalog: catalogModels, signal: req.signal },
   );
   const routeDecision = routePlanInitial.decision;
   const toolStatus: VerifiedToolStatus = {
@@ -150,19 +167,9 @@ export const POST = route(async (req) => {
   const pipeline = orchestrate(input, history, {
     classification: routeDecision.classification,
     toolStatus,
-    preferredLanguage: state.language,
+    preferredLanguage: runPrefs.language,
     userId: id,
   });
-  const autoCommand =
-    !input.structured && input.files.length === 0
-      ? parseAutomationManagementCommand(input.prompt)
-      : null;
-  const wantsAutomationCreate =
-    !autoCommand && isAutomationCreationPrompt(input.prompt);
-  const wantsAutomation =
-    Boolean(autoCommand) ||
-    wantsAutomationCreate ||
-    isAutomationPrompt(input.prompt);
   if (!wantsAutomation) {
     checkResearchAccess(pipeline.web);
   }
@@ -177,7 +184,7 @@ export const POST = route(async (req) => {
   const key = input.request;
 
   // Fast deterministic chat-to-automation path: zero unnecessary AI invocation.
-  if (wantsAutomation && !input.structured && input.files.length === 0) {
+  if (isFastAutomationPath) {
     let cardPayload: Record<string, unknown>;
     let introLine = "";
     if (autoCommand) {
@@ -361,7 +368,7 @@ export const POST = route(async (req) => {
           const result = await pipeline.run(
             JSON.stringify([id, input.conversation]),
             docs,
-            [state.language, state.instructions, projectLabel]
+            [runPrefs.language, runPrefs.instructions, projectLabel]
               .filter(Boolean)
               .join(". "),
             signal,
@@ -406,7 +413,7 @@ export const POST = route(async (req) => {
                       const fbOut = await executeWithRouteFallback({
                         initialModel: stageModel!,
                         classification: routeDecision.classification,
-                        catalog: activeCatalog.models,
+                        catalog: catalogModels,
                         signal,
                         freeOnly,
                         maxFallbacks: 0,

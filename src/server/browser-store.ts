@@ -852,6 +852,100 @@ export async function saveBrowserTask(
   };
 }
 
+const EXPIRED_LEASE_GRACE_MS = 5_000;
+
+export function isBrowserTaskLeaseExpired(
+  task: Pick<PersistedBrowserTask, "status" | "cancelRequested" | "leaseExpiresAt">,
+  now = Date.now(),
+): boolean {
+  if (task.status !== "running" || task.cancelRequested) return false;
+  if (!task.leaseExpiresAt) return false;
+  const expiresMs = Date.parse(task.leaseExpiresAt);
+  return Number.isFinite(expiresMs) && expiresMs < now - EXPIRED_LEASE_GRACE_MS;
+}
+
+/**
+ * Safely recovers an orphaned `running` browser task whose lease expired >5s ago.
+ * Transitions ONLY `running -> paused` atomically while preserving every checkpoint,
+ * evidence item, action evidence, and Phase 6.3 planning/recovery record.
+ * Never touches active leases, cancelled, or terminal tasks.
+ */
+export async function recoverExpiredBrowserTaskIfNeeded(
+  userId: string,
+  task: PersistedBrowserTask,
+): Promise<PersistedBrowserTask> {
+  if (!isBrowserTaskLeaseExpired(task)) return task;
+
+  if (canUseSupabase(userId)) {
+    try {
+      const db = await getDb();
+      const { data, error } = await db.rpc("browser_recover_expired_task", {
+        p_task_id: task.taskId,
+        p_user_id: userId,
+      });
+      if (!error && Array.isArray(data) && data[0]) {
+        const row = data[0] as {
+          recovered?: boolean;
+          effective_status?: BrowserTaskStatus | null;
+          checkpoint_revision?: number | string;
+        };
+        if (row.recovered && row.effective_status) {
+          const recovered: PersistedBrowserTask = {
+            ...task,
+            status: row.effective_status,
+            outcomeKind: "paused",
+            pauseRequested: true,
+            leaseOwner: undefined,
+            leaseExpiresAt: undefined,
+            checkpointRevision:
+              row.checkpoint_revision !== undefined
+                ? Number(row.checkpoint_revision)
+                : (task.checkpointRevision ?? 0) + 1,
+            updatedAt: new Date().toISOString(),
+          };
+          MEM_TASKS.set(task.taskId, recovered);
+          return recovered;
+        }
+        return task;
+      }
+      if (error && !isMissingSchemaError(error)) {
+        return task;
+      }
+    } catch (err) {
+      if (err instanceof Problem) throw err;
+      if (!isMissingSchemaError(err)) return task;
+    }
+  }
+
+  // Fallback for tests/local memory or before stabilization migration is applied.
+  const mem = MEM_TASKS.get(task.taskId);
+  if (mem && mem.userId === userId && isBrowserTaskLeaseExpired(mem)) {
+    mem.status = "paused";
+    mem.outcomeKind = "paused";
+    mem.pauseRequested = true;
+    mem.leaseOwner = undefined;
+    mem.leaseExpiresAt = undefined;
+    mem.checkpointRevision = (mem.checkpointRevision ?? 0) + 1;
+    mem.updatedAt = new Date().toISOString();
+    return mem;
+  }
+  return task;
+}
+
+export async function recoverStaleRunningTasksForUser(
+  userId: string,
+  limit = 8,
+): Promise<number> {
+  const tasks = await listUserPersistedBrowserTasks(userId, limit);
+  let recoveredCount = 0;
+  for (const t of tasks) {
+    if (t.status === "paused" && t.pauseRequested && t.outcomeKind === "paused") {
+      recoveredCount += 1;
+    }
+  }
+  return recoveredCount;
+}
+
 export async function loadBrowserTask(
   userId: string,
   taskId: string,
@@ -871,8 +965,9 @@ export async function loadBrowserTask(
         if (mapped.userId !== userId) {
           throw new Problem(403, "Access denied to another user's browser task.");
         }
-        MEM_TASKS.set(mapped.taskId, mapped);
-        return mapped;
+        const safe = await recoverExpiredBrowserTaskIfNeeded(userId, mapped);
+        MEM_TASKS.set(safe.taskId, safe);
+        return safe;
       }
     } catch (err) {
       if (err instanceof Problem) throw err;
@@ -883,7 +978,7 @@ export async function loadBrowserTask(
   if (mem && mem.userId !== userId) {
     throw new Problem(403, "Access denied to another user's browser task.");
   }
-  return mem;
+  return mem ? recoverExpiredBrowserTaskIfNeeded(userId, mem) : null;
 }
 
 export async function listUserPersistedBrowserTasks(
@@ -900,17 +995,23 @@ export async function listUserPersistedBrowserTasks(
         .order("updated_at", { ascending: false })
         .limit(Math.max(1, Math.min(25, limit)));
       if (!error && Array.isArray(data)) {
-        return data.map((row) => mapTaskRow(row as Record<string, unknown>));
+        const mapped = data.map((row) => mapTaskRow(row as Record<string, unknown>));
+        return Promise.all(
+          mapped.map((t) => recoverExpiredBrowserTaskIfNeeded(userId, t)),
+        );
       }
       if (error) markSchemaMissingIfNeeded(error);
     } catch (err) {
       markSchemaMissingIfNeeded(err);
     }
   }
-  return [...MEM_TASKS.values()]
+  const local = [...MEM_TASKS.values()]
     .filter((t) => t.userId === userId)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, limit);
+  return Promise.all(
+    local.map((t) => recoverExpiredBrowserTaskIfNeeded(userId, t)),
+  );
 }
 
 /**

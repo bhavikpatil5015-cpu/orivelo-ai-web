@@ -440,6 +440,8 @@ export async function resumePausedBrowserTask(
     userId,
     conversationId: task.conversationId,
     goal: task.goal,
+    maxStepsPerTurn: 3,
+    softDeadlineMs: 28_000,
     signal,
     onProgress: () => {},
   });
@@ -758,6 +760,10 @@ export interface RunBrowserTaskOptions {
   startUrls?: string[];
   wantsScreenshot?: boolean;
   maxSteps?: number;
+  /** Bounded step count per single HTTP invocation before pausing cleanly at a checkpoint. */
+  maxStepsPerTurn?: number;
+  /** Soft wall-clock deadline (ms) per invocation to avoid Cloudflare 1102 / 503 timeouts. */
+  softDeadlineMs?: number;
   signal: AbortSignal;
   onProgress: (event: {
     stage: string;
@@ -794,6 +800,14 @@ export async function runBrowserTask(
     visionUsed: false,
     qwenCalls: 0,
   };
+  const invocationSoftDeadline =
+    typeof opts.softDeadlineMs === "number" && opts.softDeadlineMs > 0
+      ? startedAt + opts.softDeadlineMs
+      : Number.POSITIVE_INFINITY;
+  const maxStepsPerTurn =
+    typeof opts.maxStepsPerTurn === "number" && opts.maxStepsPerTurn > 0
+      ? Math.max(1, Math.min(BROWSER_MAX_STEPS, Math.floor(opts.maxStepsPerTurn)))
+      : Number.POSITIVE_INFINITY;
 
   // Pre-validate, sanitize, and deduplicate start URLs BEFORE creating a DB task row
   // so SSRF-blocked requests never leave orphan `running` rows in `browser_tasks`.
@@ -1418,7 +1432,23 @@ export async function runBrowserTask(
     }
 
     // Sequential autonomous loop: Observe → Select action → Execute → Verify
+    const startStepCount = task.step;
     while (task.step < task.maxSteps) {
+      // Bound per-request work so Cloudflare Workers finish cleanly and hand back
+      // a fenced, resumable checkpoint instead of hitting Error 1102 / HTTP 503.
+      if (
+        task.step > startStepCount &&
+        (task.step - startStepCount >= maxStepsPerTurn ||
+          Date.now() >= invocationSoftDeadline)
+      ) {
+        task.pauseRequested = true;
+        task.status = "paused";
+        task.outcomeKind = "paused";
+        task.summary =
+          "Paused at a verified checkpoint to stay within Cloudflare execution limits. Tap Resume to continue from this exact step.";
+        emitProgress("Paused at safe checkpoint", undefined, lastObservation);
+        break;
+      }
       // Verify persisted task state before continuing external actions when resuming
       // or when the previous LLM/action step took >2.5s.
       if (needsRemotePoll || Date.now() - lastDbSyncAt > 2500) {

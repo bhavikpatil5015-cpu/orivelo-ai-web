@@ -69,3 +69,101 @@ export async function readWorkspace(
     state: { ...initialState, name: name.slice(0, 100) || "Member" },
   }) as { revision: number; imported: boolean; state: OriveloState };
 }
+
+/**
+ * Lightweight indexed loader for `/api/run`: fetches only the active
+ * conversation, its ordered messages, and user preferences instead of
+ * deserializing and Zod-validating up to 500 conversations (avoids Worker CPU 1102).
+ * Falls back cleanly to `readWorkspace` if any table query unexpectedly errors.
+ */
+export async function readConversationForRun(
+  client: SupabaseClient,
+  id: string,
+  conversationId: string,
+): Promise<{
+  conversation: ConversationContract | undefined;
+  preferences: {
+    shareContext: boolean;
+    language?: string;
+    instructions?: string;
+  };
+}> {
+  try {
+    const [convRes, msgRes, prefRes] = await Promise.all([
+      client
+        .from("conversations")
+        .select("id,title,mode,updated_at,project,pinned")
+        .eq("user_id", id)
+        .eq("id", conversationId)
+        .maybeSingle(),
+      client
+        .from("messages")
+        .select("body")
+        .eq("user_id", id)
+        .eq("conversation_id", conversationId)
+        .order("position", { ascending: true }),
+      client
+        .from("preferences")
+        .select("language,instructions,share_context")
+        .eq("user_id", id)
+        .maybeSingle(),
+    ]);
+    if (convRes.error || msgRes.error || prefRes.error) {
+      throw convRes.error ?? msgRes.error ?? prefRes.error;
+    }
+    const prefRow = prefRes.data as
+      | { language?: unknown; instructions?: unknown; share_context?: unknown }
+      | null;
+    const preferences = {
+      shareContext:
+        typeof prefRow?.share_context === "boolean"
+          ? prefRow.share_context
+          : true,
+      language:
+        typeof prefRow?.language === "string" ? prefRow.language : undefined,
+      instructions:
+        typeof prefRow?.instructions === "string"
+          ? prefRow.instructions
+          : undefined,
+    };
+    const convRow = convRes.data as
+      | {
+          id: string;
+          title: string;
+          mode: "assistant" | "agent";
+          updated_at: number | string;
+          project?: string | null;
+          pinned?: boolean | null;
+        }
+      | null;
+    if (!convRow) {
+      return { conversation: undefined, preferences };
+    }
+    const rawMessages = Array.isArray(msgRes.data)
+      ? msgRes.data.map((r) => (r as { body: unknown }).body)
+      : [];
+    const parsed = conversation.safeParse({
+      id: convRow.id,
+      title: convRow.title,
+      mode: convRow.mode,
+      updatedAt: Number(convRow.updated_at),
+      ...(convRow.project ? { project: convRow.project } : {}),
+      ...(typeof convRow.pinned === "boolean" ? { pinned: convRow.pinned } : {}),
+      messages: rawMessages,
+    });
+    if (!parsed.success) {
+      throw parsed.error;
+    }
+    return { conversation: parsed.data, preferences };
+  } catch {
+    const { state } = await readWorkspace(client, id);
+    return {
+      conversation: state.conversations.find((c) => c.id === conversationId),
+      preferences: {
+        shareContext: state.shareContext !== false,
+        language: state.language,
+        instructions: state.instructions,
+      },
+    };
+  }
+}
