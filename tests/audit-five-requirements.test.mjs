@@ -17,6 +17,7 @@ import {
   rollbackFilesToCheckpoint,
 } from "../src/lib/editor/fix-recovery.ts";
 import {
+  buildMultiFileRunnerDocument,
   bundleMultiFileModules,
   stripCommentsAndStrings,
 } from "../src/lib/editor/module-runtime.ts";
@@ -26,10 +27,7 @@ import {
   fingerprintChanges,
   prepareMultiFileProposal,
 } from "../src/lib/editor/patch-engine.ts";
-import {
-  buildMultiFileRunnerDocument,
-  buildRunnerDocument,
-} from "../src/lib/editor/preview.ts";
+import { buildRunnerDocument } from "../src/lib/editor/preview.ts";
 import {
   buildRegressionPlan,
   discoverTestFiles,
