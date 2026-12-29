@@ -118,6 +118,15 @@ export function Workspace({
   const [projectHubOpen, setProjectHubOpen] = useState(false);
   const [pendingProposal, setPendingProposal] = useState<MultiFileEditProposal | null>(null);
   const applyAbortRef = useRef<AbortController | null>(null);
+  const recoveredProjectsRef = useRef<Set<string>>(new Set());
+
+  // Automatically sweep and recover interrupted durable tasks once per opened project.
+  useEffect(() => {
+    const pid = layout.activeProjectId;
+    if (!pid || recoveredProjectsRef.current.has(pid)) return;
+    recoveredProjectsRef.current.add(pid);
+    void editor.recoverInterruptedTasksForProject(pid);
+  }, [layout.activeProjectId, editor]);
 
   const closeMenu = useCallback(() => {
     setMobile(false);

@@ -27,6 +27,8 @@ import { buildTemplateFiles, type ProjectTemplateId } from "@/lib/editor/templat
 import { exportProjectToZip, importProjectFromZip } from "@/lib/editor/zip";
 import { ProjectCodeGraph } from "@/lib/editor/codegraph";
 import { prepareMultiFileProposal, validatePreparedChanges } from "@/lib/editor/patch-engine";
+import { createBrowserIsolatedExecutor } from "@/lib/editor/browser-test-runner";
+import { buildRegressionPlan, runRegressionPlan } from "@/lib/editor/regression-runner";
 import type {
   EditorCheckpoint,
   EditorCheckpointEntry,
@@ -1697,6 +1699,20 @@ export function useEditorStore(
             if (!await deletePath(projectId, item.path)) throw new Error(`Could not delete ${item.path}.`);
             deletedPaths.push(item.path);
           }
+
+          // Persist incremental durable checkpoint after each applied mutation so crashes
+          // mid-batch can recover/rollback accurately on reload or lease expiry.
+          if (durableTask) {
+            void journalCall({
+              action: "checkpoint",
+              taskId: durableTask.id,
+              fencingToken: durableTask.fencingToken,
+              stepIndex: i + 1,
+              completedStepIds: [...appliedPaths, ...renamedPaths.map((r) => r.newPath), ...deletedPaths],
+              hasMutations: true,
+              payload: { checkpointId, lastPath: item.path },
+            });
+          }
         }
 
         const checkpoint = checkpointSnapshot();
@@ -1724,31 +1740,48 @@ export function useEditorStore(
             }),
           );
         }
-        // Best-effort server-side regression plan & static preflight verification
+        // Execute affected JS regression tests in the isolated browser sandbox and
+        // clearly separate executed JS test results from static-only Blood validation.
         let verificationNote = "";
+        const changedPaths = [...appliedPaths, ...renamedPaths.map((r) => r.newPath), ...deletedPaths];
         try {
-          const vRes = await fetch("/api/editor/verify", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "regression_plan",
-              projectId,
-              changedPaths: [...appliedPaths, ...renamedPaths.map((r) => r.newPath), ...deletedPaths],
-              files: filesRef.current
-                .filter((f) => f.projectId === projectId && f.kind === "file" && f.loaded)
-                .slice(0, 100)
-                .map((f) => ({ path: f.path, content: f.content, revision: f.revision })),
-            }),
-          });
-          if (vRes.ok) {
-            const vData = (await vRes.json()) as {
-              jsTestPaths?: string[];
-              bloodStaticChecks?: Array<{ errorCount: number }>;
-            };
-            const jsCount = vData.jsTestPaths?.length ?? 0;
-            const bloodErrs = (vData.bloodStaticChecks ?? []).reduce((n, c) => n + c.errorCount, 0);
-            if (bloodErrs > 0) verificationNote = ` ${bloodErrs} static check issue(s) flagged.`;
-            else if (jsCount > 0) verificationNote = ` ${jsCount} test suite(s) affected.`;
+          const projectFiles = filesRef.current
+            .filter((f) => f.projectId === projectId && f.kind === "file" && f.loaded)
+            .slice(0, 100);
+          const plan = buildRegressionPlan(projectId, changedPaths, projectFiles, codeGraphRef.current);
+          if (plan.jsTestPaths.length > 0 && typeof document !== "undefined") {
+            const report = await runRegressionPlan(plan, projectFiles, {
+              executeJs: createBrowserIsolatedExecutor(),
+              timeoutMs: 4_000,
+            });
+            const bloodStaticErrs = report.results.filter((r) => r.kind === "blood-static" && !r.passed).length;
+            const jsResults = report.results.filter((r) => r.kind === "js");
+            const jsPass = jsResults.filter((r) => r.passed).length;
+            const jsFail = jsResults.length - jsPass;
+            verificationNote = ` Executed JS tests: ${jsPass} passed, ${jsFail} failed.`;
+            if (bloodStaticErrs > 0) {
+              verificationNote += ` Static Blood checks (no compiler): ${bloodStaticErrs} issue(s).`;
+            }
+          } else {
+            const vRes = await fetch("/api/editor/verify", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "regression_plan",
+                projectId,
+                changedPaths,
+                files: projectFiles.map((f) => ({ path: f.path, content: f.content, revision: f.revision })),
+              }),
+            });
+            if (vRes.ok) {
+              const vData = (await vRes.json()) as {
+                bloodStaticChecks?: Array<{ errorCount: number }>;
+              };
+              const bloodErrs = (vData.bloodStaticChecks ?? []).reduce((n, c) => n + c.errorCount, 0);
+              if (bloodErrs > 0) {
+                verificationNote = ` Static Blood checks (no compiler): ${bloodErrs} issue(s).`;
+              }
+            }
           }
         } catch { /* Verification hint is non-blocking. */ }
         setProgress({
