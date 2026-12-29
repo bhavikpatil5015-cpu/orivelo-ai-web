@@ -1,6 +1,6 @@
-import "./landing.css";
-import { LandingExperience } from "@/components/landing/landing-experience";
+import "./fernhollow.css";
+import { FernhollowExperience } from "@/components/landing/fernhollow-experience";
 
 export default function Home() {
-  return <LandingExperience />;
+  return <FernhollowExperience />;
 }
