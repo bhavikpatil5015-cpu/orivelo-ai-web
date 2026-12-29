@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { BRAND } from "@/lib/brand";
 import {
+  conversationView,
   togglePin,
   type Conversation,
   type Mode,
@@ -150,6 +151,7 @@ export const Sidebar = memo(function Sidebar({
   const normalizedQuery = query.trim().toLowerCase();
   const { pinned, projects, recents, groupedRecents, matchCount } = useMemo(() => {
     const list = state.conversations
+      .filter((c) => conversationView(c) !== "editor")
       .filter((c) => filterMode === "all" || c.mode === filterMode)
       .filter(
         (c) =>

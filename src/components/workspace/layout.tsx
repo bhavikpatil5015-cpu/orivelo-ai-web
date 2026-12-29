@@ -109,6 +109,7 @@ export function Workspace({
     onResizeKeyDown,
     saveScroll,
     isMobilePortrait,
+    isMobileEditor,
   } = useWorkspaceLayout(userId);
 
   const [editorSelection, setEditorSelection] = useState<EditorSelectionRef | null>(null);
@@ -922,7 +923,7 @@ export function Workspace({
             </button>
             <strong className="app-top-title">{ready ? title : ""}</strong>
           </div>
-          {isCoding && (
+          {isCoding && (!isMobileEditor || codingPane === "chat") && (
             <div className="coding-top-actions">
               <select
                 className="coding-chat-select"
@@ -964,7 +965,7 @@ export function Workspace({
           </div>
         )}
 
-        {isCoding && isMobilePortrait && (
+        {isCoding && isMobileEditor && (
           <div className="coding-mobile-switch" role="group" aria-label="Coding workspace">
             <button type="button" aria-pressed={codingPane === "chat"} onClick={() => setCodingPane("chat")}>Chat</button>
             <button type="button" aria-pressed={codingPane === "editor"} onClick={() => setCodingPane("editor")}>Editor</button>
@@ -973,12 +974,12 @@ export function Workspace({
 
         <div
           className={`app-workspace-row ${isResizing ? "is-resizing" : ""} ${
-            showEditorPanel && layout.panelFullscreen && !isMobilePortrait
+            showEditorPanel && layout.panelFullscreen && !isMobileEditor
               ? "has-fullscreen-editor"
               : ""
           }`}
         >
-          <main className={`app-content ${isCoding && isMobilePortrait && codingPane === "editor" ? "coding-pane-hidden" : ""}`}>
+          <main className={`app-content ${isCoding && isMobileEditor && codingPane === "editor" ? "coding-pane-hidden" : ""}`}>
             {!ready ? null : view === "assistant" ? (
               <AssistantWorkspace
                 current={current}
@@ -1028,7 +1029,7 @@ export function Workspace({
             )}
           </main>
 
-          {showEditorPanel && !isMobilePortrait && !layout.panelFullscreen && (
+          {showEditorPanel && !isMobileEditor && !layout.panelFullscreen && (
             <button
               type="button"
               className={`ed-resizer ${layout.panelLocked ? "is-locked" : ""}`}
@@ -1048,12 +1049,12 @@ export function Workspace({
 
           {showEditorPanel && (
             <div
-              className={`ed-panel-slot ${isMobilePortrait && codingPane === "chat" ? "coding-pane-hidden" : ""}`}
+              className={`ed-panel-slot ${isMobileEditor && codingPane === "chat" ? "coding-pane-hidden" : ""}`}
               style={{
                 width: effectivePanelWidth,
                 minWidth: 0,
-                maxWidth: isMobilePortrait || layout.panelFullscreen ? "100%" : "68%",
-                flex: isMobilePortrait || layout.panelFullscreen ? "1 1 100%" : "0 1 auto",
+                maxWidth: isMobileEditor || layout.panelFullscreen ? "100%" : "68%",
+                flex: isMobileEditor || layout.panelFullscreen ? "1 1 100%" : "0 1 auto",
               }}
             >
               <EditorPanel

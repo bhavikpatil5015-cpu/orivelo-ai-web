@@ -661,7 +661,9 @@ export const MessageList = memo(function MessageList({
     confirmLabel: string;
     action: () => void;
   } | null>(null);
-  const lastMsgId = messages.at(-1)?.id;
+  const lastMsg = messages.at(-1);
+  const lastMsgId = lastMsg?.id;
+  const lastMsgRole = lastMsg?.role;
   const streamLen = progress?.content?.length ?? 0;
 
   useEffect(() => {
@@ -723,6 +725,9 @@ export const MessageList = memo(function MessageList({
   }, []);
 
   useEffect(() => {
+    if (lastMsgRole === "user") {
+      autoScrollRef.current = true;
+    }
     if (!autoScrollRef.current) return;
     const el = containerRef.current;
     const scroller = el?.closest<HTMLElement>(".chat-feed");
@@ -740,7 +745,7 @@ export const MessageList = memo(function MessageList({
         behavior: reduced ? "auto" : "smooth",
       });
     }
-  }, [lastMsgId]);
+  }, [lastMsgId, lastMsgRole]);
 
   useEffect(() => {
     if (!streaming && !progress) return;

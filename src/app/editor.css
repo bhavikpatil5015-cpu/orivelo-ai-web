@@ -144,44 +144,7 @@
   border-color: color-mix(in oklab, var(--color-danger) 30%, transparent);
 }
 
-/* Mobile portrait switcher */
-.ed-mobile-back {
-  min-height: 34px;
-  gap: 5px;
-  flex: none;
-}
-.ed-mobile-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-bottom: 1px solid var(--color-rule);
-  background: var(--color-paper-2);
-  flex: none;
-}
-.ed-mobile-tab {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-width: 0;
-  min-height: 44px;
-  padding: 0 6px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--color-muted);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-.ed-mobile-tab-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-.ed-mobile-tab.is-active {
-  color: var(--color-ink);
-  border-bottom-color: var(--color-ink);
-}
+/* Mobile portrait switcher removed in favor of unified coding-mobile-switch */
 
 /* Inline new project bar */
 .ed-new-project-bar {
@@ -1068,7 +1031,8 @@
 .workspace-editor .coding-pane-hidden { display: none; }
 .workspace-editor .chat-empty-stage { padding-inline: clamp(12px, 2vw, 24px); min-width: 0; }
 .workspace-editor .welcome-orbits { max-width: 100%; }
-.workspace-editor .welcome-suggestions { flex-wrap: wrap; justify-content: center; }
+.workspace-editor .welcome-suggestions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.workspace-editor .welcome-suggestion { flex: 1 1 140px; max-width: 220px; }
 .coding-top-actions { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 58%; }
 .coding-chat-select {
   min-width: 0; max-width: min(36vw, 280px); width: auto; font: inherit; font-size: 13px;
@@ -1088,9 +1052,10 @@
   .workspace-editor .rail-brand { display: none; }
 }
 @media (max-width: 767px) {
-  .workspace-editor .coding-chat-select { font-size: 16px; max-width: 36vw; }
+  .workspace-editor .coding-chat-select { font-size: 16px; max-width: 44vw; }
   .workspace-editor .app-top { padding-inline: 8px; }
-  .workspace-editor .ed-topbar-right { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; }
-  .workspace-editor .ed-topbar-left { flex-wrap: wrap; }
-  .workspace-editor .ed-top-btn { min-width: 40px; min-height: 40px; }
+  .workspace-editor .ed-topbar { flex-wrap: nowrap; }
+  .workspace-editor .ed-topbar-left { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+  .workspace-editor .ed-topbar-right { flex: 0 0 auto; gap: 2px; }
+  .workspace-editor .ed-top-btn { min-width: 36px; min-height: 36px; }
 }

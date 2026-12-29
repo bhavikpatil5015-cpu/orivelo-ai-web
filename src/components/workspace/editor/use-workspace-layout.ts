@@ -62,13 +62,17 @@ export function useWorkspaceLayout(userId: string) {
     };
   }, []);
 
+  const isMobilePortrait = layoutMode === "mobile-portrait";
+  const isMobileEditor =
+    isMobilePortrait || layoutMode === "mobile-landscape-split";
+
   // Clamp panel width dynamically when viewport shrinks so chat never clips
   const effectivePanelWidth = (() => {
-    if (layoutMode === "mobile-portrait") return "100%";
-    if (state.panelFullscreen) return "100%";
+    if (isMobileEditor || state.panelFullscreen) return "100%";
+    const ratio = layoutMode === "tablet" ? 0.54 : 0.62;
     const maxAllowed = Math.max(
       PANEL_MIN_WIDTH,
-      Math.min(PANEL_MAX_WIDTH, Math.floor(viewportWidth * 0.62)),
+      Math.min(PANEL_MAX_WIDTH, Math.floor(viewportWidth * ratio)),
     );
     return `${Math.min(state.panelWidth, maxAllowed)}px`;
   })();
@@ -144,8 +148,9 @@ export function useWorkspaceLayout(userId: string) {
     onResizeKeyDown,
     saveScroll,
     applyIntent,
-    isMobilePortrait: layoutMode === "mobile-portrait",
+    isMobilePortrait,
+    isMobileEditor,
     isTabletOrSmaller:
-      layoutMode === "tablet" || layoutMode === "mobile-portrait",
+      layoutMode === "tablet" || isMobileEditor,
   };
 }
