@@ -10,6 +10,8 @@
  */
 
 import { detectLanguageFromPath, EDITOR_LIMITS, utf8ByteLength, validateEditorPath } from "./paths.ts";
+import { analyzeBloodSource } from "../blood/diagnostics.ts";
+import { bloodAnalyzeTokenStats, bloodFnv1a32 } from "../blood/runtime.ts";
 import type { ProjectCodeGraph } from "./codegraph.ts";
 import type {
   EditorFileEntry,
@@ -32,8 +34,110 @@ function normalizeNewlines(text: string): string {
   return text.replace(/\r\n/g, "\n");
 }
 
+function detectLineEnding(text: string): "\r\n" | "\n" {
+  const crlfCount = (text.match(/\r\n/g) ?? []).length;
+  const lfOnlyCount = (text.replace(/\r\n/g, "").match(/\n/g) ?? []).length;
+  return crlfCount > 0 && crlfCount >= lfOnlyCount ? "\r\n" : "\n";
+}
+
+function restoreLineEnding(text: string, eol: "\r\n" | "\n"): string {
+  return eol === "\r\n" ? text.replace(/\r?\n/g, "\r\n") : text;
+}
+
+function leadingIndent(line: string): string {
+  const m = line.match(/^[ \t]*/);
+  return m ? m[0] : "";
+}
+
+/**
+ * Computes a deterministic safe apply order for multi-file changes:
+ * creates -> modifies -> renames -> deletes (prevents premature removal before references move).
+ */
+export function computeSafeApplyOrder<T extends { operation: string; path: string }>(
+  changes: ReadonlyArray<T>,
+): T[] {
+  const rank: Record<string, number> = {
+    create: 0,
+    modify: 1,
+    rename: 2,
+    delete: 3,
+  };
+  return [...changes].sort(
+    (a, b) => (rank[a.operation] ?? 9) - (rank[b.operation] ?? 9) || a.path.localeCompare(b.path),
+  );
+}
+
+/**
+ * Computes a deterministic Blood WASM FNV-1a fingerprint for a proposal change set.
+ * Used to detect duplicate retry loops.
+ */
+export function fingerprintChanges(
+  changes: ReadonlyArray<{ path: string; operation: string; proposedContent?: string; targetPath?: string }>,
+): string {
+  const canonical = [...changes]
+    .sort((a, b) => a.path.localeCompare(b.path))
+    .map((c) => `${c.operation}:${c.path}:${c.targetPath ?? ""}:${bloodFnv1a32(c.proposedContent ?? "")}`)
+    .join("|");
+  return bloodFnv1a32(canonical).toString(16).padStart(8, "0");
+}
+
 function isSearchReplaceHunk(h: FileDiffHunk | SearchReplaceHunk): h is SearchReplaceHunk {
   return "search" in h && typeof h.search === "string" && typeof h.replace === "string";
+}
+
+/**
+ * Attempts a unique line-based match ignoring trailing whitespace (Tier 2) or
+ * constant indentation shift across all non-empty lines (Tier 3).
+ */
+function findFlexibleLineMatch(
+  docLines: string[],
+  searchLines: string[],
+  mode: "trim_end" | "indent_shift",
+): { pos: number; indentDelta: string } | { ambiguous: true } | null {
+  if (!searchLines.length || searchLines.length > docLines.length) return null;
+
+  const firstNonEmpty = searchLines.find((l) => l.trim().length > 0);
+  const searchBaseIndent = mode === "indent_shift" && firstNonEmpty ? leadingIndent(firstNonEmpty) : "";
+  const norm = (line: string, base: string): string => {
+    const trimmedEnd = line.replace(/[ \t]+$/, "");
+    if (mode === "trim_end") return trimmedEnd;
+    if (trimmedEnd.length === 0) return "";
+    return trimmedEnd.startsWith(base) ? trimmedEnd.slice(base.length) : trimmedEnd.trimStart();
+  };
+
+  const targetNorm = searchLines.map((l) => norm(l, searchBaseIndent));
+  let hit: { pos: number; indentDelta: string } | null = null;
+
+  for (let pos = 0; pos <= docLines.length - searchLines.length; pos++) {
+    let docBaseIndent = "";
+    if (mode === "indent_shift" && firstNonEmpty) {
+      const idx = searchLines.findIndex((l) => l.trim().length > 0);
+      docBaseIndent = leadingIndent(docLines[pos + idx] ?? "");
+    }
+    let matched = true;
+    for (let k = 0; k < searchLines.length; k++) {
+      const d = norm(docLines[pos + k]!, docBaseIndent);
+      if (d !== targetNorm[k]) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) continue;
+    if (hit !== null) return { ambiguous: true };
+    hit = {
+      pos,
+      indentDelta: mode === "indent_shift" ? docBaseIndent : "",
+    };
+  }
+  return hit;
+}
+
+function reindentLines(lines: string[], fromBase: string, toBase: string): string[] {
+  return lines.map((line) => {
+    if (line.trim().length === 0) return "";
+    const stripped = line.startsWith(fromBase) ? line.slice(fromBase.length) : line;
+    return `${toBase}${stripped}`;
+  });
 }
 
 type DiffOp = { type: "equal" | "del" | "add"; line: string };
@@ -202,12 +306,14 @@ export function computeLineDiff(
 export function applyPatchHunks(
   originalContent: string,
   hunks: ReadonlyArray<FileDiffHunk | SearchReplaceHunk>,
-): { ok: true; content: string } | { ok: false; reason: string } {
+): { ok: true; content: string; matchMode?: "exact" | "trim_end" | "indent_shift" } | { ok: false; reason: string } {
   if (!hunks.length) {
     return { ok: false, reason: "No patch hunks were provided." };
   }
 
+  const originalEol = detectLineEnding(originalContent);
   let working = normalizeNewlines(originalContent);
+  let usedMode: "exact" | "trim_end" | "indent_shift" = "exact";
 
   for (let idx = 0; idx < hunks.length; idx++) {
     const hunk = hunks[idx]!;
@@ -217,28 +323,66 @@ export function applyPatchHunks(
       if (!search) {
         return { ok: false, reason: `Hunk #${idx + 1} has an empty search block.` };
       }
+      // Tier 1: exact unique substring match
       const firstIdx = working.indexOf(search);
-      if (firstIdx === -1) {
+      if (firstIdx !== -1) {
+        const secondIdx = working.indexOf(search, firstIdx + search.length);
+        if (secondIdx !== -1) {
+          return {
+            ok: false,
+            reason: `Hunk #${idx + 1} matched multiple locations; provide more context.`,
+          };
+        }
+        working =
+          working.slice(0, firstIdx) +
+          replace +
+          working.slice(firstIdx + search.length);
+        continue;
+      }
+
+      // Tier 2: unique line match ignoring trailing whitespace
+      const docLines = working === "" ? [] : working.split("\n");
+      const searchLines = search.split("\n");
+      const replaceLines = replace === "" ? [] : replace.split("\n");
+      const trimHit = findFlexibleLineMatch(docLines, searchLines, "trim_end");
+      if (trimHit && "ambiguous" in trimHit) {
         return {
           ok: false,
-          reason: `Hunk #${idx + 1} search block did not match current file content.`,
+          reason: `Hunk #${idx + 1} matched multiple locations after trailing-whitespace normalization.`,
         };
       }
-      const secondIdx = working.indexOf(search, firstIdx + search.length);
-      if (secondIdx !== -1) {
+      if (trimHit) {
+        docLines.splice(trimHit.pos, searchLines.length, ...replaceLines);
+        working = docLines.join("\n");
+        usedMode = "trim_end";
+        continue;
+      }
+
+      // Tier 3: unique line match tolerating constant indentation shift
+      const indentHit = findFlexibleLineMatch(docLines, searchLines, "indent_shift");
+      if (indentHit && "ambiguous" in indentHit) {
         return {
           ok: false,
-          reason: `Hunk #${idx + 1} matched multiple locations; provide more context.`,
+          reason: `Hunk #${idx + 1} matched multiple locations after indentation normalization.`,
         };
       }
-      working =
-        working.slice(0, firstIdx) +
-        replace +
-        working.slice(firstIdx + search.length);
-      continue;
+      if (indentHit) {
+        const firstNonEmpty = searchLines.find((l) => l.trim().length > 0) ?? "";
+        const searchBase = leadingIndent(firstNonEmpty);
+        const adjusted = reindentLines(replaceLines, searchBase, indentHit.indentDelta);
+        docLines.splice(indentHit.pos, searchLines.length, ...adjusted);
+        working = docLines.join("\n");
+        usedMode = "indent_shift";
+        continue;
+      }
+
+      return {
+        ok: false,
+        reason: `Hunk #${idx + 1} search block did not match current file content.`,
+      };
     }
 
-    // Unified diff hunk (line-anchored)
+    // Unified diff hunk (line-anchored, trailing-whitespace tolerant)
     const lines = working === "" ? [] : working.split("\n");
     const expectedOld: string[] = [];
     const replacementNew: string[] = [];
@@ -255,26 +399,42 @@ export function applyPatchHunks(
     }
 
     const anchorIdx = Math.max(0, hunk.oldStart - 1);
-    const matchesAt = (pos: number): boolean => {
+    const matchesAt = (pos: number, trimEnd: boolean): boolean => {
       if (pos < 0 || pos + expectedOld.length > lines.length) return false;
       for (let k = 0; k < expectedOld.length; k++) {
-        if (lines[pos + k] !== expectedOld[k]) return false;
+        const a = trimEnd ? lines[pos + k]!.replace(/[ \t]+$/, "") : lines[pos + k]!;
+        const b = trimEnd ? expectedOld[k]!.replace(/[ \t]+$/, "") : expectedOld[k]!;
+        if (a !== b) return false;
       }
       return true;
     };
 
     let matchPos = -1;
-    if (matchesAt(anchorIdx)) {
+    if (matchesAt(anchorIdx, false)) {
       matchPos = anchorIdx;
     } else {
-      // Allow small line-shift tolerance (+/- 25 lines)
-      for (let delta = 1; delta <= 25; delta++) {
-        if (matchesAt(anchorIdx - delta)) {
+      // Allow line-shift tolerance (+/- 50 lines)
+      for (let delta = 1; delta <= 50; delta++) {
+        if (matchesAt(anchorIdx - delta, false)) {
           matchPos = anchorIdx - delta;
           break;
         }
-        if (matchesAt(anchorIdx + delta)) {
+        if (matchesAt(anchorIdx + delta, false)) {
           matchPos = anchorIdx + delta;
+          break;
+        }
+      }
+    }
+    if (matchPos === -1) {
+      for (let delta = 0; delta <= 50; delta++) {
+        if (matchesAt(anchorIdx - delta, true)) {
+          matchPos = anchorIdx - delta;
+          usedMode = "trim_end";
+          break;
+        }
+        if (delta > 0 && matchesAt(anchorIdx + delta, true)) {
+          matchPos = anchorIdx + delta;
+          usedMode = "trim_end";
           break;
         }
       }
@@ -291,7 +451,7 @@ export function applyPatchHunks(
     working = lines.join("\n");
   }
 
-  return { ok: true, content: working };
+  return { ok: true, content: restoreLineEnding(working, originalEol), matchMode: usedMode };
 }
 
 export interface PrepareProposalInput {
@@ -536,6 +696,12 @@ export function prepareMultiFileProposal(
     // operation === "modify"
     let nextContent = "";
     let patchError: string | undefined;
+    const rawProposed =
+      typeof change.proposedContent === "string"
+        ? change.proposedContent
+        : typeof (change as { content?: unknown }).content === "string"
+          ? ((change as { content: string }).content)
+          : undefined;
     if (change.hunks && change.hunks.length > 0) {
       const applied = applyPatchHunks(existing.content, change.hunks);
       if (!applied.ok) {
@@ -548,8 +714,8 @@ export function prepareMultiFileProposal(
       } else {
         nextContent = applied.content;
       }
-    } else if (typeof change.proposedContent === "string") {
-      nextContent = change.proposedContent;
+    } else if (typeof rawProposed === "string") {
+      nextContent = rawProposed;
     } else {
       patchError = "No hunks or proposedContent provided.";
       conflicts.push({
@@ -557,6 +723,43 @@ export function prepareMultiFileProposal(
         kind: "patch_mismatch",
         message: `${cleanPath}: ${patchError}`,
       });
+    }
+
+    // Blood WASM structural verification: catch newly introduced unbalanced delimiters
+    if (
+      !patchError &&
+      ["typescript", "tsx", "javascript", "jsx", "json", "blood"].includes(language)
+    ) {
+      const prevStats = bloodAnalyzeTokenStats(existing.content);
+      const nextStats = bloodAnalyzeTokenStats(nextContent);
+      const introducedBrace = prevStats.braceBalance === 0 && nextStats.braceBalance !== 0;
+      const introducedParen = prevStats.parenBalance === 0 && nextStats.parenBalance !== 0;
+      const introducedBracket = prevStats.bracketBalance === 0 && nextStats.bracketBalance !== 0;
+      if (introducedBrace || introducedParen || introducedBracket) {
+        const issues = [
+          introducedBrace ? `braces(${nextStats.braceBalance})` : "",
+          introducedParen ? `parens(${nextStats.parenBalance})` : "",
+          introducedBracket ? `brackets(${nextStats.bracketBalance})` : "",
+        ].filter(Boolean);
+        patchError = `Patch introduces unbalanced delimiters: ${issues.join(", ")}.`;
+        conflicts.push({
+          path: cleanPath,
+          kind: "patch_mismatch",
+          message: `${cleanPath}: ${patchError}`,
+        });
+      } else if (language === "blood") {
+        const bloodErr = analyzeBloodSource(nextContent, cleanPath).find(
+          (d) => d.severity === "error",
+        );
+        if (bloodErr) {
+          patchError = `Blood syntax diagnostic [${bloodErr.code}]: ${bloodErr.message}`;
+          conflicts.push({
+            path: cleanPath,
+            kind: "patch_mismatch",
+            message: `${cleanPath}: ${patchError}`,
+          });
+        }
+      }
     }
 
     if (!patchError && utf8ByteLength(nextContent) > EDITOR_LIMITS.MAX_FILE_BYTES) {
@@ -597,7 +800,7 @@ export function prepareMultiFileProposal(
     baseProjectRevision: input.projectRevision,
     summary: input.summary,
     changes: input.changes,
-    prepared,
+    prepared: computeSafeApplyOrder(prepared),
     conflicts,
     createdAt: Date.now(),
   };

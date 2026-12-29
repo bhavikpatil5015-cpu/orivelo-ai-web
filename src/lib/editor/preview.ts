@@ -1,5 +1,6 @@
 /** Local project preview. No server execution, external requests or credentials. */
 import { validateEditorPath, utf8ByteLength } from "./paths.ts";
+import { bundleMultiFileModules } from "./module-runtime.ts";
 import type { EditorFileEntry } from "./types.ts";
 
 export const PREVIEW_LIMITS = {
@@ -225,4 +226,26 @@ export function readRunnerMessage(data: unknown, runId: string): RunnerMessage |
   if (item.type !== "orivelo-local-run" || item.runId !== runId || typeof item.text !== "string" ||
       (item.kind !== "log" && item.kind !== "warn" && item.kind !== "error" && item.kind !== "done" && item.kind !== "failed")) return null;
   return { kind: item.kind, text: item.text.slice(0, PREVIEW_LIMITS.outputLineChars) };
+}
+
+/**
+ * Multi-file ES module runner document using the exact same opaque-origin,
+ * strict-CSP, zero-network Web Worker isolation as `buildRunnerDocument`.
+ */
+export function buildMultiFileRunnerDocument(
+  runId: string,
+  entryPath: string,
+  files: ReadonlyArray<Pick<EditorFileEntry, "path" | "content" | "kind"> | { path: string; content: string }>,
+): { ok: true; srcDoc: string; modules: string[]; hasCycle: boolean; warnings: string[] } | { ok: false; error: string } {
+  const bundled = bundleMultiFileModules(entryPath, files);
+  if (!bundled.ok) {
+    return { ok: false, error: bundled.message };
+  }
+  return {
+    ok: true,
+    srcDoc: buildRunnerDocument(runId, bundled.bundleSource),
+    modules: bundled.modules,
+    hasCycle: bundled.hasCycle,
+    warnings: bundled.warnings,
+  };
 }
