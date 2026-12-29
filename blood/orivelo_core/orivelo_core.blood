@@ -1,0 +1,308 @@
+namespace orivelo_core;
+
+pub const ABI_VERSION: u32 = 10001
+pub const MAX_INPUT_BYTES: u64 = 2097152
+pub const MAX_GRAPH_NODES: u32 = 512
+
+pub fn root() -> u8 { 0 }
+
+@export("orivelo_core_version")
+pub fn core_version() -> u32 {
+    ABI_VERSION
+}
+
+@export("orivelo_pages")
+pub fn pages(rows: u32) -> u32 {
+    if rows == 0 { return 0 }
+    ((rows - 1) / 25) + 1
+}
+
+/// Non-cryptographic FNV-1a 32-bit hash matching Orivelo CodeGraph quickHash.
+/// Uses explicit wrapping arithmetic; never used for security or authentication.
+@export("orivelo_fnv1a32")
+@overflow(wrap)
+pub fn fnv1a32(data: [u8]) -> u32 {
+    let n = data.len()
+    let h: u32 = 2166136261
+    let i: u64 = 0
+    while (i < n) {
+        h = h ^ data[i].to_u32()
+        h = h * 16777619
+        i += 1
+    }
+    h
+}
+
+/// Counts total logical lines in a byte buffer (0 for empty, otherwise newlines + 1).
+@export("orivelo_count_lines")
+pub fn count_lines(data: [u8]) -> u32 {
+    let n = data.len()
+    if n == 0 { return 0 }
+    let lines: u32 = 1
+    let i: u64 = 0
+    while (i < n) {
+        if data[i] == 10 {
+            lines += 1
+        }
+        i += 1
+    }
+    lines
+}
+
+/// Returns the 1-based line number at `offset` (clamped to `data.len()`).
+@export("orivelo_line_at")
+pub fn line_at(data: [u8], offset: u32) -> u32 {
+    let n = data.len()
+    let off = offset.to_u64()
+    let limit = if off < n { off } else { n }
+    let line: u32 = 1
+    let i: u64 = 0
+    while (i < limit) {
+        if data[i] == 10 {
+            line += 1
+        }
+        i += 1
+    }
+    line
+}
+
+/// Single-pass structural and delimiter-balance analyzer.
+/// Writes 8 u32 stats to `out`:
+///   out[0] = lines
+///   out[1] = non_ws_bytes
+///   out[2] = brace_balance   (open '{' - close '}' as two's-complement u32)
+///   out[3] = paren_balance   (open '(' - close ')' as two's-complement u32)
+///   out[4] = bracket_balance (open '[' - close ']' as two's-complement u32)
+///   out[5] = quote_count     (unescaped ", ', `)
+///   out[6] = comment_lines   (lines starting with // or # after leading spaces/tabs)
+///   out[7] = max_brace_depth
+/// Returns 1 on success, 0 if `out.len() < 8` or `data.len() > MAX_INPUT_BYTES`.
+@export("orivelo_token_stats")
+@overflow(wrap)
+pub fn token_stats(data: [u8], mut out: [u32]) -> u32 {
+    if out.len() < 8 { return 0 }
+    let n = data.len()
+    if n > MAX_INPUT_BYTES { return 0 }
+
+    let lines: u32 = if n == 0 { 0 } else { 1 }
+    let non_ws: u32 = 0
+    let brace: i32 = 0
+    let paren: i32 = 0
+    let bracket: i32 = 0
+    let quotes: u32 = 0
+    let comment_lines: u32 = 0
+    let max_brace: u32 = 0
+
+    let line_start: bool = true
+    let in_str: u8 = 0
+    let escaped: bool = false
+    let in_line_comment: bool = false
+
+    let i: u64 = 0
+    while (i < n) {
+        let b = data[i]
+        if b == 10 {
+            lines += 1
+            line_start = true
+            in_line_comment = false
+            escaped = false
+            i += 1
+            continue
+        }
+        if b != 32 && b != 9 && b != 13 {
+            non_ws += 1
+        }
+        if in_line_comment {
+            i += 1
+            continue
+        }
+        if in_str != 0 {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == in_str {
+                in_str = 0
+                quotes += 1
+            }
+            i += 1
+            continue
+        }
+        if line_start {
+            if b == 32 || b == 9 || b == 13 {
+                i += 1
+                continue
+            }
+            line_start = false
+            if b == 35 {
+                comment_lines += 1
+                in_line_comment = true
+                i += 1
+                continue
+            }
+            if b == 47 && (i + 1) < n && data[i + 1] == 47 {
+                comment_lines += 1
+                in_line_comment = true
+                i += 1
+                continue
+            }
+        }
+        if b == 47 && (i + 1) < n && data[i + 1] == 47 {
+            in_line_comment = true
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 || b == 96 {
+            in_str = b
+            quotes += 1
+        } else if b == 123 {
+            brace += 1
+            if brace > 0 && brace.to_u32() > max_brace {
+                max_brace = brace.to_u32()
+            }
+        } else if b == 125 {
+            brace -= 1
+        } else if b == 40 {
+            paren += 1
+        } else if b == 41 {
+            paren -= 1
+        } else if b == 91 {
+            bracket += 1
+        } else if b == 93 {
+            bracket -= 1
+        }
+        i += 1
+    }
+
+    out[0] = lines
+    out[1] = non_ws
+    out[2] = brace.to_u32()
+    out[3] = paren.to_u32()
+    out[4] = bracket.to_u32()
+    out[5] = quotes
+    out[6] = comment_lines
+    out[7] = max_brace
+    1
+}
+
+/// Iterative zero-allocation Kahn's topological cycle detector.
+/// `adj` is a flat `node_count * node_count` matrix where `adj[u * n + v] != 0` means edge u -> v.
+/// `scratch` must have length >= `2 * node_count` (holds in-degree array and BFS queue).
+/// Returns: 0 = acyclic, 1 = cycle detected, 2 = invalid arguments / bounds exceeded.
+@export("orivelo_cycle_check")
+pub fn cycle_check(adj: [u8], node_count: u32, mut scratch: [u32]) -> u32 {
+    if node_count == 0 { return 0 }
+    if node_count > MAX_GRAPH_NODES { return 2 }
+    let n = node_count.to_u64()
+    if adj.len() < n * n { return 2 }
+    if scratch.len() < n * 2 { return 2 }
+
+    // Zero in-degrees in scratch[0..n]
+    let k: u64 = 0
+    while (k < n) {
+        scratch[k] = 0
+        k += 1
+    }
+
+    // Compute in-degrees
+    let u: u64 = 0
+    while (u < n) {
+        let row = u * n
+        let v: u64 = 0
+        while (v < n) {
+            if adj[row + v] != 0 {
+                scratch[v] = scratch[v] + 1
+            }
+            v += 1
+        }
+        u += 1
+    }
+
+    // Enqueue zero-indegree nodes in scratch[n..2*n]
+    let head: u64 = 0
+    let tail: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if scratch[i] == 0 {
+            scratch[n + tail] = i.to_u32()
+            tail += 1
+        }
+        i += 1
+    }
+
+    let visited: u64 = 0
+    while (head < tail) {
+        let cur = scratch[n + head].to_u64()
+        head += 1
+        visited += 1
+        let row = cur * n
+        let nxt: u64 = 0
+        while (nxt < n) {
+            if adj[row + nxt] != 0 {
+                let deg = scratch[nxt] - 1
+                scratch[nxt] = deg
+                if deg == 0 {
+                    scratch[n + tail] = nxt.to_u32()
+                    tail += 1
+                }
+            }
+            nxt += 1
+        }
+    }
+
+    if visited < n { 1 } else { 0 }
+}
+
+test "abi and pagination" {
+    assert core_version() == 10001
+    assert pages(0) == 0
+    assert pages(1) == 1
+    assert pages(25) == 1
+    assert pages(26) == 2
+    assert pages(4294967295) == 171798692
+}
+
+test "pagination invariant" (seed: u64, mut random: std.Tape) {
+    let rows = random.pick(10000).to_u32()
+    assert pages(rows) * 25 >= rows
+}
+
+test "fnv1a32 matches reference vectors" {
+    let empty: [u8] = []
+    assert fnv1a32(empty) == 2166136261
+    assert fnv1a32(std.bytes.of_str("hello")) == 1335831723
+    assert fnv1a32(std.bytes.of_str("orivelo")) == 1182584191
+}
+
+test "line counting and offset" {
+    assert count_lines(std.bytes.of_str("")) == 0
+    assert count_lines(std.bytes.of_str("abc")) == 1
+    assert count_lines(std.bytes.of_str("a\nb\nc")) == 3
+    assert line_at(std.bytes.of_str("a\nb\nc"), 0) == 1
+    assert line_at(std.bytes.of_str("a\nb\nc"), 2) == 2
+    assert line_at(std.bytes.of_str("a\nb\nc"), 4) == 3
+}
+
+test "token stats tracks delimiters and comments" {
+    let sample = std.bytes.of_str("// comment\nfn foo() { let x = \"{}\"; [1] }\n")
+    let out: [u32] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let ok = token_stats(sample, mut out)
+    assert ok == 1
+    assert out[0] == 3
+    assert out[2] == 0
+    assert out[3] == 0
+    assert out[4] == 0
+    assert out[5] == 2
+    assert out[6] == 1
+    assert out[7] == 1
+}
+
+test "cycle check detects acyclic and cyclic graphs" {
+    let acyclic: [u8] = [0, 1, 0,  0, 0, 1,  0, 0, 0]
+    let cyclic: [u8] = [0, 1, 0,  0, 0, 1,  1, 0, 0]
+    let scratch: [u32] = [0, 0, 0, 0, 0, 0]
+    assert cycle_check(acyclic, 3, mut scratch) == 0
+    assert cycle_check(cyclic, 3, mut scratch) == 1
+    assert cycle_check(acyclic, 0, mut scratch) == 0
+    assert cycle_check(acyclic, 513, mut scratch) == 2
+}

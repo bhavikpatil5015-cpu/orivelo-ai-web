@@ -1,0 +1,18 @@
+Package {
+    name: "orivelo_core"
+    src: "."
+    entry: "orivelo_core.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "orivelo_core_version",
+            "orivelo_pages",
+            "orivelo_fnv1a32",
+            "orivelo_count_lines",
+            "orivelo_line_at",
+            "orivelo_token_stats",
+            "orivelo_cycle_check"
+        ]
+    }
+}
