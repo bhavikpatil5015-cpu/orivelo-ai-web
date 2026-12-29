@@ -111,6 +111,7 @@ export function Workspace({
   const [editorSelection, setEditorSelection] = useState<EditorSelectionRef | null>(null);
   const [attachedSelection, setAttachedSelection] = useState<EditorSelectionRef | null>(null);
   const [attachedFileRefs, setAttachedFileRefs] = useState<EditorFileRef[]>([]);
+  const [projectHubOpen, setProjectHubOpen] = useState(false);
 
   const closeMenu = useCallback(() => {
     setMobile(false);
@@ -171,6 +172,17 @@ export function Workspace({
   useEffect(() => {
     flashRef.current = flash;
   }, [flash]);
+
+  const openEditorFromRail = useCallback(() => {
+    if (view !== "assistant" && view !== "agent") {
+      setView(mode);
+    }
+    setProjectHubOpen(true);
+    dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+    if (mobile) {
+      setMobile(false);
+    }
+  }, [view, setView, mode, dispatchLayout, mobile]);
 
   const navigate = useCallback(
     (v: View, fresh = false) => {
@@ -262,12 +274,33 @@ export function Workspace({
       if (created) {
         setAttachedFileRefs([]);
         setAttachedSelection(null);
+        setProjectHubOpen(false);
         dispatchLayout({ type: "SET_PROJECT", projectId: created.project.id });
         dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
         if (created.initialFile) {
           dispatchLayout({ type: "OPEN_FILE", path: created.initialFile, openPanel: true });
         }
       }
+    },
+    [editor, dispatchLayout],
+  );
+
+  const handleImportProjectZip = useCallback(
+    async (file: File) => {
+      const base = file.name.replace(/\.zip$/i, "").replace(/[_-]+/g, " ").trim();
+      const projectName = base.slice(0, 80) || "Imported Project";
+      const created = await editor.createProject(
+        projectName,
+        "typescript",
+        "Imported from ZIP archive",
+      );
+      if (!created) return;
+      setAttachedFileRefs([]);
+      setAttachedSelection(null);
+      setProjectHubOpen(false);
+      dispatchLayout({ type: "SET_PROJECT", projectId: created.project.id });
+      dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+      await editor.importZip(created.project.id, file);
     },
     [editor, dispatchLayout],
   );
@@ -450,6 +483,8 @@ export function Workspace({
         <NavRail
           view={view}
           navigate={navigate}
+          editorOpen={showEditorPanel}
+          onOpenEditor={openEditorFromRail}
           avatarUrl={avatarUrl}
           name={state.name}
         />
@@ -487,7 +522,10 @@ export function Workspace({
                 aria-label={showEditorPanel ? "Close code editor" : "Open code editor"}
                 aria-pressed={showEditorPanel}
                 title="Toggle AI Code Editor"
-                onClick={() => dispatchLayout({ type: "TOGGLE_OPEN" })}
+                onClick={() => {
+                  if (showEditorPanel) setProjectHubOpen(false);
+                  dispatchLayout({ type: "TOGGLE_OPEN" });
+                }}
               >
                 <Code2 size={14} aria-hidden="true" />
                 <span className="ed-toggle-label">Editor</span>
@@ -626,7 +664,12 @@ export function Workspace({
                 loadingRevisions={editor.loadingRevisions}
                 selection={editorSelection}
                 attachedRefs={attachedFileRefs}
-                onClose={() => dispatchLayout({ type: "SET_OPEN", open: false, manual: true })}
+                projectHubOpen={projectHubOpen}
+                onSetProjectHubOpen={setProjectHubOpen}
+                onClose={() => {
+                  setProjectHubOpen(false);
+                  dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
+                }}
                 onToggleFullscreen={() => dispatchLayout({ type: "TOGGLE_FULLSCREEN" })}
                 onToggleLocked={() => dispatchLayout({ type: "TOGGLE_LOCKED" })}
                 onToggleExplorer={() => dispatchLayout({ type: "TOGGLE_EXPLORER" })}
@@ -634,6 +677,7 @@ export function Workspace({
                 onSelectProject={(projectId) => {
                   setAttachedFileRefs([]);
                   setAttachedSelection(null);
+                  setProjectHubOpen(false);
                   dispatchLayout({ type: "SET_PROJECT", projectId });
                 }}
                 onCreateProject={handleCreateProject}
@@ -674,6 +718,7 @@ export function Workspace({
                   if (!layout.activeProjectId) return;
                   await editor.importZip(layout.activeProjectId, file);
                 }}
+                onImportProjectZip={handleImportProjectZip}
                 onExportZip={async () => {
                   if (!layout.activeProjectId) return;
                   await editor.exportZip(layout.activeProjectId);

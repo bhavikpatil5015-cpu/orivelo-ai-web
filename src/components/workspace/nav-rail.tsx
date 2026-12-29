@@ -5,6 +5,7 @@ import {
   MessageSquare,
   Bot,
   Workflow,
+  Code2,
   Settings,
   User,
 } from "lucide-react";
@@ -21,11 +22,15 @@ const primaryItems: [View, string, typeof MessageSquare][] = [
 export function NavRail({
   view,
   navigate,
+  editorOpen = false,
+  onOpenEditor,
   avatarUrl = null,
   name = "Account",
 }: {
   view: View;
   navigate: (v: View, fresh?: boolean) => void;
+  editorOpen?: boolean;
+  onOpenEditor?: () => void;
   avatarUrl?: string | null;
   name?: string;
 }) {
@@ -60,6 +65,19 @@ export function NavRail({
             </button>
           );
         })}
+        {onOpenEditor && (
+          <button
+            type="button"
+            className={`rail-btn ${editorOpen ? "active" : ""}`}
+            onClick={onOpenEditor}
+            title="AI Code Editor"
+            aria-label="AI Code Editor"
+            aria-pressed={editorOpen}
+          >
+            <Code2 size={17} strokeWidth={editorOpen ? 2.1 : 1.75} />
+            <span className="rail-label">AI Code Editor</span>
+          </button>
+        )}
       </div>
 
       <div className="rail-bottom">

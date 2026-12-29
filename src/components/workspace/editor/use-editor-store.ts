@@ -443,6 +443,8 @@ export function useEditorStore(
             };
             cloudAvailableRef.current = true;
             setSyncMode("cloud");
+            projectsRef.current = [data.project, ...projectsRef.current];
+            filesRef.current = data.files ?? [];
             setProjects((prev) => [data.project, ...prev]);
             setFiles(data.files ?? []);
             await idbPutProject(data.project);
@@ -496,6 +498,8 @@ export function useEditorStore(
           syncStatus: "local",
         });
       }
+      projectsRef.current = [project, ...projectsRef.current];
+      filesRef.current = entries;
       setProjects((prev) => [project, ...prev]);
       setFiles(entries);
       await idbPutProject(project);

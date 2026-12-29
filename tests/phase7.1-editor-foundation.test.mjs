@@ -344,3 +344,37 @@ test("editor UI avoids window.prompt/confirm/alert and keeps legacy studio_push 
     assert.doesNotMatch(content, /studio_push|studio_projects|engine_jobs|cloud_sandboxes/i, file);
   }
 });
+
+test("nav rail exposes AI Code Editor below Automations with shared controller and project hub", () => {
+  const navRail = fs.readFileSync("src/components/workspace/nav-rail.tsx", "utf8");
+  const layout = fs.readFileSync("src/components/workspace/layout.tsx", "utf8");
+  const panel = fs.readFileSync("src/components/workspace/editor/editor-panel.tsx", "utf8");
+  const css = fs.readFileSync("src/app/globals.css", "utf8");
+
+  // AI Code Editor sits directly after primaryItems (below Automations)
+  const primaryIdx = navRail.indexOf("primaryItems.map");
+  const editorIdx = navRail.indexOf('title="AI Code Editor"');
+  assert.ok(primaryIdx >= 0 && editorIdx > primaryIdx, "AI Code Editor must follow Automations in rail-group");
+  assert.match(navRail, /<Code2 size=\{17\}/);
+  assert.match(navRail, /aria-label="AI Code Editor"/);
+  assert.match(navRail, /aria-pressed=\{editorOpen\}/);
+
+  // Single shared controller in layout.tsx, drawer auto-closes on mobile
+  const layoutHookMatches = layout.match(/useWorkspaceLayout\(/g) || [];
+  assert.equal(layoutHookMatches.length, 1, "Must use a single shared useWorkspaceLayout controller");
+  assert.match(layout, /const openEditorFromRail = useCallback/);
+  assert.match(layout, /if \(mobile\) \{\s*setMobile\(false\);/);
+  assert.match(layout, /onOpenEditor=\{openEditorFromRail\}/);
+
+  // Project hub actions in EditorPanel
+  assert.match(panel, /New Project/);
+  assert.match(panel, /Open Project/);
+  assert.match(panel, /Import Project/);
+  assert.match(panel, /Recent Projects/);
+
+  // Sidebar horizontal overflow hardening
+  assert.match(css, /\.sidebar\s*\{[^}]*overflow-x:\s*hidden/);
+  assert.match(css, /\.side-scroll\s*\{[^}]*overflow-x:\s*hidden/);
+  assert.match(css, /\.thread-list\s*\{[^}]*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.thread-row\s*\{[^}]*min-width:\s*0/);
+});

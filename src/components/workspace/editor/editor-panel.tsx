@@ -6,6 +6,7 @@ import {
   Code2,
   Download,
   FolderKanban,
+  FolderOpen,
   History,
   Lock,
   Maximize2,
@@ -58,6 +59,8 @@ export interface EditorPanelProps {
   loadingRevisions: boolean;
   selection: EditorSelectionRef | null;
   attachedRefs: EditorFileRef[];
+  projectHubOpen?: boolean;
+  onSetProjectHubOpen?: (open: boolean) => void;
   onClose: () => void;
   onToggleFullscreen: () => void;
   onToggleLocked: () => void;
@@ -74,6 +77,7 @@ export interface EditorPanelProps {
   onRenamePath: (oldPath: string, newPath: string) => Promise<unknown>;
   onDeletePath: (path: string) => Promise<unknown>;
   onImportZip: (file: File) => Promise<void>;
+  onImportProjectZip?: (file: File) => Promise<void>;
   onExportZip: () => Promise<void>;
   onLoadRevisions: (path: string) => Promise<void>;
   onRestoreRevision: (path: string, revision: number) => Promise<boolean>;
@@ -99,6 +103,8 @@ export function EditorPanel({
   loadingRevisions,
   selection,
   attachedRefs,
+  projectHubOpen = false,
+  onSetProjectHubOpen,
   onClose,
   onToggleFullscreen,
   onToggleLocked,
@@ -115,6 +121,7 @@ export function EditorPanel({
   onRenamePath,
   onDeletePath,
   onImportZip,
+  onImportProjectZip,
   onExportZip,
   onLoadRevisions,
   onRestoreRevision,
@@ -127,6 +134,8 @@ export function EditorPanel({
   const localHandleRef = useRef<CodeEditorHandle | null>(null);
   const handleRef = editorHandleRef ?? localHandleRef;
   const zipInputRef = useRef<HTMLInputElement>(null);
+  const importProjectInputRef = useRef<HTMLInputElement>(null);
+  const recentSectionRef = useRef<HTMLDivElement>(null);
 
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
@@ -137,11 +146,22 @@ export function EditorPanel({
   const [cursor, setCursor] = useState<CursorStatus>({ line: 1, column: 1, selectedChars: 0 });
   const [importingZip, setImportingZip] = useState(false);
   const [zipError, setZipError] = useState("");
+  const [openPickerHint, setOpenPickerHint] = useState(false);
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === layout.activeProjectId) ?? null,
     [projects, layout.activeProjectId],
   );
+
+  const recentProjects = useMemo(
+    () =>
+      [...projects].sort((a, b) =>
+        (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt),
+      ),
+    [projects],
+  );
+
+  const showProjectHub = !activeProject || projectHubOpen;
 
   const activeFile = useMemo(
     () => files.find((f) => f.path === layout.activeFilePath && f.kind === "file") ?? null,
@@ -192,6 +212,34 @@ export function EditorPanel({
     } finally {
       setImportingZip(false);
     }
+  }
+
+  async function handleProjectZipSelected(file: File | undefined) {
+    if (!file) return;
+    setZipError("");
+    setImportingZip(true);
+    try {
+      if (onImportProjectZip) {
+        await onImportProjectZip(file);
+      } else if (activeProject) {
+        await onImportZip(file);
+        onSetProjectHubOpen?.(false);
+      }
+    } catch (err) {
+      setZipError(err instanceof Error ? err.message : "Project import failed.");
+    } finally {
+      setImportingZip(false);
+    }
+  }
+
+  function handleOpenProjectAction() {
+    if (recentProjects.length === 0) {
+      setOpenPickerHint(true);
+      return;
+    }
+    setOpenPickerHint(false);
+    recentSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    recentSectionRef.current?.querySelector<HTMLButtonElement>(".ed-recent-item")?.focus();
   }
 
   const syncLabel =
@@ -277,6 +325,18 @@ export function EditorPanel({
           >
             <Plus size={15} />
           </button>
+          {activeProject && onSetProjectHubOpen && (
+            <button
+              type="button"
+              className={`iconbtn ed-top-btn ${showProjectHub ? "is-active" : ""}`}
+              title="Projects hub"
+              aria-label="Projects hub"
+              aria-pressed={showProjectHub}
+              onClick={() => onSetProjectHubOpen(!projectHubOpen)}
+            >
+              <FolderKanban size={14} />
+            </button>
+          )}
         </div>
 
         <div className="ed-topbar-right">
@@ -373,7 +433,7 @@ export function EditorPanel({
       </div>
 
       {/* Mobile Portrait Instant Switcher */}
-      {isMobilePortrait && activeProject && (
+      {isMobilePortrait && activeProject && !showProjectHub && (
         <div className="ed-mobile-tabs" role="tablist" aria-label="Editor views">
           <button
             type="button"
@@ -460,44 +520,140 @@ export function EditorPanel({
       )}
 
       {/* Main Body */}
-      {!activeProject ? (
+      <input
+        ref={importProjectInputRef}
+        type="file"
+        accept=".zip,application/zip"
+        hidden
+        aria-label="Import project ZIP archive"
+        onChange={(e) => {
+          void handleProjectZipSelected(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
+      {showProjectHub ? (
         <div className="ed-empty-state">
           <div className="ed-empty-icon">
             <Code2 size={24} strokeWidth={1.6} aria-hidden="true" />
           </div>
-          <h2>Orivelo Code Editor</h2>
+          <h2>AI Code Editor</h2>
           <p className="muted">
             {loadingProjects
               ? "Loading your projects…"
-              : "Create a project to organize files, edit with syntax highlighting, and attach code directly to chat."}
+              : "Create, open, or import a project to edit files alongside chat."}
           </p>
-          <div className="ed-empty-actions">
+          <div className="ed-hub-actions">
             <button
               type="button"
               className="btn btn-accent"
-              onClick={() => setNewProjectOpen(true)}
+              onClick={() => {
+                setOpenPickerHint(false);
+                setNewProjectOpen(true);
+              }}
             >
               <Plus size={14} aria-hidden="true" />
-              <span>New project</span>
+              <span>New Project</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline"
+              onClick={handleOpenProjectAction}
+            >
+              <FolderOpen size={14} aria-hidden="true" />
+              <span>Open Project</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline"
+              disabled={importingZip}
+              onClick={() => {
+                setOpenPickerHint(false);
+                importProjectInputRef.current?.click();
+              }}
+            >
+              <Upload size={14} aria-hidden="true" />
+              <span>{importingZip ? "Importing…" : "Import Project"}</span>
             </button>
           </div>
-          <div className="ed-template-grid">
-            {PROJECT_TEMPLATES.slice(0, 4).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                className="ed-template-card"
-                onClick={() => {
-                  setNewProjectTemplate(t.id);
-                  setNewProjectName(`${t.label.split(" ")[0]} Starter`);
-                  setNewProjectOpen(true);
-                }}
-              >
-                <strong>{t.label}</strong>
-                <span>{t.description}</span>
-              </button>
-            ))}
+          {activeProject && onSetProjectHubOpen && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost ed-hub-resume"
+              onClick={() => onSetProjectHubOpen(false)}
+            >
+              <Code2 size={13} aria-hidden="true" />
+              <span>Resume {activeProject.name}</span>
+            </button>
+          )}
+          {openPickerHint && recentProjects.length === 0 && (
+            <p className="muted ed-hub-hint" role="status">
+              No saved projects yet. Create a new project or import a ZIP archive.
+            </p>
+          )}
+
+          <div className="ed-recent-section" ref={recentSectionRef}>
+            <div className="ed-recent-head">
+              <h3>Recent Projects</h3>
+              {recentProjects.length > 0 && (
+                <span className="muted">{recentProjects.length}</span>
+              )}
+            </div>
+            {loadingProjects && recentProjects.length === 0 ? (
+              <p className="muted ed-recent-empty">Loading recent projects…</p>
+            ) : recentProjects.length === 0 ? (
+              <p className="muted ed-recent-empty">
+                No recent projects yet.
+              </p>
+            ) : (
+              <ul className="ed-recent-list" aria-label="Recent projects">
+                {recentProjects.slice(0, 8).map((p) => {
+                  const isCurrent = p.id === activeProject?.id;
+                  return (
+                    <li key={p.id}>
+                      <button
+                        type="button"
+                        className={`ed-recent-item ${isCurrent ? "is-current" : ""}`}
+                        onClick={() => {
+                          onSelectProject(p.id);
+                          onSetProjectHubOpen?.(false);
+                        }}
+                      >
+                        <FolderKanban size={15} strokeWidth={1.75} aria-hidden="true" />
+                        <span className="ed-recent-meta">
+                          <strong>{p.name}</strong>
+                          <span>
+                            {new Date(p.updatedAt || p.createdAt).toLocaleDateString()}
+                            {p.localOnly ? " · Local" : ""}
+                            {isCurrent ? " · Active" : ""}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
+
+          {recentProjects.length === 0 && (
+            <div className="ed-template-grid">
+              {PROJECT_TEMPLATES.slice(0, 4).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className="ed-template-card"
+                  onClick={() => {
+                    setNewProjectTemplate(t.id);
+                    setNewProjectName(`${t.label.split(" ")[0]} Starter`);
+                    setNewProjectOpen(true);
+                  }}
+                >
+                  <strong>{t.label}</strong>
+                  <span>{t.description}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       ) : (
         <div className="ed-body">
