@@ -5,6 +5,11 @@
  * key goals, decisions, constraints, dates, numbers, URLs, and technical notes.
  */
 
+import {
+  bloodBudgetPack,
+  bloodEstimateTokens,
+} from "./blood/runtime.ts";
+
 export interface BudgetMessage {
   role: "user" | "assistant";
   content: string;
@@ -23,7 +28,7 @@ const DECISION_PATTERN =
   /(?:\/api\/[\w/-]+|https?:\/\/\S+|[\w./-]+\.(?:tsx?|jsx?|mjs|py|sql|css|html|json)|error\b|fix(?:ed)?\b|must\b|never\b|always\b|constraint|prefer|goal|require|decided|deadline|budget|target|schedule|compare|summary|plan|rls|migration|my name is|i am |i live|remember|मेरा नाम|मुझे|हमेशा|कभी नहीं|याद रख|माझं नाव|माझे|મારું નામ|યાદ રાખ|20\d{2}-\d{2}-\d{2})/i;
 
 export function estimateTokens(text: string): number {
-  return Math.ceil(new TextEncoder().encode(text).length / 4);
+  return bloodEstimateTokens(text);
 }
 
 export function safeSliceTail(text: string, maxChars: number): string {
@@ -128,19 +133,15 @@ export function summarizeConversationHistory(
   }
 
   const budget = Math.max(200, maxBudgetTokens);
-  const recent: BudgetMessage[] = [];
-  let used = 0;
-
   const recentCap = Math.floor(budget * 0.75);
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    const cost = estimateTokens(msg.content) + 8;
-    if (recent.length > 0 && used + cost > recentCap) break;
-    recent.unshift(msg);
-    used += cost;
-  }
+  const costs = messages.map((msg) => estimateTokens(msg.content) + 8);
+  const keptCount = bloodBudgetPack(costs, recentCap, 0);
+  const splitIdx = Math.max(0, messages.length - keptCount);
+  const recent: BudgetMessage[] = messages.slice(splitIdx);
+  let used = 0;
+  for (let i = splitIdx; i < messages.length; i++) used += costs[i]!;
 
-  const dropped = messages.slice(0, messages.length - recent.length);
+  const dropped = messages.slice(0, splitIdx);
   const { summary, preservedDecisions } = summarizeDroppedTurns(dropped);
 
   const estimatedTotal = used + (summary ? estimateTokens(summary) : 0);

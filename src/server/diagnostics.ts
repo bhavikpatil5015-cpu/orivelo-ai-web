@@ -5,6 +5,8 @@
  * scalar operational telemetry (no prompts, code, credentials, emails, or cookies).
  */
 
+import { bloodRedactScan } from "../lib/blood/runtime.ts";
+
 export type DiagnosticLevel = "info" | "warn" | "error";
 
 export interface DiagnosticEvent {
@@ -43,6 +45,10 @@ export interface DiagnosticEvent {
 }
 
 export function redactSensitiveText(value: string, maxLength = 120): string {
+  // Fast Blood WASM pre-screen skips all 6 regex passes on clean operational strings.
+  if (bloodRedactScan(value) === 0) {
+    return value.slice(0, maxLength);
+  }
   return value
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED_JWT]")

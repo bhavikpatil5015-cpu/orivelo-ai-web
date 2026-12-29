@@ -2,9 +2,9 @@
   "schema": 1,
   "bloodVersion": "0.0.26",
   "bloodCommit": "5e39bf1df33b6f948a10ad29dc8060682bf0233d",
-  "abiVersion": 10001,
-  "wasmBytes": 6402,
-  "wasmSha256": "78988f4b09274eb94f5fe1cd5cacbbbe1d82befbe472dff7345f35e4e23ff347",
+  "abiVersion": 10002,
+  "wasmBytes": 28129,
+  "wasmSha256": "b7c8b6f05fa365a10c27d3f8fa8a573f95b6f13b0ce97dbde24be62e5eeaa688",
   "imports": [],
   "exports": [
     "memory",
@@ -12,13 +12,20 @@
     "blood_alloc",
     "blood_free",
     "__blood_last_trap_ptr",
+    "orivelo_budget_pack",
+    "orivelo_checkpoint_verify",
+    "orivelo_classify_task_error",
     "orivelo_core_version",
     "orivelo_count_lines",
     "orivelo_cycle_check",
+    "orivelo_estimate_tokens",
     "orivelo_fnv1a32",
     "orivelo_line_at",
     "orivelo_pages",
-    "orivelo_token_stats"
+    "orivelo_prompt_score",
+    "orivelo_redact_scan",
+    "orivelo_token_stats",
+    "orivelo_validate_text"
   ],
-  "builtAt": "2026-12-29T17:52:11.015Z"
+  "builtAt": "2026-12-29T18:29:25.919Z"
 }

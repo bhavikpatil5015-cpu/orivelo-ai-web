@@ -12,7 +12,7 @@
     "cpu": "generic"
   },
   "abi": {
-    "core_version": 10001,
+    "core_version": 10002,
     "expected_imports": [],
     "required_exports": [
       "memory",
@@ -24,13 +24,20 @@
       "orivelo_count_lines",
       "orivelo_line_at",
       "orivelo_token_stats",
-      "orivelo_cycle_check"
+      "orivelo_cycle_check",
+      "orivelo_estimate_tokens",
+      "orivelo_validate_text",
+      "orivelo_prompt_score",
+      "orivelo_redact_scan",
+      "orivelo_classify_task_error",
+      "orivelo_budget_pack",
+      "orivelo_checkpoint_verify"
     ]
   },
   "security": {
     "blood_browser_integrated": false,
     "blood_browser_reason": "Native Linux x86_64 ELF binary; incompatible with Cloudflare Workers and unaudited for untrusted web navigation. Orivelo retains @cloudflare/puppeteer + src/server/browser-security.ts.",
     "blood_crypto_used": false,
-    "blood_crypto_reason": "Upstream SKILL.md marks std.crypto / std.hash BLAKE3 / TLS as unaudited; only pure non-cryptographic FNV-1a, line counting, structural token stats, pagination, and graph cycle detection are compiled."
+    "blood_crypto_reason": "Upstream SKILL.md marks std.crypto / std.hash BLAKE3 / TLS as unaudited; only pure non-cryptographic FNV-1a, validation, context scoring/packing, redaction pre-screening, error classification, recovery state machine, token stats, and graph cycle detection are compiled."
   }
 }
