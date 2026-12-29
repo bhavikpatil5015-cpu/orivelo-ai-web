@@ -790,6 +790,9 @@ export async function observePage(
   };
 }
 
-export function formatObservationForQwen(obs: BrowserObservation): string {
-  return fenceBrowserObservation(obs);
+export function formatObservationForQwen(
+  obs: BrowserObservation,
+  options?: { compact?: boolean },
+): string {
+  return fenceBrowserObservation(obs, options);
 }

@@ -473,6 +473,44 @@ export function deduplicateEvidence(items: Evidence[]): Evidence[] {
   return [...firstPass, ...overflow];
 }
 
+export function computeEvidenceVerification(
+  items: ReadonlyArray<{ url: string; title?: string; text?: string; passage?: string }>,
+): {
+  totalSources: number;
+  independentDomains: number;
+  officialOrAuthoritativeCount: number;
+  outdatedWarnings: string[];
+  corroborationLevel: "multi-source" | "single-source" | "insufficient";
+} {
+  const domains = new Set<string>();
+  let officialOrAuthoritativeCount = 0;
+  const outdatedWarnings: string[] = [];
+  for (const item of items) {
+    const body = item.text ?? item.passage ?? "";
+    try {
+      domains.add(new URL(item.url).hostname.toLowerCase().replace(/^www\./, ""));
+    } catch {
+      continue;
+    }
+    const auth = scoreSourceAuthority(item.url, body);
+    if (auth.official) officialOrAuthoritativeCount += 1;
+    if (auth.outdatedWarning) outdatedWarnings.push(auth.outdatedWarning);
+  }
+  const independentDomains = domains.size;
+  return {
+    totalSources: items.length,
+    independentDomains,
+    officialOrAuthoritativeCount,
+    outdatedWarnings: [...new Set(outdatedWarnings)].slice(0, 3),
+    corroborationLevel:
+      independentDomains >= 2
+        ? "multi-source"
+        : independentDomains === 1
+          ? "single-source"
+          : "insufficient",
+  };
+}
+
 export function clearSearchCache() {
   searchCache.clear();
   accountSearchLog.clear();
@@ -825,6 +863,40 @@ export async function research(
             }
           }
           if (quota) await quota.record();
+          // Phase 6.3: For comparison research that returned only 1 domain, run one
+          // targeted independent-source Tavily query excluding that domain.
+          if (plan.compare && !plan.urls.length && res.length > 0 && !signal.aborted) {
+            const uniqueHosts = [
+              ...new Set(
+                res
+                  .map((r) => {
+                    try {
+                      return new URL(r.url).hostname.toLowerCase().replace(/^www\./, "");
+                    } catch {
+                      return "";
+                    }
+                  })
+                  .filter(Boolean),
+              ),
+            ];
+            if (uniqueHosts.length === 1) {
+              try {
+                send({ stage: "Checking an independent source for comparison" });
+                const extra = await runSearch(
+                  cleaned,
+                  signal,
+                  send,
+                  plan.browser,
+                  { excludeDomains: [uniqueHosts[0]], maxResults: 3 },
+                );
+                if (extra.length) {
+                  res = deduplicateEvidence([...res, ...extra]);
+                }
+              } catch {
+                // Keep primary verified results cleanly if secondary lookup fails.
+              }
+            }
+          }
           return res;
         });
         if (!plan.browser) sources.push(...hits);
@@ -965,7 +1037,8 @@ export async function research(
     if (evidence.some((e) => !e.passage))
       throw new Problem(422, "Empty source excerpt.");
     onEvidence?.(evidence);
-    if (structured) return JSON.stringify({ evidence });
+    const verification = computeEvidenceVerification(evidence);
+    if (structured) return JSON.stringify({ evidence, verification });
     const sanitizeText = (value: string) =>
       stripInvisibleChars(value).replace(/[\p{P}\p{S}]/gu, (c) =>
         /^[!-~]$/.test(c) ? "&#" + c.codePointAt(0) + ";" : c,

@@ -44,6 +44,8 @@ function statusMeta(status: BrowserCardPayload["status"] | BrowserStreamState["s
       return { label: "Verified", tone: "ok" as const };
     case "partially_completed":
       return { label: "Partial", tone: "warn" as const };
+    case "blocked":
+      return { label: "Blocked", tone: "warn" as const };
     case "cancelled":
       return { label: "Stopped", tone: "muted" as const };
     case "failed":
@@ -79,7 +81,10 @@ export const BrowserLivePanel = memo(function BrowserLivePanel({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const meta = statusMeta(state.status);
   const safeSite = safeHttpsUrl(state.currentUrl);
-  const pct = Math.min(100, Math.round((state.step / Math.max(1, state.maxSteps)) * 100));
+  const pct =
+    typeof state.progressPercent === "number" && state.progressPercent > 0
+      ? state.progressPercent
+      : Math.min(100, Math.round((state.step / Math.max(1, state.maxSteps)) * 100));
 
   async function handleStop() {
     setBusyAction("cancel");
@@ -180,6 +185,39 @@ export const BrowserLivePanel = memo(function BrowserLivePanel({
           <ShieldAlert size={13} aria-hidden="true" />
           <span>{state.intervention.message}</span>
         </div>
+      )}
+
+      {state.clarification && (
+        <div className="browser-card-notice">
+          <ShieldAlert size={13} aria-hidden="true" />
+          <span>{state.clarification.question}</span>
+        </div>
+      )}
+
+      {state.planSteps && state.planSteps.length > 0 && (
+        <details className="browser-card-details">
+          <summary className="browser-card-summary">
+            <ChevronRight size={12} className="browser-card-chevron" aria-hidden="true" />
+            <span>
+              Plan ({state.planSteps.filter((p) => p.status === "completed").length}/
+              {state.planSteps.length})
+              {(state.recoveryCount ?? 0) > 0 ? ` · ${state.recoveryCount} recovered` : ""}
+            </span>
+          </summary>
+          <ol className="browser-card-steps">
+            {state.planSteps.map((p) => (
+              <li
+                key={p.id}
+                className={p.status === "blocked" ? "is-error" : p.status === "completed" ? "is-ok" : "is-pending"}
+              >
+                <span>
+                  {p.status === "completed" ? "✓ " : p.status === "blocked" ? "✗ " : p.status === "in_progress" ? "→ " : ""}
+                  {p.title}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </details>
       )}
 
       {state.screenshotBase64 && (
@@ -446,6 +484,43 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
           <ShieldAlert size={13} aria-hidden="true" />
           <span>{data.intervention.message}</span>
         </div>
+      )}
+
+      {data.clarification && (
+        <div className="browser-card-notice">
+          <ShieldAlert size={13} aria-hidden="true" />
+          <span>{data.clarification.question}</span>
+        </div>
+      )}
+
+      {((data.planSteps && data.planSteps.length > 0) ||
+        (data.successCriteria && data.successCriteria.length > 0)) && (
+        <details className="browser-card-details">
+          <summary className="browser-card-summary">
+            <ChevronRight size={12} className="browser-card-chevron" aria-hidden="true" />
+            <span>
+              {data.planSteps?.length
+                ? `Plan (${data.planSteps.filter((p) => p.status === "completed").length}/${data.planSteps.length})`
+                : `Criteria (${data.successCriteria!.filter((c) => c.met).length}/${data.successCriteria!.length})`}
+              {(data.recoveryCount ?? 0) > 0 ? ` · ${data.recoveryCount} recovered` : ""}
+            </span>
+          </summary>
+          {data.planSteps && data.planSteps.length > 0 && (
+            <ol className="browser-card-steps">
+              {data.planSteps.map((p) => (
+                <li
+                  key={p.id}
+                  className={p.status === "blocked" ? "is-error" : p.status === "completed" ? "is-ok" : "is-pending"}
+                >
+                  <span>
+                    {p.status === "completed" ? "✓ " : p.status === "blocked" ? "✗ " : p.status === "in_progress" ? "→ " : ""}
+                    {p.title}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </details>
       )}
 
       {data.screenshotBase64 && (

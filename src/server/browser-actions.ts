@@ -16,6 +16,7 @@ import {
   classifySensitiveAction,
   detectPageError,
   detectUserIntervention,
+  isConsequentialAction,
   sanitizeUrlCandidate,
   type BrowserAction,
   type BrowserActionResult,
@@ -374,15 +375,35 @@ export async function executeBrowserAction(
   const tab = getActiveTab(session);
   let page = tab.page;
   const beforeUrl = safePageUrl(page);
+  const dialogBeforeAt = session.lastDialog?.dismissedAt ?? 0;
 
   const finish = (
     partial: Omit<BrowserActionResult, "action" | "beforeUrl" | "durationMs">,
-  ): BrowserActionResult => ({
-    action,
-    beforeUrl,
-    durationMs: Date.now() - started,
-    ...partial,
-  });
+  ): BrowserActionResult => {
+    const newDialog =
+      session.lastDialog && session.lastDialog.dismissedAt > dialogBeforeAt
+        ? `${session.lastDialog.type}: ${stripPromptNoise(session.lastDialog.message, 100)}`
+        : undefined;
+    const isSessionExpired =
+      partial.intervention?.kind === "auth_required" &&
+      (Boolean(
+        partial.observation?.visibleText &&
+          /\b(?:session\s+expired|signed\s+out|please\s+sign\s+in\s+again|log\s+in\s+again)\b/i.test(
+            partial.observation.visibleText.slice(0, 1200),
+          ),
+      ) ||
+        (beforeUrl !== "about:blank" &&
+          !/\/(?:login|signin|sign-in|auth)\b/i.test(beforeUrl) &&
+          /\/(?:login|signin|sign-in|auth)\b/i.test(partial.afterUrl)));
+    return {
+      action,
+      beforeUrl,
+      durationMs: Date.now() - started,
+      ...(newDialog ? { dialogDismissed: newDialog } : {}),
+      ...(isSessionExpired ? { sessionExpired: true } : {}),
+      ...partial,
+    };
+  };
 
   // 1. Pre-action URL sanitization & SSRF validation for navigation/tab creation.
   if (action.type === "navigate" || (action.type === "open_tab" && action.url)) {
@@ -449,10 +470,18 @@ export async function executeBrowserAction(
         }
         // Allow brief hydration for JS-rendered SPAs without excessive waiting.
         await page.waitForNetworkIdle({ idleTime: 250, timeout: 1400 }).catch(() => {});
-        const obs = await observe(page, session, {
+        let obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
         });
+        // Self-recovery: if page is still showing a transient loading state, wait once more.
+        if (obs.pageIntel?.isLoading && obs.visibleText.length < 180) {
+          await page.waitForNetworkIdle({ idleTime: 300, timeout: 1800 }).catch(() => {});
+          obs = await observe(page, session, {
+            includeScreenshot: options.captureScreenshot,
+            signal: options.signal,
+          });
+        }
         const httpStatus = resp?.status() ?? 0;
         const pageError = detectPageError({
           status: httpStatus,
@@ -1432,11 +1461,15 @@ export async function executeBrowserAction(
     }
     const msg = err instanceof Error ? err.message : "Browser action failed.";
     const isTimeout = /timeout|timed out/i.test(msg);
+    const consequential = isConsequentialAction(action, options.lastObservation);
     return finish({
       status: isTimeout ? "timeout" : "error",
       verified: false,
-      message: stripPromptNoise(msg, 180),
-      afterUrl: safePageUrl(page),
+      ...(consequential ? { uncertainOutcome: true } : {}),
+      message: consequential
+        ? `${stripPromptNoise(msg, 120)} (consequential action outcome uncertain — auto-replay blocked)`
+        : stripPromptNoise(msg, 180),
+      afterUrl: redactSensitiveUrl(safePageUrl(page)),
       stateChanged: false,
     });
   }

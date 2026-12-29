@@ -57,6 +57,7 @@ export interface ManagedBrowserSession {
   closed: boolean;
   totalActions: number;
   sessionLaunchMs?: number;
+  lastDialog?: { type: string; message: string; dismissedAt: number };
 }
 
 export interface BrowserUsageSnapshot {
@@ -293,6 +294,31 @@ export async function configureSafePage(
       }
     } catch {
       // Frame may already be detached.
+    }
+  });
+
+  // Safe dialog guard: prevent native alert/confirm/prompt/beforeunload from hanging
+  // headless Chromium. Always DISMISS confirm/prompt/beforeunload so consequential
+  // browser actions are never accidentally accepted.
+  page.on("dialog", (dialog) => {
+    try {
+      const kind = typeof dialog.type === "function" ? dialog.type() : "alert";
+      const msg = typeof dialog.message === "function" ? dialog.message().slice(0, 140) : "";
+      for (const s of SESSIONS.values()) {
+        for (const t of s.tabs.values()) {
+          if (t.page === page) {
+            s.lastDialog = { type: kind, message: msg, dismissedAt: Date.now() };
+            break;
+          }
+        }
+      }
+      if (kind === "alert" && typeof dialog.accept === "function") {
+        void dialog.accept().catch(() => {});
+      } else if (typeof dialog.dismiss === "function") {
+        void dialog.dismiss().catch(() => {});
+      }
+    } catch {
+      // Dialog may already be closed.
     }
   });
 }

@@ -289,11 +289,74 @@ export interface BrowserActionEvidence {
 export type BrowserOutcomeKind =
   | "completed"
   | "partially_completed"
+  | "blocked"
   | "paused"
   | "cancelled"
   | "failed"
   | "awaiting_approval"
   | "awaiting_user";
+
+export const BROWSER_PLAN_STATUSES = [
+  "pending",
+  "in_progress",
+  "completed",
+  "blocked",
+  "skipped",
+] as const;
+
+export const browserPlanStepSchema = z.object({
+  id: z.string().trim().min(1).max(24),
+  title: z.string().trim().min(1).max(120),
+  status: z.enum(BROWSER_PLAN_STATUSES).default("pending"),
+  dependsOn: z.array(z.string().trim().min(1).max(24)).max(4).optional(),
+  targetUrl: z.string().trim().max(300).optional(),
+  tabId: z.string().trim().regex(/^t\d{1,2}$/).optional(),
+  note: z.string().trim().max(160).optional(),
+});
+
+export type BrowserPlanStep = z.infer<typeof browserPlanStepSchema>;
+
+export const browserSuccessCriterionSchema = z.object({
+  id: z.string().trim().min(1).max(24),
+  description: z.string().trim().min(1).max(180),
+  met: z.boolean().default(false),
+  evidenceUrl: z.string().trim().max(300).optional(),
+  evidenceNote: z.string().trim().max(180).optional(),
+});
+
+export type BrowserSuccessCriterion = z.infer<typeof browserSuccessCriterionSchema>;
+
+export const browserClarificationSchema = z.object({
+  question: z.string().trim().min(1).max(240),
+  options: z.array(z.string().trim().min(1).max(80)).max(4).optional(),
+  reason: z.string().trim().min(1).max(180),
+});
+
+export type BrowserClarification = z.infer<typeof browserClarificationSchema>;
+
+export const BROWSER_RECOVERY_KINDS = [
+  "navigation_failure",
+  "stale_element",
+  "unexpected_dialog",
+  "loading_error",
+  "expired_session",
+  "duplicate_action",
+  "no_progress",
+  "unreliable_source",
+  "transient_error",
+] as const;
+
+export type BrowserRecoveryKind = (typeof BROWSER_RECOVERY_KINDS)[number];
+
+export interface BrowserRecoveryEvent {
+  step: number;
+  kind: BrowserRecoveryKind;
+  strategy: string;
+  resolved: boolean;
+  autoRetryBlocked?: boolean;
+  detail: string;
+  timestamp: number;
+}
 
 export type BrowserActionStatus =
   | "ok"
@@ -311,6 +374,9 @@ export interface BrowserActionResult {
   verified: boolean;
   strategyUsed?: BrowserActionStrategy;
   elementIdentityVerified?: boolean;
+  uncertainOutcome?: boolean;
+  dialogDismissed?: string;
+  sessionExpired?: boolean;
   message: string;
   beforeUrl: string;
   afterUrl: string;
@@ -330,6 +396,7 @@ export type BrowserTaskStatus =
   | "awaiting_user"
   | "completed"
   | "partially_completed"
+  | "blocked"
   | "failed"
   | "cancelled";
 
@@ -376,6 +443,10 @@ export interface BrowserStreamState {
   };
   intervention?: BrowserIntervention;
   sources?: Array<{ url: string; title: string }>;
+  planSteps?: BrowserPlanStep[];
+  progressPercent?: number;
+  recoveryCount?: number;
+  clarification?: BrowserClarification;
   visionMode: "dom-accessibility" | "multimodal";
 }
 
@@ -389,6 +460,7 @@ export const browserCardPayloadSchema = z.object({
     "awaiting_user",
     "completed",
     "partially_completed",
+    "blocked",
     "failed",
     "cancelled",
   ]),
@@ -396,6 +468,7 @@ export const browserCardPayloadSchema = z.object({
     .enum([
       "completed",
       "partially_completed",
+      "blocked",
       "paused",
       "cancelled",
       "failed",
@@ -445,6 +518,11 @@ export const browserCardPayloadSchema = z.object({
     .optional(),
   durationMs: z.number().optional(),
   visionMode: z.enum(["dom-accessibility", "multimodal"]).optional(),
+  planSteps: z.array(browserPlanStepSchema).max(8).optional(),
+  successCriteria: z.array(browserSuccessCriterionSchema).max(6).optional(),
+  progressPercent: z.number().int().min(0).max(100).optional(),
+  recoveryCount: z.number().int().min(0).max(100).optional(),
+  clarification: browserClarificationSchema.optional(),
 });
 
 export type BrowserCardPayload = z.infer<typeof browserCardPayloadSchema>;
@@ -1010,4 +1088,186 @@ export function safeHostLabel(raw: string): string {
   } catch {
     return raw.slice(0, 60);
   }
+}
+
+const CONSEQUENTIAL_TEXT_RE =
+  /\b(?:buy|purchase|checkout|pay|payment|place\s+order|confirm|transfer|send|post|publish|submit|delete|remove|deactivate|unsubscribe|cancel\s+subscription|save\s+changes|apply|register|create\s+account|upload|authorize|grant\s+access|deploy)\b/i;
+
+/**
+ * Classifies actions whose side effects could be consequential if replayed
+ * after a timeout or uncertain outcome. Self-recovery MUST never auto-replay these.
+ */
+export function isConsequentialAction(
+  action: BrowserAction,
+  observation?: Pick<BrowserObservation, "url" | "interactiveElements" | "forms">,
+): boolean {
+  if (action.type === "type" && action.submit) return true;
+  if (action.type === "click") {
+    const el =
+      action.ref && observation
+        ? observation.interactiveElements.find((e) => e.ref === action.ref)
+        : undefined;
+    const label = `${el?.name ?? ""} ${action.text ?? ""} ${action.selector ?? ""}`.trim();
+    if (el?.type === "submit" || CONSEQUENTIAL_TEXT_RE.test(label)) return true;
+    if (observation && SENSITIVE_URL_RE.test(observation.url)) return true;
+  }
+  if (action.type === "click_at") {
+    if (action.description && CONSEQUENTIAL_TEXT_RE.test(action.description)) return true;
+    if (observation && SENSITIVE_URL_RE.test(observation.url)) return true;
+  }
+  if (action.type === "press_key" && (action.key === "Enter" || action.key === "Space")) {
+    if (observation && (observation.forms.length > 0 || SENSITIVE_URL_RE.test(observation.url))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Normalizes a structured plan into unique IDs with valid acyclic dependencies.
+ */
+export function normalizePlanSteps(
+  raw: Array<Partial<BrowserPlanStep> & { title: string }>,
+  maxSteps = 8,
+): BrowserPlanStep[] {
+  const limited = raw.slice(0, maxSteps);
+  const usedIds = new Set<string>();
+  const steps: BrowserPlanStep[] = limited.map((item, idx) => {
+    const candidate = (item.id ?? `s${idx + 1}`).trim().slice(0, 24) || `s${idx + 1}`;
+    let id = candidate;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${candidate.slice(0, 20)}_${suffix++}`;
+    }
+    usedIds.add(id);
+    const status = BROWSER_PLAN_STATUSES.includes(item.status as BrowserPlanStep["status"])
+      ? (item.status as BrowserPlanStep["status"])
+      : "pending";
+    return {
+      id,
+      title: item.title.trim().slice(0, 120),
+      status,
+      ...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
+      ...(item.targetUrl ? { targetUrl: item.targetUrl.slice(0, 300) } : {}),
+      ...(item.tabId && /^t\d{1,2}$/.test(item.tabId) ? { tabId: item.tabId } : {}),
+      ...(item.note ? { note: item.note.slice(0, 160) } : {}),
+    };
+  });
+
+  // Drop missing, self, or forward-cycle dependencies cleanly.
+  const indexById = new Map(steps.map((s, i) => [s.id, i]));
+  return steps.map((s, idx) => {
+    if (!s.dependsOn?.length) return s;
+    const validDeps = s.dependsOn.filter((dep) => {
+      const depIdx = indexById.get(dep);
+      return depIdx !== undefined && depIdx !== idx && depIdx < idx;
+    });
+    if (!validDeps.length) {
+      const { dependsOn: _ignored, ...rest } = s;
+      void _ignored;
+      return rest;
+    }
+    return { ...s, dependsOn: [...new Set(validDeps)].slice(0, 4) };
+  });
+}
+
+export function computePlanProgress(steps: readonly BrowserPlanStep[]): {
+  total: number;
+  completed: number;
+  inProgress: number;
+  blocked: number;
+  pending: number;
+  skipped: number;
+  percent: number;
+} {
+  const counts = {
+    total: steps.length,
+    completed: 0,
+    inProgress: 0,
+    blocked: 0,
+    pending: 0,
+    skipped: 0,
+    percent: 0,
+  };
+  for (const s of steps) {
+    if (s.status === "completed") counts.completed += 1;
+    else if (s.status === "in_progress") counts.inProgress += 1;
+    else if (s.status === "blocked") counts.blocked += 1;
+    else if (s.status === "skipped") counts.skipped += 1;
+    else counts.pending += 1;
+  }
+  if (counts.total > 0) {
+    const doneCount = counts.completed + counts.skipped;
+    counts.percent = Math.min(100, Math.round((doneCount / counts.total) * 100));
+  }
+  return counts;
+}
+
+export function getNextExecutableStep(
+  steps: readonly BrowserPlanStep[],
+): BrowserPlanStep | undefined {
+  const doneIds = new Set(
+    steps
+      .filter((s) => s.status === "completed" || s.status === "skipped")
+      .map((s) => s.id),
+  );
+  return (
+    steps.find((s) => s.status === "in_progress") ??
+    steps.find(
+      (s) =>
+        s.status === "pending" &&
+        (!s.dependsOn?.length || s.dependsOn.every((dep) => doneIds.has(dep))),
+    )
+  );
+}
+
+/**
+ * Computes a compact state fingerprint so repeated unchanged observations
+ * do not burn extra Qwen context tokens or cause redundant loops.
+ */
+export function computeObservationFingerprint(
+  obs: Pick<
+    BrowserObservation,
+    "url" | "title" | "scrollY" | "visibleText" | "interactiveElements" | "pageIntel" | "activeTabId"
+  >,
+): string {
+  const head = obs.visibleText.slice(0, 120);
+  const elCount = obs.interactiveElements.length;
+  const dlg = obs.pageIntel?.hasDialogs ? 1 : 0;
+  const loading = obs.pageIntel?.isLoading ? 1 : 0;
+  return `${obs.activeTabId}|${obs.url}|${obs.title.slice(0, 60)}|${Math.round(obs.scrollY / 40)}|${obs.visibleText.length}|${elCount}|${dlg}|${loading}|${head.length}`;
+}
+
+const DEICTIC_AMBIGUOUS_RE =
+  /^(?:please\s+)?(?:click|tap|press|submit|open|fill|select|choose|delete|buy|purchase)\s+(?:it|that|this|the\s+(?:button|link|form|item|option|one|tab|page))(?:\s+now)?[.!?]*$/i;
+
+/**
+ * Detects genuinely ambiguous browser requests that lack a URL or target
+ * so the agent asks a concise clarification instead of guessing blindly.
+ */
+export function detectAmbiguousGoal(
+  goal: string,
+  startUrls: readonly string[] = [],
+): { ambiguous: boolean; clarification?: BrowserClarification } {
+  const trimmed = goal.trim();
+  if (!trimmed) {
+    return {
+      ambiguous: true,
+      clarification: {
+        reason: "No goal was provided.",
+        question: "What website and outcome would you like Orivelo to handle?",
+      },
+    };
+  }
+  if (startUrls.length === 0 && DEICTIC_AMBIGUOUS_RE.test(trimmed)) {
+    return {
+      ambiguous: true,
+      clarification: {
+        reason: "Target website and element are unspecified.",
+        question: "Which website URL and specific control or action should I use?",
+        options: ["Provide the HTTPS URL and element label", "Search the web instead"],
+      },
+    };
+  }
+  return { ambiguous: false };
 }

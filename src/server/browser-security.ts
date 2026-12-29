@@ -205,7 +205,10 @@ export function stripPromptNoise(raw: string, maxChars = 4000): string {
  * Wraps untrusted webpage observations in explicit prompt-injection fences
  * before passing to Qwen for reasoning or synthesis.
  */
-export function fenceBrowserObservation(obs: BrowserObservation): string {
+export function fenceBrowserObservation(
+  obs: BrowserObservation,
+  options: { compact?: boolean } = {},
+): string {
   const safeHost = (() => {
     try {
       return new URL(obs.url).hostname;
@@ -214,8 +217,13 @@ export function fenceBrowserObservation(obs: BrowserObservation): string {
     }
   })();
 
+  const elLimit = options.compact ? 22 : 35;
+  const textLimit = options.compact ? 1400 : 2400;
+  const a11yLimit = options.compact ? 12 : 20;
+  const totalBudget = options.compact ? 4200 : 6000;
+
   const elements = obs.interactiveElements
-    .slice(0, 35)
+    .slice(0, elLimit)
     .map((el) => {
       const attrs = [
         el.ref,
@@ -276,7 +284,7 @@ export function fenceBrowserObservation(obs: BrowserObservation): string {
     : "";
 
   const a11y = obs.accessibilityOutline
-    .slice(0, 20)
+    .slice(0, a11yLimit)
     .map((line) => stripPromptNoise(line, 100))
     .join("\n");
 
@@ -293,11 +301,11 @@ export function fenceBrowserObservation(obs: BrowserObservation): string {
     tablesSummary,
     a11y ? `Accessibility Outline:\n${a11y}` : "",
     obs.visibleText
-      ? `Visible Text:\n${stripPromptNoise(obs.visibleText, 2400)}`
+      ? `Visible Text:\n${stripPromptNoise(obs.visibleText, textLimit)}`
       : "Visible Text: (empty)",
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  return fenceUntrustedText(rawBody, `browser:${safeHost}`, 6000);
+  return fenceUntrustedText(rawBody, `browser:${safeHost}`, totalBudget);
 }

@@ -13,10 +13,14 @@ import type {
   BrowserAction,
   BrowserActionEvidence,
   BrowserCheckpoint,
+  BrowserClarification,
   BrowserIntervention,
   BrowserOutcomeKind,
   BrowserPendingApproval,
+  BrowserPlanStep,
+  BrowserRecoveryEvent,
   BrowserSourceEvidence,
+  BrowserSuccessCriterion,
   BrowserTabInfo,
   BrowserTaskStatus,
 } from "../lib/browser.ts";
@@ -48,6 +52,10 @@ export interface PersistedBrowserTask {
   cfSessionId?: string;
   goal: string;
   plan: string[];
+  planState?: BrowserPlanStep[];
+  successCriteria?: BrowserSuccessCriterion[];
+  recoveryEvents?: BrowserRecoveryEvent[];
+  clarification?: BrowserClarification;
   status: BrowserTaskStatus;
   outcomeKind?: BrowserOutcomeKind;
   step: number;
@@ -77,6 +85,7 @@ export interface PersistedBrowserTask {
 export const TERMINAL_BROWSER_STATUSES = new Set<BrowserTaskStatus>([
   "completed",
   "partially_completed",
+  "blocked",
   "cancelled",
   "failed",
 ]);
@@ -196,6 +205,17 @@ function mapTaskRow(r: Record<string, unknown>): PersistedBrowserTask {
     cfSessionId: typeof r.cf_session_id === "string" ? r.cf_session_id : undefined,
     goal: String(r.goal),
     plan: Array.isArray(r.plan) ? (r.plan as string[]) : [],
+    planState: Array.isArray(r.plan_state) ? (r.plan_state as BrowserPlanStep[]) : undefined,
+    successCriteria: Array.isArray(r.success_criteria)
+      ? (r.success_criteria as BrowserSuccessCriterion[])
+      : undefined,
+    recoveryEvents: Array.isArray(r.recovery_events)
+      ? (r.recovery_events as BrowserRecoveryEvent[])
+      : undefined,
+    clarification:
+      r.clarification && typeof r.clarification === "object"
+        ? (r.clarification as BrowserClarification)
+        : undefined,
     status: (r.status as BrowserTaskStatus) ?? "paused",
     outcomeKind:
       typeof r.outcome_kind === "string"
@@ -1394,6 +1414,7 @@ export async function requestCancelBrowserTaskPersisted(
   if (
     mem.status === "completed" ||
     mem.status === "partially_completed" ||
+    mem.status === "blocked" ||
     mem.status === "failed"
   ) {
     return {
@@ -1603,4 +1624,89 @@ export async function cleanupExpiredPersistedSessions(): Promise<number> {
     markSchemaMissingIfNeeded(err);
   }
   return expiredLocal;
+}
+
+/**
+ * Persists Phase 6.3 structured plan state, success criteria, self-recovery
+ * events, and clarification prompts using the fenced additive RPC (gracefully
+ * skipped if the Phase 6.3 migration has not been applied yet).
+ */
+export async function saveBrowserTaskIntelligence(params: {
+  taskId: string;
+  userId: string;
+  leaseOwner: string;
+  fencingToken: number;
+  planState?: BrowserPlanStep[];
+  successCriteria?: BrowserSuccessCriterion[];
+  recoveryEvents?: BrowserRecoveryEvent[];
+  clarification?: BrowserClarification;
+}): Promise<{ saved: boolean; conflictReason?: string }> {
+  const sanitizedPlan = trimArrayToByteBudget((params.planState ?? []).slice(0, 8), 7500);
+  const sanitizedCriteria = trimArrayToByteBudget(
+    (params.successCriteria ?? []).slice(0, 6),
+    7500,
+  );
+  const sanitizedRecovery = trimArrayToByteBudget(
+    (params.recoveryEvents ?? []).slice(-16),
+    15000,
+  );
+
+  const mem = MEM_TASKS.get(params.taskId);
+  if (mem) {
+    if (mem.userId !== params.userId) {
+      throw new Problem(403, "Access denied to another user's browser task.");
+    }
+    if (isTerminalBrowserStatus(mem.status)) {
+      return { saved: false, conflictReason: "terminal_state" };
+    }
+    if (mem.leaseOwner && mem.leaseOwner !== params.leaseOwner) {
+      return { saved: false, conflictReason: "lease_conflict" };
+    }
+    if (
+      typeof mem.leaseFencingToken === "number" &&
+      mem.leaseFencingToken > 0 &&
+      mem.leaseFencingToken !== params.fencingToken
+    ) {
+      return { saved: false, conflictReason: "fencing_token_mismatch" };
+    }
+    mem.planState = sanitizedPlan;
+    mem.successCriteria = sanitizedCriteria;
+    mem.recoveryEvents = sanitizedRecovery;
+    mem.clarification = params.clarification;
+  }
+
+  if (!canUseSupabase(params.userId)) {
+    return { saved: Boolean(mem) };
+  }
+  try {
+    const db = await getDb();
+    const { data, error } = await db.rpc("browser_save_task_intelligence", {
+      p_task_id: params.taskId,
+      p_user_id: params.userId,
+      p_lease_owner: params.leaseOwner,
+      p_fencing_token: params.fencingToken,
+      p_plan_state: sanitizedPlan,
+      p_success_criteria: sanitizedCriteria,
+      p_recovery_events: sanitizedRecovery,
+      p_clarification: params.clarification ?? null,
+    });
+    if (error) {
+      if (/browser_task_forbidden/i.test(error.message ?? "")) {
+        throw new Problem(403, "Access denied to another user's browser task.");
+      }
+      // Do not poison global missing-table cooldown for optional Phase 6.3 RPC.
+      if (isMissingSchemaError(error)) {
+        return { saved: false, conflictReason: "migration_pending" };
+      }
+      return { saved: false, conflictReason: "persistence_error" };
+    }
+    if (Array.isArray(data) && data[0]) {
+      const row = data[0] as { saved?: boolean; conflict_reason?: string | null };
+      return { saved: Boolean(row.saved), conflictReason: row.conflict_reason ?? undefined };
+    }
+    return { saved: true };
+  } catch (err) {
+    if (err instanceof Problem) throw err;
+    return { saved: false, conflictReason: "persistence_error" };
+  }
 }
