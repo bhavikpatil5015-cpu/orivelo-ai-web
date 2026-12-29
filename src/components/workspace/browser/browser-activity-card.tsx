@@ -312,19 +312,36 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
         const json = (await res.json()) as {
           task?: {
             status?: BrowserCardPayload["status"];
+            outcomeKind?: BrowserCardPayload["outcomeKind"];
             step?: number;
             maxSteps?: number;
             currentUrl?: string;
             summary?: string;
+            sources?: BrowserCardPayload["sources"];
+            planSteps?: BrowserCardPayload["planSteps"];
+            successCriteria?: BrowserCardPayload["successCriteria"];
+            progressPercent?: BrowserCardPayload["progressPercent"];
+            recoveryCount?: BrowserCardPayload["recoveryCount"];
+            clarification?: BrowserCardPayload["clarification"];
             pendingApproval?: BrowserCardPayload["pendingApproval"];
           };
         };
         if (json.task && !cancelled) {
           setLiveOverride({
             status: json.task.status ?? baseData.status,
+            outcomeKind: json.task.outcomeKind ?? baseData.outcomeKind,
             step: json.task.step ?? baseData.step,
             maxSteps: json.task.maxSteps ?? baseData.maxSteps,
             currentUrl: json.task.currentUrl ?? baseData.currentUrl,
+            summary: json.task.summary ?? baseData.summary,
+            sources: json.task.sources?.length ? json.task.sources : baseData.sources,
+            planSteps: json.task.planSteps?.length ? json.task.planSteps : baseData.planSteps,
+            successCriteria: json.task.successCriteria?.length
+              ? json.task.successCriteria
+              : baseData.successCriteria,
+            progressPercent: json.task.progressPercent ?? baseData.progressPercent,
+            recoveryCount: json.task.recoveryCount ?? baseData.recoveryCount,
+            clarification: json.task.clarification ?? baseData.clarification,
             pendingApproval: json.task.pendingApproval,
           });
           if (json.task.status === "running" && polls < maxPolls) {

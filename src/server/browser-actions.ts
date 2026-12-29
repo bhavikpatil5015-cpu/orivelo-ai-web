@@ -1162,7 +1162,30 @@ export async function executeBrowserAction(
         }
         const selected = await page.evaluate(
           (sel: string, val?: string, label?: string) => {
-            const el = document.querySelector(sel);
+            const findDeep = (root: Document | ShadowRoot): Element | null => {
+              const direct = root.querySelector(sel);
+              if (direct) return direct;
+              for (const node of Array.from(root.querySelectorAll("*"))) {
+                if (node.shadowRoot) {
+                  const hit = findDeep(node.shadowRoot);
+                  if (hit) return hit;
+                }
+              }
+              return null;
+            };
+            let el = findDeep(document);
+            if (!el) {
+              for (const iframe of Array.from(document.querySelectorAll("iframe")).slice(0, 4)) {
+                try {
+                  if (iframe.contentDocument) {
+                    el = findDeep(iframe.contentDocument);
+                    if (el) break;
+                  }
+                } catch {
+                  // Cross-origin iframe
+                }
+              }
+            }
             if (!(el instanceof HTMLSelectElement)) return null;
             const opt = Array.from(el.options).find(
               (o) =>
@@ -1172,8 +1195,8 @@ export async function executeBrowserAction(
             );
             if (!opt) return null;
             el.value = opt.value;
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-            el.dispatchEvent(new Event("change", { bubbles: true }));
+            el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
             return el.value;
           },
           resolved.selector,

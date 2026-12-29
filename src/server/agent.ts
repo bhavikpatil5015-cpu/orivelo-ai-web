@@ -1,6 +1,7 @@
 import { researchPlan, research } from "./research.ts";
 import { extractWebpage } from "./browser-extract.ts";
 import { runBrowserTask } from "./browser-agent.ts";
+import { redactSensitiveUrl } from "./browser-security.ts";
 import {
   classifyBrowserRoute,
   type BrowserStreamState,
@@ -171,9 +172,10 @@ export function orchestrate(
               );
               continue;
             }
+            const safeFinalUrl = redactSensitiveUrl(page.finalUrl);
             if (page.isError) {
               failedNotes.push(
-                `${page.finalUrl}: ${page.errorMessage ?? `HTTP ${page.status}`}`,
+                `${safeFinalUrl}: ${page.errorMessage ?? `HTTP ${page.status}`}`,
               );
               continue;
             }
@@ -181,14 +183,14 @@ export function orchestrate(
               escalatedToBrowser = true;
               send({
                 stage: "Dynamic JS detected — launching cloud browser",
-                site: page.finalUrl,
+                site: safeFinalUrl,
               });
               break;
             }
             extractedResults.push({
               source: extractedResults.length + 1,
-              title: page.title || page.finalUrl,
-              url: page.finalUrl,
+              title: page.title || safeFinalUrl,
+              url: safeFinalUrl,
               excerpt: page.text.slice(0, 3200),
             });
           }

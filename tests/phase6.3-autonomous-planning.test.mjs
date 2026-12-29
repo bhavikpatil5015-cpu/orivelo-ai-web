@@ -53,6 +53,7 @@ async function createPhase63Db() {
     "20261228233000_browser_phase621_stabilization.sql",
     "20261228235500_browser_phase622_final_stabilization.sql",
     "20261229103000_browser_phase63_autonomous_planning.sql",
+    "20261229104500_browser_phase64_final_stabilization.sql",
   ]) {
     await db.exec(
       readFileSync(new URL(`../supabase/migrations/${file}`, import.meta.url), "utf8"),
@@ -665,6 +666,27 @@ test("PostgreSQL Phase 6.3 migration enforces blocked immutability, fenced intel
     assert.equal(overwriteBlocked.rows[0].saved, false);
     assert.equal(overwriteBlocked.rows[0].conflict_reason, "terminal_state");
 
+    // Phase 6.4: pause, cancel, and approval RPCs all protect `blocked` consistently.
+    const pauseBlocked = await db.query(
+      `select * from public.browser_request_pause($1, $2)`,
+      ["task-p63-pg", userA],
+    );
+    assert.equal(pauseBlocked.rows[0].applied, false);
+    assert.equal(pauseBlocked.rows[0].effective_status, "blocked");
+
+    const cancelBlocked = await db.query(
+      `select * from public.browser_request_cancel($1, $2)`,
+      ["task-p63-pg", userA],
+    );
+    assert.equal(cancelBlocked.rows[0].applied, false);
+    assert.equal(cancelBlocked.rows[0].effective_status, "blocked");
+
+    const approveBlocked = await db.query(
+      `select * from public.browser_consume_approval($1, $2, 'appr-1')`,
+      ["task-p63-pg", userA],
+    );
+    assert.equal(approveBlocked.rows[0].consumed, false);
+
     // Strict RLS: authenticated can SELECT own row only, cannot write, cannot call RPC.
     await db.exec(`set role authenticated; select set_config('request.jwt.claim.sub', '${userA}', false);`);
     const ownRows = await db.query(`select task_id, status from public.browser_tasks`);
@@ -707,4 +729,20 @@ test("Phase 6.3 memory fallback parity & vision quota guard check", async () => 
     planState: [],
   });
   assert.equal(missing.saved, false);
+
+  // Phase 6.4: SSRF-blocked startUrl throws 403 WITHOUT leaving an orphan task row.
+  await assert.rejects(
+    runBrowserTask({
+      taskId: "task-ssrf-orphan-64",
+      userId: "user-63",
+      conversationId: "conv-64",
+      goal: "Read https://127.0.0.1/admin",
+      startUrls: ["https://127.0.0.1/admin"],
+      signal: new AbortController().signal,
+      onProgress: () => {},
+    }),
+    /Blocked URL/,
+  );
+  const { loadBrowserTask } = await import("../src/server/browser-store.ts");
+  assert.equal(await loadBrowserTask("user-63", "task-ssrf-orphan-64"), null);
 });

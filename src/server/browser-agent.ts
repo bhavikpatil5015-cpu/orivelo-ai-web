@@ -291,6 +291,8 @@ export function serializeTaskPublic(task: BrowserTaskRecord) {
     taskId: task.taskId,
     sessionId: task.sessionId,
     status: task.status,
+    outcomeKind: task.outcomeKind,
+    summary: task.summary,
     goal: task.goal,
     plan: task.plan,
     planSteps: task.planState.slice(0, 8),
@@ -302,6 +304,10 @@ export function serializeTaskPublic(task: BrowserTaskRecord) {
     maxSteps: task.maxSteps,
     currentUrl: task.currentUrl,
     currentTitle: task.currentTitle,
+    sources: task.evidence.slice(0, 8).map((e) => ({
+      url: e.url,
+      title: e.title || e.url,
+    })),
     checkpoints: task.checkpoints.slice(-12),
     evidence: task.evidence.map((e) => ({
       url: e.url,
@@ -789,6 +795,22 @@ export async function runBrowserTask(
     qwenCalls: 0,
   };
 
+  // Pre-validate, sanitize, and deduplicate start URLs BEFORE creating a DB task row
+  // so SSRF-blocked requests never leave orphan `running` rows in `browser_tasks`.
+  const validStartUrls: string[] = [];
+  const seenStartUrls = new Set<string>();
+  for (const raw of opts.startUrls ?? []) {
+    const cleaned = sanitizeUrlCandidate(raw) ?? raw;
+    const check = validateBrowserUrl(cleaned);
+    if (!check.ok) {
+      throw new Problem(403, `Blocked URL: ${check.reason}`, { code: "ssrf_blocked" });
+    }
+    if (!seenStartUrls.has(check.url)) {
+      seenStartUrls.add(check.url);
+      validStartUrls.push(check.url);
+    }
+  }
+
   let task: BrowserTaskRecord;
   if (opts.resumeTaskId) {
     const existing = await getOwnedBrowserTaskAsync(opts.userId, opts.resumeTaskId, { forceRefresh: true });
@@ -957,21 +979,6 @@ export async function runBrowserTask(
     return buildResult(task);
   }
 
-  // Validate and sanitize start URLs up front before allocating any browser session.
-  const validStartUrls: string[] = [];
-  for (const raw of opts.startUrls ?? []) {
-    const cleaned = sanitizeUrlCandidate(raw) ?? raw;
-    const check = validateBrowserUrl(cleaned);
-    if (!check.ok) {
-      task.status = "failed";
-      task.outcomeKind = "failed";
-      task.summary = `Blocked URL: ${check.reason}`;
-      emitProgress("Blocked unsafe URL");
-      throw new Problem(403, task.summary, { code: "ssrf_blocked" });
-    }
-    validStartUrls.push(check.url);
-  }
-
   const execAction = opts.actionExecutor ?? executeBrowserAction;
   const decider = opts.decider ?? makeQwenDecider(opts.userId, telemetry);
   let session: ManagedBrowserSession | null = null;
@@ -980,6 +987,7 @@ export async function runBrowserTask(
   let observationUnchanged = false;
   let lastError: string | undefined;
   let lastNavFailed = false;
+  let plannerProvidedCriteria = false;
   let consecutiveNoProgress = 0;
   let persistenceLost = false;
   let needsRemotePoll = Boolean(opts.resumeTaskId);
@@ -1050,11 +1058,7 @@ export async function runBrowserTask(
     }
     if (task.successCriteria.length > 0) {
       const openCriteria = task.successCriteria.filter((c) => !c.met);
-      const explicitlyUnmet =
-        openCriteria.length > 0 &&
-        task.successCriteria.some((c) => c.met) &&
-        openCriteria.length < task.successCriteria.length;
-      if (explicitlyUnmet) {
+      if (openCriteria.length > 0 && (plannerProvidedCriteria || task.successCriteria.some((c) => c.met))) {
         return {
           outcome: "partially_completed",
           reason: `Verified ${task.successCriteria.length - openCriteria.length}/${task.successCriteria.length} success criteria.`,
@@ -1242,40 +1246,9 @@ export async function runBrowserTask(
       await persistOrStop();
     };
 
-    // Fast path: if an approved action is being resumed, record its signature first
-    // so retries/replanning can never duplicate it.
-    if (opts.approvedAction) {
-      const approvedSig = browserActionSignature(
-        opts.approvedAction,
-        task.currentUrl ?? "about:blank",
-      );
-      if (!task.seenSignatures.includes(approvedSig)) {
-        task.seenSignatures.push(approvedSig);
-      }
-      const label = describeBrowserAction(opts.approvedAction);
-      emitProgress(label, label, lastObservation);
-      const res = await execAction(session, opts.approvedAction, {
-        signal,
-        bypassSensitiveGate: true,
-        captureScreenshot: Boolean(opts.wantsScreenshot),
-        lastObservation,
-      });
-      await recordStepResult(opts.approvedAction, res);
-      if (res.status === "user_intervention_required" && res.intervention) {
-        task.status = "awaiting_user";
-        task.outcomeKind = "awaiting_user";
-        task.intervention = res.intervention;
-        task.summary = res.intervention.message;
-        emitProgress("Paused for user verification", undefined, res.observation);
-        return buildResult(task);
-      }
-      emitProgress(res.message, label, res.observation);
-    }
-
-    // Reconnect optimization: when resuming across Worker isolates with an existing URL
-    // and no in-memory observation, re-observe the live tab. If a fresh Chromium session
-    // started on `about:blank` (old cfSessionId expired), restore the saved HTTPS URL
-    // without burning an extra step or triggering duplicate-action checks.
+    // Reconnect FIRST when resuming across Worker isolates with an existing URL
+    // and no in-memory observation, so an approved action or next step never fires
+    // against `about:blank` if the old Cloudflare session expired.
     if (opts.resumeTaskId && !lastObservation && task.currentUrl?.startsWith("https://")) {
       const obsRes = await execAction(
         session,
@@ -1296,10 +1269,76 @@ export async function runBrowserTask(
             lastObservation = restoreRes.observation;
           }
           if (restoreRes.status === "navigation_failed") {
+            lastNavFailed = true;
             lastError = restoreRes.message;
+            recordRecovery("navigation_failure", "session_restore_failed", false, restoreRes.message);
+          } else if (restoreRes.status === "user_intervention_required" && restoreRes.intervention) {
+            if (restoreRes.sessionExpired) {
+              recordRecovery("expired_session", "hand_off_to_user", false, restoreRes.intervention.message);
+            }
+            task.status = "awaiting_user";
+            task.outcomeKind = "awaiting_user";
+            task.intervention = restoreRes.intervention;
+            task.summary = restoreRes.intervention.message;
+            emitProgress("Paused for user verification", undefined, restoreRes.observation);
+            return buildResult(task);
           }
         }
       }
+    }
+
+    // Fast path: if an approved action is being resumed, record its signature first
+    // so retries/replanning can never duplicate it.
+    if (opts.approvedAction) {
+      const approvedSig = browserActionSignature(
+        opts.approvedAction,
+        task.currentUrl ?? "about:blank",
+      );
+      if (!task.seenSignatures.includes(approvedSig)) {
+        task.seenSignatures.push(approvedSig);
+      }
+      const label = describeBrowserAction(opts.approvedAction);
+      emitProgress(label, label, lastObservation);
+      const res = await execAction(session, opts.approvedAction, {
+        signal,
+        bypassSensitiveGate: true,
+        captureScreenshot: Boolean(opts.wantsScreenshot),
+        lastObservation,
+      });
+      await recordStepResult(opts.approvedAction, res);
+      if (res.status === "blocked_ssrf") {
+        task.status = "blocked";
+        task.outcomeKind = "blocked";
+        task.summary = res.message;
+        emitProgress("Blocked unsafe destination", label, res.observation);
+        return buildResult(task);
+      }
+      if (res.status === "user_intervention_required" && res.intervention) {
+        if (res.sessionExpired) {
+          recordRecovery("expired_session", "hand_off_to_user", false, res.intervention.message);
+        }
+        task.status = "awaiting_user";
+        task.outcomeKind = "awaiting_user";
+        task.intervention = res.intervention;
+        task.summary = res.intervention.message;
+        emitProgress("Paused for user verification", undefined, res.observation);
+        return buildResult(task);
+      }
+      if ((res.status === "timeout" || res.status === "error") && res.uncertainOutcome) {
+        recordRecovery(
+          res.status === "timeout" ? "loading_error" : "transient_error",
+          "block_consequential_auto_replay",
+          false,
+          res.message,
+          true,
+        );
+        task.status = "blocked";
+        task.outcomeKind = "blocked";
+        task.summary = `Paused without retrying an approved action whose outcome is uncertain: ${res.message}. Please verify directly on the website.`;
+        emitProgress("Blocked uncertain consequential retry", label, res.observation);
+        return buildResult(task);
+      }
+      emitProgress(res.message, label, res.observation);
     }
 
     // Fast deterministic initial navigation to avoid burning an extra LLM call
@@ -1353,9 +1392,19 @@ export async function runBrowserTask(
         });
         await recordStepResult(secondAction, res2);
         task.seenSignatures.push(browserActionSignature(secondAction, validStartUrls[1]));
-        if (res2.status === "navigation_failed") {
+        if (
+          res2.status === "navigation_failed" ||
+          res2.status === "blocked_ssrf" ||
+          res2.status === "timeout" ||
+          res2.status === "error"
+        ) {
           lastError = res2.message;
-          recordRecovery("navigation_failure", "second_tab_failed", false, res2.message);
+          recordRecovery(
+            res2.status === "timeout" ? "loading_error" : "navigation_failure",
+            "second_tab_failed",
+            false,
+            res2.message,
+          );
         } else if (res2.status === "user_intervention_required" && res2.intervention) {
           task.status = "awaiting_user";
           task.outcomeKind = "awaiting_user";
@@ -1465,6 +1514,7 @@ export async function runBrowserTask(
         );
       }
       if (decision.successCriteria?.length) {
+        plannerProvidedCriteria = true;
         task.successCriteria = decision.successCriteria.slice(0, 6).map((c, idx) => ({
           id: c.id ?? `c${idx + 1}`,
           description: stripPromptNoise(c.description, 180),

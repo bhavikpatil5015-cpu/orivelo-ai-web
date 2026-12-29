@@ -2912,6 +2912,10 @@ details.run-log[open] .run-log-chevron {
   font-size: 12px;
   letter-spacing: -0.01em;
 }
+.browser-card-badge.is-active,
+.browser-card-badge.is-ok { color: var(--color-ink); }
+.browser-card-badge.is-warn { color: var(--color-ink); text-decoration: underline dotted; text-underline-offset: 3px; }
+.browser-card-badge.is-error { color: var(--color-ink); font-weight: 700; }
 .browser-card-badge.is-muted { color: var(--color-muted); }
 .browser-card-host {
   display: inline-flex;
@@ -2987,6 +2991,14 @@ details.run-log[open] .run-log-chevron {
 }
 .browser-card-preview { margin-top: 8px; font-size: 12px; color: var(--color-muted); }
 .browser-card-preview summary { display: flex; flex-direction: column; gap: 4px; cursor: pointer; }
+.browser-card-preview img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--color-rule);
+  margin-top: 4px;
+}
 .browser-card-sources {
   margin-top: 8px;
   display: flex;
@@ -3039,8 +3051,15 @@ details.browser-card-details[open] .browser-card-chevron { transform: rotate(90d
   gap: 3px;
 }
 .browser-card-steps li.is-error { color: var(--color-ink); font-weight: 500; }
+.browser-card-steps li.is-ok { color: var(--color-ink); }
 .browser-card-step-host { margin-inline-start: 6px; opacity: 0.75; }
 .browser-card-spin { animation: browser-spin 1s linear infinite; }
+@media (max-width: 640px) {
+  .browser-card { padding: 9px 10px; }
+  .browser-card-btn { min-height: 32px; padding: 0 10px; }
+  .browser-card-host { max-width: 150px; }
+  .browser-card-source-link span { max-width: 170px; }
+}
 @keyframes browser-spin {
   to { transform: rotate(360deg); }
 }
