@@ -321,8 +321,8 @@ jobs:
 
           @export("bench_pages")
           pub fn pages(n: u32) -> u32 {
-              let mut acc: u32 = 0;
-              let mut i: u32 = 0;
+              let acc: u32 = 0;
+              let i: u32 = 0;
               while i < n {
                   acc = acc ^ ((i + 24) / 25);
                   i = i + 1;
@@ -332,8 +332,8 @@ jobs:
 
           @export("bench_xorshift")
           pub fn xorshift(n: u32) -> u32 {
-              let mut x: u32 = 2463534242;
-              let mut i: u32 = 0;
+              let x: u32 = 2463534242;
+              let i: u32 = 0;
               while i < n {
                   x = x ^ (x << 13);
                   x = x ^ (x >> 17);
@@ -355,7 +355,6 @@ jobs:
           EOF
           cat > main.blood <<'EOF'
           namespace main;
-          use bench;
 
           pub fn main() -> u8 {
               let a = bench.pages(2000000);
@@ -367,33 +366,8 @@ jobs:
           # Check compile & build times
           /usr/bin/time -f 'bench-wasm-cold wall=%e user=%U sys=%S peak_kb=%M' -o "$EV/bench-wasm-cold.time" timeout 120 "$BLOOD_BIN" build bench.root --target wasm32-unknown-unknown --emit cdylib -o bench.wasm
           /usr/bin/time -f 'bench-wasm-warm wall=%e user=%U sys=%S peak_kb=%M' -o "$EV/bench-wasm-warm.time" timeout 120 "$BLOOD_BIN" build bench.root --target wasm32-unknown-unknown --emit cdylib -o bench.wasm
-          # Standalone native benchmark binary via tiny C harness or Blood executable
-          cat > native_pkg.blood <<'EOF'
-          EOF
-          mkdir -p "$RUNNER_TEMP/bench-native"
-          cp bench.blood "$RUNNER_TEMP/bench-native/bench.blood"
-          cat > "$RUNNER_TEMP/bench-native/package.blood" <<'EOF'
-          Package {
-              name: "orivelo-bench-native"
-              src: "."
-              entry: "bench.root"
-              caps: []
-              test_caps: []
-          }
-          EOF
-          cat > "$RUNNER_TEMP/bench-native/run.blood" <<'EOF'
-          namespace run;
-          use bench;
-          use std.sys.Stdio;
-
-          pub fn main() needs { Stdio } fails { std.sys.IoError } {
-              std.io.println("bench_pages=" + bench.pages(2000000).to_string());
-              std.io.println("bench_xorshift=" + bench.xorshift(5000000).to_string());
-              std.io.println("bench_fib=" + bench.fib(32).to_string());
-          }
-          EOF
-          # Also compile a C-ABI static lib or shared check for native timing if Blood supports --release / opt
-          /usr/bin/time -f 'bench-native-build wall=%e user=%U sys=%S peak_kb=%M' -o "$EV/bench-native-build.time" timeout 120 "$BLOOD_BIN" build "$RUNNER_TEMP/bench-native/run.main" -o "$RUNNER_TEMP/bench-native/bench_native" || echo "native-build-skipped" > "$EV/bench-native-build.err"
+          # Standalone native executable for same 3 workloads (no stdio caps needed)
+          /usr/bin/time -f 'bench-native-build wall=%e user=%U sys=%S peak_kb=%M' -o "$EV/bench-native-build.time" timeout 120 "$BLOOD_BIN" build main.main -o "$RUNNER_TEMP/bench/bench_native" || echo "native-build-skipped" > "$EV/bench-native-build.err"
           # Run Node.js JS vs Blood WASM benchmark (and native binary if built)
           node --input-type=module <<'EOF'
           import fs from 'node:fs';
@@ -483,10 +457,27 @@ jobs:
             browserRuns.push(performance.now() - t0);
           }
 
+          // Native Blood executable combined 3-workload runtime (if built)
+          const nativeBin = path.join(rt, 'bench', 'bench_native');
+          let nativeCombined = null;
+          let nativeBytes = null;
+          if (fs.existsSync(nativeBin)) {
+            nativeBytes = fs.statSync(nativeBin).size;
+            execFileSync(nativeBin); // warmup
+            const nRuns = [];
+            for (let i = 0; i < 5; i++) {
+              const t0 = performance.now();
+              execFileSync(nativeBin);
+              nRuns.push(performance.now() - t0);
+            }
+            nativeCombined = stats(nRuns);
+          }
+
           const report = {
             node_version: process.version,
             v8_version: process.versions.v8,
             bench_wasm_bytes: wasmBytes.length,
+            bench_native_bytes: nativeBytes,
             wasm_imports: WebAssembly.Module.imports(mod),
             wasm_exports: WebAssembly.Module.exports(mod).map(x => x.name),
             wasm_compile_ms: +tCompileMs.toFixed(3),
@@ -503,6 +494,7 @@ jobs:
               pages_2m: { js: js_pages, blood_wasm: wasm_pages, speedup_wasm_vs_js: +(js_pages.median_ms / wasm_pages.median_ms).toFixed(2) },
               xorshift_5m: { js: js_xor, blood_wasm: wasm_xor, speedup_wasm_vs_js: +(js_xor.median_ms / wasm_xor.median_ms).toFixed(2) },
               fib_32: { js: js_fib, blood_wasm: wasm_fib, speedup_wasm_vs_js: +(js_fib.median_ms / wasm_fib.median_ms).toFixed(2) },
+              native_combined_all_3: nativeCombined,
             },
             blood_browser_text_startup: stats(browserRuns),
           };
