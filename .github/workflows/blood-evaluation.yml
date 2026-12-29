@@ -1,0 +1,211 @@
+name: Blood isolated evaluation
+on:
+  push:
+    branches: [experiment/blood-evaluation]
+    paths: ['.github/workflows/blood-evaluation.yml']
+permissions:
+  contents: read
+jobs:
+  evaluate:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/experiment/blood-evaluation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      BLOOD_BROWSER_NO_UPDATE_NOTIFIER: '1'
+      BLOOD_CPU: generic
+    steps:
+      - name: Fetch exact source tags and verify identities
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 --branch v0.0.26 https://github.com/anomalyco/blood.git blood-source
+          test "$(git -C blood-source rev-parse HEAD)" = 5e39bf1df33b6f948a10ad29dc8060682bf0233d
+          git -C blood-source fsck --no-dangling
+          git clone --depth 1 --branch v0.1.12 https://github.com/context-dot-dev/blood-browser.git browser-source
+          test "$(git -C browser-source rev-parse HEAD)" = a14972a33970b607dfe22ae0657918fe6bc9c643
+          git -C browser-source fsck --no-dangling
+          for d in compiler std skills/blood; do
+            test -d "blood-source/$d"
+            git -C blood-source ls-files "$d" | wc -l
+          done
+          sha256sum blood-source/skills/blood/SKILL.md browser-source/workspace.blood
+          grep 'toolchain:' browser-source/workspace.blood
+          printf 'Source checkout and Git object integrity verified.\n'
+      - name: Verify and unpack compiler release
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          echo '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  blood.tar.gz' | sha256sum -c -
+          mkdir blood-toolchain
+          tar -xzf blood.tar.gz -C blood-toolchain --no-same-owner --no-same-permissions
+          find blood-toolchain -maxdepth 3 -type f | head -80 || true
+          bin="$(find "$RUNNER_TEMP/blood-toolchain" -type f -name blood -perm /111 -print -quit)"
+          test -n "$bin"
+          echo "BLOOD_BIN=$bin" >> "$GITHUB_ENV"
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          "$bin" --version
+          clang --version
+          wasm-ld --version
+          getconf GNU_LIBC_VERSION
+      - name: Linux compile, positive and negative tests, incremental timing
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP"
+          "$BLOOD_BIN" new orivelo_blood_probe
+          cd orivelo_blood_probe
+          printf 'PROBE_DIR=%s\n' "$PWD" >> "$GITHUB_ENV"
+          find . -maxdepth 2 -type f
+          f="$(find . -name main.blood -print -quit)"
+          test -n "$f"
+          cat >> "$f" <<'EOF'
+          
+          fn pages(rows: u64) -> u64 { (rows + 24) / 25 }
+          test "pagination rounds up" {
+              assert pages(0) == 0
+              assert pages(26) == 2
+          }
+          test "all rows fit" (seed: u64, mut random: std.Tape) {
+              let rows = random.pick(1000)
+              assert pages(rows) * 25 >= rows
+          }
+          EOF
+          /usr/bin/time -f 'cold-test wall=%e user=%U sys=%S peak_kb=%M' timeout 90 "$BLOOD_BIN" test
+          /usr/bin/time -f 'warm-test wall=%e user=%U sys=%S peak_kb=%M' timeout 90 "$BLOOD_BIN" test
+          /usr/bin/time -f 'native-check wall=%e peak_kb=%M' timeout 90 "$BLOOD_BIN" check
+          /usr/bin/time -f 'native-build wall=%e peak_kb=%M' timeout 120 "$BLOOD_BIN" build -o "$RUNNER_TEMP/probe-native"
+          "$RUNNER_TEMP/probe-native"
+          cp "$f" "$f.bak"
+          sed -i 's/(rows + 24) \/ 25/rows \/ 25/' "$f"
+          set +e
+          timeout 90 "$BLOOD_BIN" test > "$RUNNER_TEMP/negative.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/negative.log"
+          mv "$f.bak" "$f"
+          test "$rc" -ne 0 && test "$rc" -ne 124
+          grep -Ei 'assert|fail' "$RUNNER_TEMP/negative.log"
+          timeout 90 "$BLOOD_BIN" test
+      - name: Freestanding WebAssembly compile and actual JS execution
+        if: always() && env.BLOOD_BIN != ''
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir "$RUNNER_TEMP/wasm-probe"
+          cd "$RUNNER_TEMP/wasm-probe"
+          cat > package.blood <<'EOF'
+          Package {
+              name: "orivelo-probe"
+              src: "."
+              entry: "probe.root"
+              caps: []
+              test_caps: []
+              ffi: Ffi { symbols: ["orivelo_pages"] }
+          }
+          EOF
+          cat > probe.blood <<'EOF'
+          namespace probe;
+          pub fn root() -> u8 { 0 }
+          @export("orivelo_pages")
+          pub fn pages(rows: u32) -> u32 { (rows + 24) / 25 }
+          EOF
+          /usr/bin/time -f 'wasm-build wall=%e peak_kb=%M' timeout 120 "$BLOOD_BIN" build probe.root --target wasm32-unknown-unknown --emit cdylib -o probe.wasm
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          const start=performance.now(), bytes=fs.readFileSync('probe.wasm'), mod=new WebAssembly.Module(bytes);
+          const imports=WebAssembly.Module.imports(mod);
+          console.log({bytes:bytes.length,imports,exports:WebAssembly.Module.exports(mod)});
+          assert.equal(imports.length,0,'requires host imports');
+          const e=new WebAssembly.Instance(mod,{}).exports;
+          e.__wasm_call_ctors?.();
+          for(let n=0;n<1000;n++) assert.equal(e.orivelo_pages(n),Math.ceil(n/25));
+          console.log('1000 WASM assertions passed; compile+instantiate+checks ms='+ (performance.now()-start).toFixed(2));
+          EOF
+      - name: LSP handshake and code search
+        if: always() && env.BLOOD_BIN != ''
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/orivelo_blood_probe"
+          timeout 45 python3 - <<'PY'
+          import subprocess,os,json, pathlib, select
+          p=subprocess.Popen([os.environ['BLOOD_BIN'],'lsp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+          def send(obj):
+              data=json.dumps(obj).encode()
+              p.stdin.write(b'Content-Length: '+str(len(data)).encode()+b'\r\n\r\n'+data);p.stdin.flush()
+          def receive():
+              headers={}
+              while True:
+                  line=p.stdout.readline()
+                  if not line: raise RuntimeError('LSP closed')
+                  if line==b'\r\n': break
+                  k,v=line.decode().split(':',1);headers[k.lower()]=v.strip()
+              return json.loads(p.stdout.read(int(headers['content-length'])))
+          def response(i):
+              for _ in range(30):
+                  r=receive()
+                  if r.get('id')==i:
+                      assert 'result' in r,r
+                      return r['result']
+              raise RuntimeError('no response')
+          try:
+              root=pathlib.Path.cwd().as_uri()
+              send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'processId':None,'rootUri':root,'capabilities':{}}})
+              r=response(1);print('LSP initialize:',json.dumps(r),flush=True)
+              assert 'capabilities' in r
+              send({'jsonrpc':'2.0','method':'initialized','params':{}})
+              f=next(pathlib.Path.cwd().rglob('main.blood'))
+              send({'jsonrpc':'2.0','method':'textDocument/didOpen','params':{'textDocument':{'uri':f.as_uri(),'languageId':'blood','version':1,'text':f.read_text()}}})
+              send({'jsonrpc':'2.0','id':2,'method':'textDocument/documentSymbol','params':{'textDocument':{'uri':f.as_uri()}}})
+              symbols=response(2); print('LSP symbols:',json.dumps(symbols),flush=True)
+              assert 'pages' in json.dumps(symbols)
+              send({'jsonrpc':'2.0','id':3,'method':'shutdown','params':None}); response(3)
+              send({'jsonrpc':'2.0','method':'exit'})
+          finally:
+              p.terminate();p.wait(timeout=5)
+          PY
+          "$BLOOD_BIN" map '*pages*' | tee "$RUNNER_TEMP/map.log"
+          grep -q pages "$RUNNER_TEMP/map.log"
+          if command -v bgrep; then
+            /usr/bin/time -f 'bgrep wall=%e peak_kb=%M' bgrep -n 'fn pages' .
+          else
+            echo 'bgrep not shipped in compiler archive; compiler symbol search only'
+          fi
+      - name: Verify browser binary and test synthetic actions
+        if: always()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir browser-bin
+          cd browser-bin
+          for f in SHA256SUMS blood-browser-linux-x64.gz; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 -o "$f" "https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.12/$f"
+          done
+          grep -E '^[a-f0-9]{64} [ *]blood-browser-linux-x64\.gz$' SHA256SUMS > expected
+          test "$(wc -l < expected)" -eq 1
+          cat expected
+          sha256sum -c expected
+          gzip -dc blood-browser-linux-x64.gz > blood-browser
+          chmod 700 blood-browser
+          ./blood-browser version
+          html='<h1>Draft</h1><input id="query"><button id="go" onclick="document.querySelector(\x27h1\x27).textContent=document.querySelector(\x27#query\x27).value">Go</button>'
+          html='<h1>Draft</h1><input id="query"><button id="go">Go</button><script>document.getElementById("go").onclick=()=>document.querySelector("h1").textContent=document.getElementById("query").value</script>'
+          /usr/bin/time -f 'browser wall=%e user=%U sys=%S peak_kb=%M' timeout 30 ./blood-browser text --html '<p>Draft</p><script>document.querySelector("p").textContent="Final"</script>' > actual.txt
+          grep -q Final actual.txt
+          timeout 30 ./blood-browser eval --html "$html" --script 'document.querySelector("#query").value="Orivelo";document.querySelector("#go").click();document.querySelector("h1").textContent' | tee result.txt
+          grep -q Orivelo result.txt
+          /usr/bin/time -f 'screenshot wall=%e peak_kb=%M' timeout 30 ./blood-browser screenshot --viewport 640x360 --html "$html" -o page.png
+          python3 - <<'PY'
+          import struct
+          b=open('page.png','rb').read()
+          assert b[:8]==b'\x89PNG\r\n\x1a\n'
+          assert struct.unpack('>II',b[16:24])==(640,360)
+          print('verified PNG',len(b),'bytes')
+          PY
+          timeout 30 ./blood-browser text --html "$html" --actions '[{"evaluate":"document.querySelector(\"#query\").value=\"Ready\";document.querySelector(\"#go\").click()"}]' | tee actions.txt
+          grep -q Ready actions.txt
