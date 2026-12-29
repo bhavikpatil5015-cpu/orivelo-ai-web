@@ -1261,6 +1261,7 @@ export function Workspace({
                 onRenameProject={editor.renameProject}
                 onDeleteProject={handleDeleteProject}
                 onSelectFile={handleSelectFile}
+                onLoadPreviewFile={editor.ensureFileLoaded}
                 onCloseFile={(path) => dispatchLayout({ type: "CLOSE_FILE", path })}
                 onChangeFile={(path, content) => {
                   if (layout.activeProjectId) {
@@ -1286,7 +1287,7 @@ export function Workspace({
                 }}
                 onDeletePath={async (path) => {
                   if (!layout.activeProjectId) return;
-                  await editor.deletePath(layout.activeProjectId, path);
+                  if (!await editor.deletePath(layout.activeProjectId, path)) return;
                   dispatchLayout({ type: "DELETE_PATH", path });
                   setAttachedFileRefs((prev) =>
                     prev.filter((r) => r.filePath !== path && !r.filePath.startsWith(`${path}/`)),
@@ -1353,3 +1354,4 @@ export function Workspace({
     </div>
   );
 }
+

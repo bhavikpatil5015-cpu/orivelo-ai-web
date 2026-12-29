@@ -352,7 +352,7 @@ export function prepareMultiFileProposal(
       continue;
     }
     const cleanPath = pathCheck.path;
-    if (seenPaths.has(cleanPath)) {
+    if (seenPaths.has(cleanPath.toLowerCase())) {
       conflicts.push({
         path: cleanPath,
         kind: "invalid_path",
@@ -360,7 +360,7 @@ export function prepareMultiFileProposal(
       });
       continue;
     }
-    seenPaths.add(cleanPath);
+    seenPaths.add(cleanPath.toLowerCase());
 
     if (isSensitiveFilePath(cleanPath)) {
       conflicts.push({
@@ -372,6 +372,11 @@ export function prepareMultiFileProposal(
     }
 
     const existing = fileByPath.get(cleanPath);
+    const caseCollision = !existing && input.files.some(f => f.projectId === input.projectId && f.path.toLowerCase() === cleanPath.toLowerCase());
+    if (caseCollision || (existing && (existing.kind !== "file" || (!existing.loaded && !existing.dirty)))) {
+      conflicts.push({ path: cleanPath, kind: "invalid_path", message: "Path conflicts with another entry, is a folder, or its contents are not loaded." });
+      continue;
+    }
     const language = existing?.language ?? detectLanguageFromPath(cleanPath);
     const impactedBy = input.codeGraph?.getImporters(input.projectId, cleanPath) ?? [];
 
@@ -499,7 +504,7 @@ export function prepareMultiFileProposal(
         });
         continue;
       }
-      const targetExists = fileByPath.has(targetCheck.path);
+      const targetExists = input.files.some(f => f.projectId === input.projectId && f.path.toLowerCase() === targetCheck.path.toLowerCase());
       if (targetExists) {
         conflicts.push({
           path: targetCheck.path,
@@ -596,4 +601,39 @@ export function prepareMultiFileProposal(
     conflicts,
     createdAt: Date.now(),
   };
+}
+
+
+/** Check the reviewed snapshot against current local state immediately before applying. */
+export function validatePreparedChanges(
+  projectId: string,
+  changes: ReadonlyArray<PreparedFileChange>,
+  files: ReadonlyArray<EditorFileEntry>,
+): string | null {
+  const relevant = files.filter(f => f.projectId === projectId);
+  const reserved = new Set<string>();
+  const samePath = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const overlaps = (a: string, b: string) => samePath(a, b) || a.toLowerCase().startsWith(b.toLowerCase() + "/") || b.toLowerCase().startsWith(a.toLowerCase() + "/");
+  for (const item of changes) {
+    const paths = item.operation === "rename" ? [item.path, item.targetPath] : [item.path];
+    for (const path of paths) {
+      if (!path || !validateEditorPath(path).ok || isSensitiveFilePath(path) || [...reserved].some(p => overlaps(p, path))) {
+        return "Overlapping, protected or invalid edit paths. Review a new proposal.";
+      }
+      reserved.add(path);
+    }
+    const existing = relevant.find(f => samePath(f.path, item.path));
+    const stale = () => `"${item.path}" changed since review. Review a new proposal before applying.`;
+    if (item.operation === "create") {
+      if (existing || relevant.some(f => (f.kind === "file" && overlaps(f.path, item.path)) || f.path.toLowerCase().startsWith(item.path.toLowerCase() + "/"))) return stale();
+    } else {
+      if (!existing || existing.path !== item.path || existing.kind !== "file" ||
+          (!existing.loaded && !existing.dirty) || existing.revision !== item.baseRevision ||
+          existing.content !== item.originalContent || Boolean(existing.dirty) !== item.dirtyConflict ||
+          relevant.some(f => f.path.toLowerCase().startsWith(item.path.toLowerCase() + "/"))) return stale();
+    }
+    if (item.operation === "rename" && item.targetPath &&
+        relevant.some(f => samePath(f.path, item.targetPath!) || f.path.toLowerCase().startsWith(item.targetPath!.toLowerCase() + "/") || (f.kind === "file" && item.targetPath!.toLowerCase().startsWith(f.path.toLowerCase() + "/")))) return stale();
+  }
+  return null;
 }

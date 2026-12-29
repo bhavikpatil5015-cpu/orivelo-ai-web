@@ -26,7 +26,7 @@ import {
 import { buildTemplateFiles, type ProjectTemplateId } from "@/lib/editor/templates";
 import { exportProjectToZip, importProjectFromZip } from "@/lib/editor/zip";
 import { ProjectCodeGraph } from "@/lib/editor/codegraph";
-import { prepareMultiFileProposal } from "@/lib/editor/patch-engine";
+import { prepareMultiFileProposal, validatePreparedChanges } from "@/lib/editor/patch-engine";
 import type {
   EditorCheckpoint,
   EditorCheckpointEntry,
@@ -346,8 +346,11 @@ export function useEditorStore(
           `/api/editor/projects/${projectId}/files?path=${encodeURIComponent(path)}`,
           { headers: { "x-forge-user": userId } },
         );
-        if (!res.ok) return existing ?? null;
+        if (!res.ok) return null;
         const data = (await res.json()) as { file: EditorFileEntry };
+        const current = filesRef.current.find(f => f.projectId === projectId && f.path === path);
+        if (!current || data.file.projectId !== projectId || data.file.path !== path) return null;
+        if (current.dirty || current.revision > data.file.revision) return current.loaded || current.dirty ? current : null;
         const hydrated: EditorFileEntry = {
           ...data.file,
           loaded: true,
@@ -815,6 +818,10 @@ export function useEditorStore(
         loaded: true,
         syncStatus: "dirty",
       };
+      if (filesRef.current.some(f => f.projectId === projectId && f.path.toLowerCase() === entry.path.toLowerCase())) {
+        onFlash?.(`"${entry.path}" already exists.`);
+        return null;
+      }
       filesRef.current = [...filesRef.current, entry];
       setFiles((prev) => [...prev, entry]);
       if (kind === "file") {
@@ -872,6 +879,8 @@ export function useEditorStore(
           }
         } catch {
           setSyncMode("offline");
+          onFlash?.("Cloud operation could not be verified. Refresh before retrying.");
+          return null;
         }
       }
 
@@ -923,10 +932,13 @@ export function useEditorStore(
             { method: "DELETE", headers: { "x-forge-user": userId } },
           );
           if (!res.ok && res.status !== 404) {
-            onFlash?.("Cloud delete failed — removed locally.");
+            onFlash?.("Cloud delete failed. Local file preserved.");
+            return false;
           }
         } catch {
           setSyncMode("offline");
+          onFlash?.("Cloud delete could not be verified. Local file preserved; refresh before retrying.");
+          return false;
         }
       }
       const removed = filesRef.current.filter(
@@ -958,6 +970,7 @@ export function useEditorStore(
           ),
       );
       setFiles(filesRef.current);
+      return true;
     },
     [userId, onFlash],
   );
@@ -1421,9 +1434,8 @@ export function useEditorStore(
             );
             if (currentAtTarget) {
               const moved = await renamePath(projectId, entry.path, entry.renamedFrom);
-              if (moved) {
-                renamedPaths.push({ oldPath: entry.path, newPath: moved });
-              }
+              if (!moved) throw new Error(`Could not restore ${entry.path}.`);
+              renamedPaths.push({ oldPath: entry.path, newPath: moved });
             }
             continue;
           }
@@ -1432,7 +1444,7 @@ export function useEditorStore(
               (f) => f.projectId === projectId && f.path === entry.path,
             );
             if (created) {
-              await deletePath(projectId, entry.path);
+              if (!await deletePath(projectId, entry.path)) throw new Error(`Could not remove ${entry.path} during rollback.`);
               deletedPaths.push(entry.path);
             }
             continue;
@@ -1447,13 +1459,14 @@ export function useEditorStore(
               entry.kind,
               entry.content,
             );
-            if (recreated) {
-              await persistFileNow(projectId, entry.path);
-              restoredPaths.push(entry.path);
-            }
+            if (!recreated) throw new Error(`Could not recreate ${entry.path}.`);
+            const saved = await persistFileNow(projectId, entry.path);
+            if (!saved.ok) throw new Error(saved.error ?? `Could not restore ${entry.path}.`);
+            restoredPaths.push(entry.path);
           } else if (existing.kind === "file") {
             updateFileContent(projectId, entry.path, entry.content);
-            await persistFileNow(projectId, entry.path);
+            const saved = await persistFileNow(projectId, entry.path);
+            if (!saved.ok) throw new Error(saved.error ?? `Could not restore ${entry.path}.`);
             restoredPaths.push(entry.path);
           }
         }
@@ -1535,7 +1548,16 @@ export function useEditorStore(
         };
       }
 
+      const staleReview = validatePreparedChanges(projectId, preparedList, filesRef.current);
+      if (staleReview) return { ok: false, appliedPaths: [], renamedPaths: [], deletedPaths: [], error: staleReview };
+
       const checkpointEntries: EditorCheckpointEntry[] = [];
+      const checkpointId = makeId();
+      const checkpointSnapshot = (): EditorCheckpoint => ({
+        id: checkpointId, projectId, userId, proposalId: proposal.id,
+        summary: proposal.summary || `Updated ${preparedList.length} file(s)`,
+        entries: [...checkpointEntries], createdAt: new Date().toISOString(),
+      });
       const appliedPaths: string[] = [];
       const renamedPaths: Array<{ oldPath: string; newPath: string }> = [];
       const deletedPaths: string[] = [];
@@ -1566,6 +1588,8 @@ export function useEditorStore(
             currentPath: item.path,
           });
 
+          const staleItem = validatePreparedChanges(projectId, [item], filesRef.current);
+          if (staleItem) throw new Error(staleItem);
           const existing = filesRef.current.find(
             (f) => f.projectId === projectId && f.path === item.path,
           );
@@ -1579,15 +1603,17 @@ export function useEditorStore(
               content: "",
               revision: 0,
             });
+            try { await idbPutCheckpoint(checkpointSnapshot()); }
+            catch (error) { checkpointEntries.pop(); throw error; }
             const created = await createEntry(
               projectId,
               item.path,
               "file",
               item.proposedContent,
             );
-            if (!created) throw new Error(`Failed to create ${item.path}`);
+            if (!created) { checkpointEntries.pop(); throw new Error(`Failed to create ${item.path}`); }
             const saved = await persistFileNow(projectId, item.path);
-            if (!saved.ok && !projectsRef.current.find((p) => p.id === projectId)?.localOnly) {
+            if (!saved.ok) {
               throw new Error(saved.error ?? `Failed to save ${item.path}`);
             }
             appliedPaths.push(item.path);
@@ -1601,9 +1627,11 @@ export function useEditorStore(
               content: existing.content,
               revision: existing.revision,
             });
+            try { await idbPutCheckpoint(checkpointSnapshot()); }
+            catch (error) { checkpointEntries.pop(); throw error; }
             updateFileContent(projectId, item.path, item.proposedContent);
             const saved = await persistFileNow(projectId, item.path);
-            if (!saved.ok && !projectsRef.current.find((p) => p.id === projectId)?.localOnly) {
+            if (!saved.ok) {
               throw new Error(saved.error ?? `Failed to save ${item.path}`);
             }
             appliedPaths.push(item.path);
@@ -1620,6 +1648,8 @@ export function useEditorStore(
               revision: existing.revision,
               renamedFrom: item.path,
             });
+            try { await idbPutCheckpoint(checkpointSnapshot()); }
+            catch (error) { checkpointEntries.pop(); throw error; }
             const moved = await renamePath(projectId, item.path, item.targetPath);
             if (!moved) throw new Error(`Failed to rename ${item.path} to ${item.targetPath}`);
             renamedPaths.push({ oldPath: item.path, newPath: moved });
@@ -1633,20 +1663,14 @@ export function useEditorStore(
               content: existing.content,
               revision: existing.revision,
             });
-            await deletePath(projectId, item.path);
+            try { await idbPutCheckpoint(checkpointSnapshot()); }
+            catch (error) { checkpointEntries.pop(); throw error; }
+            if (!await deletePath(projectId, item.path)) throw new Error(`Could not delete ${item.path}.`);
             deletedPaths.push(item.path);
           }
         }
 
-        const checkpoint: EditorCheckpoint = {
-          id: makeId(),
-          projectId,
-          userId,
-          summary: proposal.summary || `Updated ${preparedList.length} file(s)`,
-          proposalId: proposal.id,
-          entries: checkpointEntries,
-          createdAt: new Date().toISOString(),
-        };
+        const checkpoint = checkpointSnapshot();
         await idbPutCheckpoint(checkpoint);
         setCheckpoints((prev) => [checkpoint, ...prev].slice(0, 20));
         await codeGraphRef.current.indexProject(
@@ -1659,7 +1683,7 @@ export function useEditorStore(
           total: preparedList.length,
           completed: preparedList.length,
         });
-        onFlash?.(`Applied ${preparedList.length} change(s) atomically.`);
+        onFlash?.(`Applied ${preparedList.length} change(s). Checkpoint saved.`);
         return {
           ok: true,
           checkpointId: checkpoint.id,
@@ -1676,7 +1700,31 @@ export function useEditorStore(
           completed: appliedPaths.length + renamedPaths.length + deletedPaths.length,
           error: isCancelled ? "Cancelled by user — rolling back..." : "Error occurred — rolling back...",
         });
-        await restoreCheckpointEntries(projectId, checkpointEntries);
+        const unsafeToRestore = checkpointEntries.some(entry => {
+          const item = preparedList.find(p => p.path === (entry.renamedFrom ?? entry.path));
+          const current = filesRef.current.find(f => f.projectId === projectId && f.path === entry.path);
+          if (!item) return true;
+          if (entry.renamedFrom) {
+            // If the rename was not acknowledged, its cloud outcome is uncertain.
+            return !renamedPaths.some(p => p.oldPath === entry.renamedFrom && p.newPath === entry.path) ||
+              !current || current.kind !== "file" || current.content !== entry.content;
+          }
+          if (item.operation === "delete") return !deletedPaths.includes(entry.path) || Boolean(current);
+          if (!current) return entry.existed;
+          return current.kind !== "file" || current.syncStatus === "conflict" || current.content !== item.proposedContent;
+        });
+        const rolledBack = unsafeToRestore
+          ? { ok: false, error: "A file changed or a cloud operation was not acknowledged." }
+          : await restoreCheckpointEntries(projectId, checkpointEntries);
+        if (!rolledBack.ok) {
+          const checkpoint = checkpointSnapshot();
+          try { await idbPutCheckpoint(checkpoint); } catch { /* Keep recovery details in memory for this session. */ }
+          setCheckpoints(prev => [checkpoint, ...prev.filter(c => c.id !== checkpoint.id)].slice(0, 20));
+          const error = `Edit batch stopped; rollback was incomplete. Review the recovery checkpoint. ${rolledBack.error ?? ""}`;
+          setProgress({ proposalId: proposal.id, status: "failed", total: preparedList.length, completed: 0, error });
+          return { ok: false, checkpointId, appliedPaths, renamedPaths, deletedPaths, error };
+        }
+        await idbDeleteCheckpoint(userId, projectId, checkpointId).catch(() => undefined);
         setProgress({
           proposalId: proposal.id,
           status: isCancelled ? "cancelled" : "failed",
@@ -1779,3 +1827,4 @@ export function useEditorStore(
     restoreRevision,
   };
 }
+
