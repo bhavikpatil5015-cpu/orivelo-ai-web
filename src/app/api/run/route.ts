@@ -65,7 +65,7 @@ export const POST = route(async (req) => {
     rejectEmpty: true,
     rejectControlChars: true,
   });
-  if (promptValidation.tooLarge) {
+  if (promptValidation.tooLarge || promptBytes > 62_000) {
     throw new Problem(
       413,
       "This message exceeds the safe UTF-8 size limit for the free Qwen context window. Split it into smaller parts and retry.",
