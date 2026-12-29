@@ -696,11 +696,12 @@ export function prepareMultiFileProposal(
     // operation === "modify"
     let nextContent = "";
     let patchError: string | undefined;
+    const rawAliasContent = (change as unknown as { content?: unknown }).content;
     const rawProposed =
       typeof change.proposedContent === "string"
         ? change.proposedContent
-        : typeof (change as { content?: unknown }).content === "string"
-          ? ((change as { content: string }).content)
+        : typeof rawAliasContent === "string"
+          ? rawAliasContent
           : undefined;
     if (change.hunks && change.hunks.length > 0) {
       const applied = applyPatchHunks(existing.content, change.hunks);

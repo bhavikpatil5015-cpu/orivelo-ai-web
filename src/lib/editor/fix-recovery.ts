@@ -372,13 +372,16 @@ export async function executeFixWithControlledRetry(options: {
       codeGraph: options.codeGraph,
     });
 
-    if (proposal.conflicts.length > 0 || proposal.prepared.some((p) => Boolean(p.error))) {
+    const conflicts = proposal.conflicts ?? [];
+    const prepared = proposal.prepared ?? [];
+
+    if (conflicts.length > 0 || prepared.some((p) => Boolean(p.error))) {
       const analysis = analyzeFixFailure({
-        conflictMessages: proposal.conflicts.map((c) => c.message),
+        conflictMessages: conflicts.map((c) => c.message),
       });
       attempts.push({
         attempt,
-        fingerprint: fingerprintChanges(proposal.prepared),
+        fingerprint: fingerprintChanges(prepared),
         status: "prepare_failed",
         failure: analysis,
       });
@@ -387,7 +390,7 @@ export async function executeFixWithControlledRetry(options: {
       continue;
     }
 
-    const fp = fingerprintChanges(proposal.prepared);
+    const fp = fingerprintChanges(prepared);
     if (seenFingerprints.has(fp)) {
       const dupAnalysis = analyzeFixFailure({
         errorMessage: "Duplicate failing patch fingerprint detected.",
@@ -403,7 +406,7 @@ export async function executeFixWithControlledRetry(options: {
     }
     seenFingerprints.add(fp);
 
-    const affectedTargets = proposal.prepared.flatMap((p) =>
+    const affectedTargets = prepared.flatMap((p) =>
       p.targetPath ? [p.path, p.targetPath] : [p.path],
     );
     const rollbackCp = createVerifiedRollbackCheckpoint(
@@ -419,7 +422,7 @@ export async function executeFixWithControlledRetry(options: {
         attempt,
         checkpoint: createTaskCheckpoint(
           attempt,
-          proposal.prepared.map((p) => p.path),
+          prepared.map((p) => p.path),
           true,
           { rollbackAggregate: rollbackCp.aggregateChecksum, fingerprint: fp },
         ),
@@ -430,7 +433,7 @@ export async function executeFixWithControlledRetry(options: {
     // Apply prepared changes in safe topological order
     const fileMap = new Map(workingFiles.map((f) => [f.path, { ...f }]));
     const changedPaths: string[] = [];
-    for (const item of proposal.prepared) {
+    for (const item of prepared) {
       if (item.operation === "create" || item.operation === "modify") {
         const prev = fileMap.get(item.path);
         fileMap.set(item.path, {

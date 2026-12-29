@@ -434,7 +434,7 @@ export function bundleMultiFileModules(
     }
     visited.add(current);
     const res = rewriteModuleToCjs(content, current, fileMap);
-    if ("ok" in res && !res.ok) return res;
+    if ("ok" in res) return res;
     compiled.set(current, res);
     for (const d of res.deps) {
       if (!visited.has(d)) queue.push(d);
