@@ -1,19 +1,25 @@
 import { watchWorkspace } from "./realtime";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { CloudStore } from "@/lib/cloud";
-import { restoreSelection, type View } from "@/lib/workspace";
+import { conversationView, modeForView, restoreSelection, type View } from "@/lib/workspace";
 
 function readStoredSelection(key: string): {
   view?: string;
   chat?: string;
+  assistantChat?: string;
+  agentChat?: string;
+  editorChat?: string;
 } {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as { view?: unknown; chat?: unknown };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
       view: typeof parsed.view === "string" ? parsed.view : undefined,
       chat: typeof parsed.chat === "string" ? parsed.chat : undefined,
+      assistantChat: typeof parsed.assistantChat === "string" ? parsed.assistantChat : undefined,
+      agentChat: typeof parsed.agentChat === "string" ? parsed.agentChat : undefined,
+      editorChat: typeof parsed.editorChat === "string" ? parsed.editorChat : undefined,
     };
   } catch {
     return {};
@@ -120,7 +126,12 @@ export function useWorkspace(userId: string) {
     };
   }, [store, prefix, selectionKey, userId]);
   const current = state.conversations.find((c) => c.id === currentId);
-  const mode: "assistant" | "agent" = view === "agent" ? "agent" : "assistant";
+  const mode = modeForView(view);
+  const lastChatFor = useCallback((nextView: "assistant" | "agent" | "editor") => {
+    const saved = readStoredSelection(selectionKey);
+    const id = saved[`${nextView}Chat`];
+    return state.conversations.find((c) => c.id === id && conversationView(c) === nextView)?.id ?? null;
+  }, [selectionKey, state.conversations]);
   useEffect(() => {
     if (!ready) return;
     const activeId = current?.id ?? "";
@@ -143,11 +154,12 @@ export function useWorkspace(userId: string) {
         assistantChat:
           activeView === "assistant"
             ? activeId
-            : (prev as { assistantChat?: string }).assistantChat ?? "",
+            : prev.assistantChat ?? "",
         agentChat:
           activeView === "agent"
             ? activeId
-            : (prev as { agentChat?: string }).agentChat ?? "",
+            : prev.agentChat ?? "",
+        editorChat: activeView === "editor" ? activeId : prev.editorChat ?? "",
       };
       localStorage.setItem(selectionKey, JSON.stringify(nextPayload));
     } catch {
@@ -228,5 +240,6 @@ export function useWorkspace(userId: string) {
     mode,
     current,
     setCurrentId,
+    lastChatFor,
   };
 }

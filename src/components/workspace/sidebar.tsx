@@ -26,6 +26,7 @@ import {
 export const names: Record<View, string> = {
   assistant: "Assistant",
   agent: "Agent",
+  editor: "AI Code Editor",
   automations: "Automations",
   settings: "Settings",
   profile: "Profile",

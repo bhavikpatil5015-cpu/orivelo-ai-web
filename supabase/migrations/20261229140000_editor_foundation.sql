@@ -92,9 +92,9 @@ alter table public.editor_projects enable row level security;
 alter table public.editor_files enable row level security;
 alter table public.editor_file_revisions enable row level security;
 
-revoke all on public.editor_projects from public, anon;
-revoke all on public.editor_files from public, anon;
-revoke all on public.editor_file_revisions from public, anon;
+revoke all on public.editor_projects from public, anon, authenticated;
+revoke all on public.editor_files from public, anon, authenticated;
+revoke all on public.editor_file_revisions from public, anon, authenticated;
 
 grant select, insert, update, delete on public.editor_projects to authenticated;
 grant select, insert, update, delete on public.editor_files to authenticated;

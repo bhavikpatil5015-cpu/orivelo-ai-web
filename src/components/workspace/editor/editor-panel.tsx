@@ -63,11 +63,9 @@ export interface EditorPanelProps {
   attachedRefs: EditorFileRef[];
   projectHubOpen?: boolean;
   onSetProjectHubOpen?: (open: boolean) => void;
-  onClose: () => void;
   onToggleFullscreen: () => void;
   onToggleLocked: () => void;
   onToggleExplorer: () => void;
-  onSetTab: (tab: "editor" | "files") => void;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, template: ProjectTemplateId, description?: string) => Promise<void>;
   onRenameProject?: (projectId: string, newName: string) => Promise<boolean>;
@@ -112,11 +110,9 @@ export function EditorPanel({
   attachedRefs,
   projectHubOpen = false,
   onSetProjectHubOpen,
-  onClose,
   onToggleFullscreen,
   onToggleLocked,
   onToggleExplorer,
-  onSetTab,
   onSelectProject,
   onCreateProject,
   onRenameProject,
@@ -191,20 +187,8 @@ export function EditorPanel({
   const historyOpen = Boolean(activeHistoryKey && historyOpenKey === activeHistoryKey);
 
   const isMobilePortrait = layoutMode === "mobile-portrait";
-  const isCompactSplit =
-    layoutMode === "laptop" ||
-    layoutMode === "tablet" ||
-    layoutMode === "mobile-landscape-split";
-  const showExplorerSidebar =
-    Boolean(activeProject) &&
-    !isMobilePortrait &&
-    layout.explorerOpen &&
-    !isCompactSplit;
-  const showExplorerDrawer =
-    Boolean(activeProject) &&
-    !isMobilePortrait &&
-    layout.explorerOpen &&
-    isCompactSplit;
+  // The explorer is an on-demand drawer inside the editor at every viewport.
+  const showExplorerDrawer = Boolean(activeProject) && layout.explorerOpen;
 
   async function submitNewProject(e: React.FormEvent) {
     e.preventDefault();
@@ -293,18 +277,7 @@ export function EditorPanel({
       {/* Top Toolbar */}
       <div className="ed-topbar">
         <div className="ed-topbar-left">
-          {isMobilePortrait && (
-            <button
-              type="button"
-              className="btn btn-sm btn-outline ed-mobile-back"
-              onClick={onClose}
-              aria-label="Switch back to chat"
-            >
-              <MessageSquare size={13} aria-hidden="true" />
-              <span>Chat</span>
-            </button>
-          )}
-          {activeProject && !isMobilePortrait && (
+          {activeProject && (
             <button
               type="button"
               className={`iconbtn ed-top-btn ${layout.explorerOpen ? "is-active" : ""}`}
@@ -457,57 +430,11 @@ export function EditorPanel({
               >
                 {layout.panelFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
               </button>
-              <button
-                type="button"
-                className="iconbtn ed-top-btn"
-                title="Close editor panel"
-                aria-label="Close editor panel"
-                onClick={onClose}
-              >
-                <X size={15} />
-              </button>
+
             </>
           )}
         </div>
       </div>
-
-      {/* Mobile Portrait Instant 3-Way Fullscreen Switcher */}
-      {isMobilePortrait && activeProject && !showProjectHub && (
-        <div className="ed-mobile-tabs" role="tablist" aria-label="Workspace views">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={false}
-            className="ed-mobile-tab"
-            onClick={onClose}
-          >
-            <MessageSquare size={14} aria-hidden="true" />
-            <span>Chat</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={layout.activeTab === "files"}
-            className={`ed-mobile-tab ${layout.activeTab === "files" ? "is-active" : ""}`}
-            onClick={() => onSetTab("files")}
-          >
-            <FolderKanban size={14} aria-hidden="true" />
-            <span>Files ({files.filter((f) => f.kind === "file").length})</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={layout.activeTab === "editor"}
-            className={`ed-mobile-tab ${layout.activeTab === "editor" ? "is-active" : ""}`}
-            onClick={() => onSetTab("editor")}
-          >
-            <Code2 size={14} aria-hidden="true" />
-            <span className="ed-mobile-tab-label">
-              {activeFile ? baseName(activeFile.path) : "Editor"}
-            </span>
-          </button>
-        </div>
-      )}
 
       {/* Inline New Project Sheet */}
       {newProjectOpen && (
@@ -766,29 +693,12 @@ export function EditorPanel({
         </div>
       ) : (
         <div className="ed-body">
-          {/* Desktop / Large Desktop Explorer */}
-          {showExplorerSidebar && (
-            <div
-              className="ed-explorer-pane"
-              style={{ width: `${layout.explorerWidth}px` }}
-            >
-              <FileExplorer
-                files={files}
-                activeFilePath={layout.activeFilePath}
-                loading={loadingFiles}
-                onSelectFile={onSelectFile}
-                onCreateEntry={onCreateEntry}
-                onRenamePath={onRenamePath}
-                onDeletePath={onDeletePath}
-                onDuplicatePath={onDuplicatePath}
-                onCopyPathTo={onCopyPathTo}
-              />
-            </div>
-          )}
-
-          {/* Laptop / Tablet / Landscape Overlay Explorer Drawer */}
+          {/* Collapsible overlay explorer inside the editor */}
           {showExplorerDrawer && (
-            <div className="ed-explorer-drawer" role="dialog" aria-label="File explorer">
+            <div className="ed-explorer-drawer" role="region" aria-label="File explorer">
+              <div className="ed-drawer-head">
+                <button type="button" className="iconbtn" aria-label="Close file explorer" onClick={onToggleExplorer}><X size={16} /></button>
+              </div>
               <FileExplorer
                 files={files}
                 activeFilePath={layout.activeFilePath}
@@ -806,25 +716,6 @@ export function EditorPanel({
             </div>
           )}
 
-          {/* Mobile Portrait Full Files View */}
-          {isMobilePortrait && layout.activeTab === "files" ? (
-            <div className="ed-mobile-files-view">
-              <FileExplorer
-                files={files}
-                activeFilePath={layout.activeFilePath}
-                loading={loadingFiles}
-                onSelectFile={(path) => {
-                  onSelectFile(path);
-                  onSetTab("editor");
-                }}
-                onCreateEntry={onCreateEntry}
-                onRenamePath={onRenamePath}
-                onDeletePath={onDeletePath}
-                onDuplicatePath={onDuplicatePath}
-                onCopyPathTo={onCopyPathTo}
-              />
-            </div>
-          ) : (
             <div className="ed-editor-column">
               {/* Multi-file Tabs */}
               <div className="ed-tabs-bar" role="tablist" aria-label="Open files">
@@ -1038,7 +929,7 @@ export function EditorPanel({
                 ) : (
                   <div className="ed-placeholder">
                     <p className="muted">Select a file from the explorer or create a new file.</p>
-                    {!layout.explorerOpen && !isMobilePortrait && (
+                    {!layout.explorerOpen && (
                       <button
                         type="button"
                         className="btn btn-sm btn-outline"
@@ -1078,7 +969,6 @@ export function EditorPanel({
                 </div>
               </div>
             </div>
-          )}
         </div>
       )}
 

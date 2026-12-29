@@ -30,7 +30,7 @@ export const initialWorkspacePanelState: WorkspacePanelState = {
   panelWidth: PANEL_DEFAULT_WIDTH,
   panelFullscreen: false,
   panelLocked: false,
-  explorerOpen: true,
+  explorerOpen: false,
   explorerWidth: EXPLORER_DEFAULT_WIDTH,
   activeTab: "editor",
   activeProjectId: null,

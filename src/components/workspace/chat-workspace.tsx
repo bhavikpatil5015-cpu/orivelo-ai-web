@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { ArrowUpRight, BookOpen, ListChecks, Search, Scale, ShieldCheck, Sparkles } from "lucide-react";
 import { OriveloLogo } from "@/components/orivelo-logo";
-import { formatWelcomeGreeting, type Conversation, type Mode } from "@/lib/workspace";
+import { formatWelcomeGreeting, hasCommittedReply, type Conversation, type Mode } from "@/lib/workspace";
 import { MessageList } from "./messages";
 import { Composer } from "./composer";
 import type { Chat } from "./use-conversations";
@@ -13,7 +13,8 @@ type Props = {
   chat: Chat;
   userId?: string;
   displayName?: string;
-  onModeChange: (mode: Mode) => void;
+  onModeChange?: (mode: Mode) => void;
+  codingWorkspace?: boolean;
   onOpenAutomations?: () => void;
   editorFileRefs?: EditorFileRef[];
   editorSelection?: EditorSelectionRef | null;
@@ -68,6 +69,7 @@ function ChatWorkspace({
   userId,
   displayName,
   onModeChange,
+  codingWorkspace = false,
   onOpenAutomations,
   editorFileRefs,
   editorSelection,
@@ -81,14 +83,23 @@ function ChatWorkspace({
   const isAgent = view === "agent";
   const isEmpty = !current?.messages.length && !busy && !chat.progress;
 
-  const suggestions = isAgent ? agentSuggestions : assistantSuggestions;
+  const suggestions = codingWorkspace
+    ? [
+        { label: "Review project", icon: Search, prompt: "Review the active project and identify issues. Do not modify files yet." },
+        { label: "Fix a bug", icon: ListChecks, prompt: "Help me diagnose a bug in the active project." },
+        { label: "Explain code", icon: BookOpen, prompt: "Explain the active project's architecture and important files." },
+      ]
+    : isAgent ? agentSuggestions : assistantSuggestions;
+  const replyCommitted = Boolean(chat.progress?.promptId && hasCommittedReply(
+    current?.messages ?? [], chat.progress.promptId, chat.progress.replacingId,
+  ));
   const hasDraft = Boolean(chat.draft.text.trim());
   const welcome = (
     <div className="empty-chat welcome-intro">
       <WelcomeSymbol />
       <p className="welcome-greeting" dir="auto">{formatWelcomeGreeting(displayName, hour)}</p>
-      <h1>{isAgent ? "What shall we investigate?" : "What will we explore today?"}</h1>
-      <p className="welcome-subtitle">{isAgent ? "Research, compare and verify with Agent." : "Intelligence without boundaries."}</p>
+      <h1>{codingWorkspace ? "What are we building?" : isAgent ? "What shall we investigate?" : "What will we explore today?"}</h1>
+      <p className="welcome-subtitle">{codingWorkspace ? "Ask the Agent to work with your active project." : isAgent ? "Research, compare and verify with Agent." : "Intelligence without boundaries."}</p>
     </div>
   );
 
@@ -96,7 +107,7 @@ function ChatWorkspace({
     <Composer
       view={view}
       chat={chat}
-      onModeChange={onModeChange}
+      onModeChange={codingWorkspace ? undefined : onModeChange}
       inputRef={composerInput}
       editorFileRefs={editorFileRefs}
       editorSelection={editorSelection}
@@ -145,8 +156,8 @@ function ChatWorkspace({
             regenerate={regenerate}
             flash={flash}
             retry={chat.retry}
-            streaming={busy}
-            progress={chat.progress}
+            streaming={busy && !replyCommitted}
+            progress={replyCommitted ? undefined : chat.progress}
             onStop={chat.stop}
             userId={userId}
             onOpenAutomations={onOpenAutomations}

@@ -5,6 +5,7 @@ import { generateText, upload, type Progress } from "@/lib/orivelo-service";
 import { AdaptiveStreamBuffer } from "@/lib/stream-buffer";
 import {
   MAX_PROMPT_CHARS,
+  CODING_CHAT_PROJECT,
   Pending,
   addPrompt,
   deliver,
@@ -18,6 +19,8 @@ import {
 } from "@/lib/workspace";
 
 import type { EditorChatContext } from "@/lib/editor/types";
+
+export type ChatProgress = Progress & { promptId?: string; replacingId?: string };
 
 export function useConversations(
   conversations: Conversation[],
@@ -34,12 +37,13 @@ export function useConversations(
     onPromptIntent?: (promptText: string) => void;
     executeEditorCommand?: (promptText: string) => Promise<string | null>;
   },
+  codingWorkspace = false,
 ) {
-  const [streams, setStreams] = useState<Record<string, Progress>>({});
+  const [streams, setStreams] = useState<Record<string, ChatProgress>>({});
   const selectedModel = DEFAULT_WORKERS_AI_MODEL;
   const [pending] = useState(() => new Pending());
   const buffersRef = useRef<Map<string, AdaptiveStreamBuffer>>(new Map());
-  const streamMetaRef = useRef<Map<string, Progress>>(new Map());
+  const streamMetaRef = useRef<Map<string, ChatProgress>>(new Map());
   const activeRunRef = useRef<
     Map<string, { promptId: string; original?: Message }>
   >(new Map());
@@ -48,7 +52,7 @@ export function useConversations(
   const [notice, setNotice] = useState("");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mounted = useRef(false);
-  const key = draftKey(current?.id ?? null, mode);
+  const key = draftKey(current?.id ?? null, mode, codingWorkspace);
   const draft = drafts.get(key) ?? { text: "", files: [] };
 
   const flash = useCallback((text: string) => {
@@ -125,7 +129,7 @@ export function useConversations(
       setBusy((s) => new Set(s).add(id));
       let delivered = false;
       activeRunRef.current.set(id, { promptId: prompt.id, original });
-      const initialMeta: Progress = { stage: "Thinking…", content: "" };
+      const initialMeta: ChatProgress = { stage: "Thinking…", content: "", promptId: prompt.id, replacingId: original?.id };
       streamMetaRef.current.set(id, initialMeta);
       setStreams((old) => ({ ...old, [id]: initialMeta }));
 
@@ -206,8 +210,10 @@ export function useConversations(
         const report = (status: Progress) => {
           if (signal.aborted) return;
           const currentMeta = streamMetaRef.current.get(id);
-          const nextMeta: Progress = {
+          const nextMeta: ChatProgress = {
             ...status,
+            promptId: prompt.id,
+            replacingId: original?.id,
             content: status.content ? (currentMeta?.content ?? "") : "",
           };
           streamMetaRef.current.set(id, nextMeta);
@@ -441,7 +447,7 @@ export function useConversations(
     const content = text.trim();
     if (!content || submitting.current) return;
     if (current && busy.has(current.id)) return;
-    const submissionSig = `${current?.id ?? "new"}:${content}:${draft.files.map((f) => f.name).join(",")}`;
+    const submissionSig = `${key}:${content}:${draft.files.map((f) => f.name).join(",")}`;
     const nowMs = Date.now();
     if (
       lastSubmissionRef.current.key === submissionSig &&
@@ -498,7 +504,7 @@ export function useConversations(
       attachments: draft.files.map((f) => f.name),
     };
     const saved = update(
-      (s) => addPrompt(s, id, effectiveMode, prompt, !current),
+      (s) => addPrompt(s, id, effectiveMode, prompt, !current, codingWorkspace ? CODING_CHAT_PROJECT : undefined),
       { immediate: true },
     );
     select(id);

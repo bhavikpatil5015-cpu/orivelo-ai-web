@@ -491,14 +491,22 @@ test("nav rail exposes AI Code Editor below Automations with shared controller a
   assert.ok(primaryIdx >= 0 && editorIdx > primaryIdx, "AI Code Editor must follow Automations in rail-group");
   assert.match(navRail, /<Code2 size=\{17\}/);
   assert.match(navRail, /aria-label="AI Code Editor"/);
-  assert.match(navRail, /aria-pressed=\{editorOpen\}/);
+  assert.match(navRail, /aria-current=\{view === "editor"/);
 
   // Single shared controller in layout.tsx, drawer auto-closes on mobile
   const layoutHookMatches = layout.match(/useWorkspaceLayout\(/g) || [];
   assert.equal(layoutHookMatches.length, 1, "Must use a single shared useWorkspaceLayout controller");
   assert.match(layout, /const openEditorFromRail = useCallback/);
-  assert.match(layout, /if \(mobile\) \{\s*setMobile\(false\);/);
+  assert.match(layout, /if \(mobile\) closeMenu\(\)/);
   assert.match(layout, /onOpenEditor=\{openEditorFromRail\}/);
+  assert.match(layout, /const showEditorPanel = isCoding/);
+  assert.match(layout, /navigate\("editor"\)/);
+  assert.match(layout, /isChat && !isCoding/);
+  assert.match(layout, /codingWorkspace=\{isCoding\}/);
+  assert.doesNotMatch(layout, /Toggle AI Code Editor|ed-toggle-btn/);
+  assert.match(layout, /aria-label="Coding workspace"/);
+  assert.match(panel, /showExplorerDrawer/);
+  assert.doesNotMatch(panel, /ed-mobile-tabs|ed-explorer-pane/);
 
   // Project hub actions in EditorPanel
   assert.match(panel, /New Project/);

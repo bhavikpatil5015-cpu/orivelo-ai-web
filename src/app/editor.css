@@ -2,37 +2,6 @@
    Orivelo AI — Phase 7.1 Adaptive AI Code Editor (Monochrome Design System)
    ========================================================================== */
 
-/* Top-bar Editor toggle button */
-.ed-toggle-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--color-rule);
-  border-radius: var(--r-md);
-  background: var(--color-paper-2);
-  color: var(--color-ink);
-  font-size: 12.5px;
-  font-weight: 500;
-  transition: background var(--dur-micro) ease, border-color var(--dur-micro) ease;
-}
-.ed-toggle-btn:hover {
-  background: var(--color-paper-3);
-  border-color: var(--color-rule-strong);
-}
-.ed-toggle-btn.is-active {
-  background: var(--color-accent);
-  color: var(--color-accent-ink);
-  border-color: var(--color-accent);
-}
-.ed-toggle-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--r-pill);
-  background: var(--color-warning);
-}
-
 /* Split row & resizer */
 .app-workspace-row {
   position: relative;
@@ -94,13 +63,9 @@
   border-inline-start: none;
 }
 .ed-panel.mode-mobile-portrait {
-  position: fixed;
-  inset: 0;
-  z-index: 250;
+  position: relative;
   width: 100% !important;
-  height: var(--vvh, 100dvh);
-  padding-top: env(safe-area-inset-top);
-  padding-bottom: env(safe-area-inset-bottom);
+  height: 100%;
   border: none;
 }
 
@@ -1034,15 +999,6 @@
   }
 }
 @media (max-width: 767px) {
-  .ed-toggle-label {
-    display: none;
-  }
-  .ed-toggle-btn {
-    min-width: 40px;
-    min-height: 40px;
-    justify-content: center;
-    padding: 0 8px;
-  }
   .ed-topbar {
     flex-wrap: wrap;
     gap: 6px;
@@ -1102,4 +1058,39 @@
     font-size: 11.5px;
     padding: 0 4px;
   }
+}
+
+/* Dedicated coding workspace: one chat + one editor; explorer overlays the editor. */
+.workspace-editor .app-content { min-width: 0; overflow: hidden; }
+.workspace-editor .chat-shell { min-width: 0; max-width: 100%; }
+.workspace-editor .ed-panel-slot { display: flex; min-height: 0; min-width: 0; overflow: hidden; }
+.workspace-editor .ed-panel { width: 100%; flex: 1 1 auto; }
+.workspace-editor .coding-pane-hidden { display: none; }
+.workspace-editor .chat-empty-stage { padding-inline: clamp(12px, 2vw, 24px); min-width: 0; }
+.workspace-editor .welcome-orbits { max-width: 100%; }
+.workspace-editor .welcome-suggestions { flex-wrap: wrap; justify-content: center; }
+.coding-top-actions { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 58%; }
+.coding-chat-select {
+  min-width: 0; max-width: min(36vw, 280px); width: auto; font: inherit; font-size: 13px;
+  padding: 6px 8px; border: 1px solid var(--color-rule); border-radius: var(--r-md);
+  background: var(--color-paper); color: var(--color-ink);
+}
+.coding-mobile-switch { display: flex; gap: 4px; padding: 5px 10px; flex: none; border-bottom: 1px solid var(--color-rule); }
+.coding-mobile-switch button { flex: 1; min-height: 40px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--color-muted); font: inherit; font-size: 13px; }
+.coding-mobile-switch button[aria-pressed="true"] { background: var(--color-paper-3); color: var(--color-ink); font-weight: 600; }
+.ed-drawer-head { display: flex; justify-content: flex-end; padding: 4px; border-bottom: 1px solid var(--color-rule); }
+.workspace-editor .ed-explorer-drawer { width: min(280px, 90%); }
+@media (max-width: 1024px) {
+  .workspace-editor .workspace-nav-content .nav-rail { flex: 1; width: 100%; align-items: stretch; padding: 10px; overflow-y: auto; }
+  .workspace-editor .rail-group, .workspace-editor .rail-bottom { align-items: stretch; width: 100%; }
+  .workspace-editor .rail-btn { width: 100%; min-height: 44px; display: flex; justify-content: flex-start; gap: 12px; padding: 8px 12px; }
+  .workspace-editor .rail-label { display: inline; font-size: 14px; }
+  .workspace-editor .rail-brand { display: none; }
+}
+@media (max-width: 767px) {
+  .workspace-editor .coding-chat-select { font-size: 16px; max-width: 36vw; }
+  .workspace-editor .app-top { padding-inline: 8px; }
+  .workspace-editor .ed-topbar-right { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; }
+  .workspace-editor .ed-topbar-left { flex-wrap: wrap; }
+  .workspace-editor .ed-top-btn { min-width: 40px; min-height: 40px; }
 }

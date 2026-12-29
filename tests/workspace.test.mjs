@@ -10,6 +10,11 @@ import {
   promptFor,
   Pending,
   copyResponse,
+  CODING_CHAT_PROJECT,
+  conversationView,
+  restoreSelection,
+  modeForView,
+  hasCommittedReply,
 } from "../src/lib/workspace.ts";
 function tabs(raw = null) {
   let tail = Promise.resolve();
@@ -203,4 +208,25 @@ test("a stale profile edit cannot overwrite a newer name", async () => {
   await b.update((s) => (s.name === previous ? { ...s, name: "Stale" } : s));
   assert.equal(b.read().state.name, "Newer");
   assert.match(b.read().warning, /Another tab/);
+});
+
+test("coding workspace uses Agent without sharing an unsent normal Agent draft or thread selection", () => {
+  const state = addPrompt(seed, "coding", "agent", prompt("code"), true, CODING_CHAT_PROJECT);
+  assert.equal(modeForView("editor"), "agent");
+  assert.equal(modeForView("assistant"), "assistant");
+  assert.equal(conversationView(state.conversations[0]), "editor");
+  assert.equal(draftKey(null, "agent", true), "new:editor");
+  assert.equal(draftKey(null, "agent"), "new:agent");
+  assert.deepEqual(restoreSelection(state, { urlView: "editor", urlChat: "coding" }), { id: "coding", view: "editor" });
+  assert.deepEqual(restoreSelection(state, { urlView: "editor", sessionChat: "agent" }), { id: null, view: "editor" });
+  assert.deepEqual(restoreSelection(state, { urlView: "agent", urlChat: "agent" }), { id: "agent", view: "agent" });
+  assert.deepEqual(restoreSelection(state, { urlView: "assistant", urlChat: "assistant" }), { id: "assistant", view: "assistant" });
+});
+
+test("completed persisted reply hides live stream without hiding regeneration", () => {
+  const messages = [prompt("p"), reply("p")];
+  assert.equal(hasCommittedReply(messages, "p"), true);
+  assert.equal(hasCommittedReply(messages, "p", "reply-p"), false);
+  assert.equal(hasCommittedReply(messages, "q"), false);
+  assert.equal(hasCommittedReply([...messages, { ...reply("p"), id: "replacement" }], "p", "reply-p"), true);
 });
