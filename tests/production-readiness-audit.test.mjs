@@ -54,7 +54,8 @@ test("Production readiness audit: Blood WASM executes live with zero fallbacks a
 test("Production readiness audit: disconnected hooks are wired (auto-recovery, per-step checkpoints, real test runner)", () => {
   const layoutSrc = fs.readFileSync(path.join(ROOT, "src/components/workspace/layout.tsx"), "utf8");
   assert.ok(
-    layoutSrc.includes("editor.recoverInterruptedTasksForProject("),
+    layoutSrc.includes("editor.recoverInterruptedTasksForProject") &&
+      layoutSrc.includes("recoverInterruptedTasksForProject(pid)"),
     "layout.tsx must automatically invoke recoverInterruptedTasksForProject on project open/refresh",
   );
 

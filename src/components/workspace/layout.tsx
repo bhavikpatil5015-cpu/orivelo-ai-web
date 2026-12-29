@@ -120,14 +120,6 @@ export function Workspace({
   const applyAbortRef = useRef<AbortController | null>(null);
   const recoveredProjectsRef = useRef<Set<string>>(new Set());
 
-  // Automatically sweep and recover interrupted durable tasks once per opened project.
-  useEffect(() => {
-    const pid = layout.activeProjectId;
-    if (!pid || recoveredProjectsRef.current.has(pid)) return;
-    recoveredProjectsRef.current.add(pid);
-    void editor.recoverInterruptedTasksForProject(pid);
-  }, [layout.activeProjectId, editor]);
-
   const closeMenu = useCallback(() => {
     setMobile(false);
     requestAnimationFrame(() => {
@@ -146,6 +138,15 @@ export function Workspace({
         dispatchLayout({ type: "REPLACE_PROJECT_ID", oldId, newId }),
     },
   );
+  const recoverInterruptedTasksForProject = editor.recoverInterruptedTasksForProject;
+
+  // Automatically sweep and recover interrupted durable tasks once per opened project.
+  useEffect(() => {
+    const pid = layout.activeProjectId;
+    if (!pid || recoveredProjectsRef.current.has(pid)) return;
+    recoveredProjectsRef.current.add(pid);
+    void recoverInterruptedTasksForProject(pid);
+  }, [layout.activeProjectId, recoverInterruptedTasksForProject]);
 
   const activeProject = useMemo(
     () => editor.projects.find((p) => p.id === layout.activeProjectId) ?? null,
