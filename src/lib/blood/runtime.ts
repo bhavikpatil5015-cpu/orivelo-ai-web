@@ -26,6 +26,7 @@ const TEXT_ENCODER = new TextEncoder();
 
 interface GlobalWithBlood {
   __ORIVELO_BLOOD_WASM_MODULE__?: WebAssembly.Module | null;
+  __ORIVELO_BLOOD_WASM_DISABLED__?: boolean;
 }
 
 const REQUIRED_EXPORTS: ReadonlyArray<keyof BloodCoreExports> = [
@@ -51,6 +52,9 @@ let totalCalls = 0;
 let totalFallbacks = 0;
 
 function readFlagEnabled(): boolean {
+  if ((globalThis as GlobalWithBlood).__ORIVELO_BLOOD_WASM_DISABLED__ === true) {
+    return false;
+  }
   const raw =
     typeof process !== "undefined" && process?.env
       ? process.env.ORIVELO_BLOOD_WASM

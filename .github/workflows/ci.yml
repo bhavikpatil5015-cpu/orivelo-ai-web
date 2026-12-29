@@ -41,6 +41,9 @@ jobs:
           ORIVELO_BRANCH: ${{ github.ref_name }}
           ORIVELO_ENV: production
 
+      - name: Verify Blood Core WASM artifact integrity
+        run: node scripts/build-blood.mjs --verify-only
+
       - name: Typecheck
         run: pnpm typecheck
 
