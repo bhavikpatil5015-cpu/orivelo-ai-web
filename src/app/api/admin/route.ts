@@ -1,3 +1,4 @@
+import { getBloodRuntimeStatus } from "@/lib/blood/runtime";
 import { identity } from "@/server/auth";
 import { logDiagnosticEvent } from "@/server/diagnostics";
 import {
@@ -29,7 +30,22 @@ export const GET = route(async (req) => {
   if (users.error) throw new Problem(503, "Unable to count accounts.");
   const workersAiReady = await isWorkersAiAvailable();
   const ai = workersAiReady ? "Workers AI (AI) bound · connectivity unverified" : "Not configured";
-  return { ...stats, registered: users.data.total, database: "Connected", ai };
+  const runtime = getBloodRuntimeStatus();
+  return {
+    ...stats,
+    registered: users.data.total,
+    database: "Connected",
+    ai,
+    runtime: {
+      engine: runtime.engine,
+      abiVersion: runtime.abiVersion,
+      enabled: runtime.enabled,
+      circuitOpen: runtime.circuitOpen,
+      calls: runtime.calls,
+      fallbacks: runtime.fallbacks,
+      fallbackReason: runtime.fallbackReason,
+    },
+  };
 });
 export const PUT = route(async (req) => {
   const { db, id } = await authorize(req);
