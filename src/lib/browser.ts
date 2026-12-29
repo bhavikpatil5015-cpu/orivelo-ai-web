@@ -492,6 +492,156 @@ const SCREENSHOT_RE = /\b(?:screenshot|capture|screen\s*shot|visual\s+preview|sh
 const EXPLICIT_OFFLINE_RE =
   /\b(?:offline|without (?:web|search|browsing)|(?:do not|don't|never) (?:browse|search)|no (?:web|search))\b/i;
 
+const TRAILING_URL_PUNCT_RE = /[.,;:!\]}>"'”’।॥。！？、]+$/;
+
+/**
+ * Sanitizes a raw URL candidate by stripping sentence-ending punctuation
+ * (preserving balanced parentheses like Wikipedia articles), rejecting
+ * malformed URLs, and normalizing trailing standalone sentence `?`.
+ */
+export function sanitizeUrlCandidate(raw: string): string | null {
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  candidate = candidate.replace(/^[<("['“‘]+/, "");
+
+  // Strip unmatched trailing punctuation while preserving balanced parentheses.
+  while (candidate.length > 0) {
+    if (TRAILING_URL_PUNCT_RE.test(candidate)) {
+      candidate = candidate.replace(TRAILING_URL_PUNCT_RE, "");
+      continue;
+    }
+    if (candidate.endsWith(")")) {
+      const opens = (candidate.match(/\(/g) ?? []).length;
+      const closes = (candidate.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        candidate = candidate.slice(0, -1);
+        continue;
+      }
+    }
+    if (candidate.endsWith("?")) {
+      candidate = candidate.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+
+  if (!/^https?:\/\/[^\s<>"']+$/i.test(candidate)) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname || !parsed.hostname.includes(".")) {
+      // Allow localhost for upstream validators to explicitly reject with SSRF error.
+      if (parsed.hostname !== "localhost") return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts, cleans, validates, and deduplicates HTTP(S) URLs from free-form text.
+ */
+export function extractCleanUrls(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s<>"']+/gi) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of matches) {
+    const clean = sanitizeUrlCandidate(m);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export interface PageErrorDetection {
+  isError: boolean;
+  kind?: "http_error" | "soft_404" | "unavailable" | "rate_limited" | "forbidden";
+  message?: string;
+}
+
+const SOFT_404_TITLE_RE =
+  /^(?:error\s*)?(?:404|410)\b|\b(?:page\s+not\s+found|file\s+not\s+found|not\s+found\s*[-|—]|this\s+page\s+(?:doesn'?t|does\s+not)\s+exist|cannot\s+be\s+found|could\s+not\s+be\s+found|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+time[\s-]?out|access\s+denied|account\s+suspended|domain\s+(?:is\s+)?for\s+sale|site\s+not\s+found|this\s+site\s+can'?t\s+be\s+reached|err_name_not_resolved)\b/i;
+
+const SOFT_404_BODY_RE =
+  /\b(?:the\s+requested\s+url\s+was\s+not\s+found|the\s+page\s+you\s+(?:are\s+looking\s+for|requested)\s+(?:could\s+not\s+be\s+found|doesn'?t\s+exist|does\s+not\s+exist|was\s+moved\s+or\s+deleted)|we\s+couldn'?t\s+find\s+(?:that|this|the)\s+page|sorry,?\s+(?:this|that)\s+page\s+(?:doesn'?t|does\s+not)\s+exist|this\s+domain\s+is\s+for\s+sale|this\s+account\s+has\s+been\s+suspended|no\s+such\s+website|website\s+(?:is\s+)?temporarily\s+unavailable|currently\s+unavailable\s+due\s+to\s+maintenance)\b/i;
+
+const DOC_REFERENCE_RE =
+  /\b(?:http\s+status\s+code|mdn\s+web\s+docs|rfc\s+\d+|mozilla\.org|developer\.mozilla\.org|http\s+response\s+status)\b/i;
+
+/**
+ * Detects hard HTTP errors (4xx/5xx), soft 404 pages (HTTP 200 with error content),
+ * parked/suspended domains, and unavailable sites without flagging legitimate docs.
+ */
+export function detectPageError(input: {
+  status?: number;
+  title?: string;
+  text?: string;
+  url?: string;
+}): PageErrorDetection {
+  const status = typeof input.status === "number" ? input.status : 0;
+  const title = (input.title ?? "").trim();
+  const text = (input.text ?? "").trim();
+  const url = (input.url ?? "").trim();
+
+  if (status >= 400) {
+    if (status === 429) {
+      return {
+        isError: true,
+        kind: "rate_limited",
+        message: `Website returned HTTP ${status} (rate limited).`,
+      };
+    }
+    if (status === 401 || status === 403) {
+      return {
+        isError: true,
+        kind: "forbidden",
+        message: `Website denied access (HTTP ${status}).`,
+      };
+    }
+    if (status === 404 || status === 410) {
+      return {
+        isError: true,
+        kind: "http_error",
+        message: `Page not found (HTTP ${status}).`,
+      };
+    }
+    return {
+      isError: true,
+      kind: status >= 500 ? "unavailable" : "http_error",
+      message: `Website returned HTTP ${status}.`,
+    };
+  }
+
+  // Avoid false positives on real technical docs explaining HTTP 404/500 codes.
+  const isDocRef =
+    DOC_REFERENCE_RE.test(url) ||
+    (text.length > 900 && DOC_REFERENCE_RE.test(`${title} ${text.slice(0, 400)}`));
+  if (isDocRef) {
+    return { isError: false };
+  }
+
+  if (title && SOFT_404_TITLE_RE.test(title) && text.length < 1800) {
+    return {
+      isError: true,
+      kind: "soft_404",
+      message: `Page appears to be an error or missing page ("${title.slice(0, 80)}").`,
+    };
+  }
+
+  const bodySample = text.slice(0, 900);
+  if (bodySample && text.length < 1400 && SOFT_404_BODY_RE.test(bodySample)) {
+    return {
+      isError: true,
+      kind: "soft_404",
+      message: "Page content indicates the requested page does not exist or is unavailable.",
+    };
+  }
+
+  return { isError: false };
+}
+
 /**
  * 4-tier deterministic routing classifier:
  * 1. `normal`  — zero web/browser cost
@@ -514,13 +664,7 @@ export function classifyBrowserRoute(
     };
   }
 
-  const urls = [
-    ...new Set(
-      (text.match(/https?:\/\/[^\s<>"']+/gi) ?? []).map((u) =>
-        u.replace(/[.,)]+$/, ""),
-      ),
-    ),
-  ];
+  const urls = extractCleanUrls(text);
   const needsScreenshot = SCREENSHOT_RE.test(text);
   const needsInteraction = INTERACTIVE_ACTION_RE.test(text);
   const intent = researchIntent(text);
@@ -714,6 +858,21 @@ export function detectUserIntervention(
   obs: Pick<BrowserObservation, "url" | "title" | "visibleText" | "forms">,
 ): BrowserIntervention | null {
   const sample = `${obs.title}\n${obs.visibleText.slice(0, 1800)}`;
+
+  // Detect Google's automated-traffic / sorry anti-bot page immediately without bypass.
+  if (
+    /https?:\/\/(?:www\.)?google\.[a-z.]+\/sorry\b/i.test(obs.url) ||
+    /\b(?:unusual traffic from your computer network|our systems have detected unusual traffic)\b/i.test(
+      sample,
+    )
+  ) {
+    return {
+      kind: "captcha_detected",
+      message:
+        "Google displayed an unusual-traffic verification check. Orivelo never bypasses CAPTCHA or anti-bot gates — use Tavily web search fallback or complete verification manually.",
+      url: obs.url,
+    };
+  }
 
   if (
     /\b(?:recaptcha|hcaptcha|turnstile|verify you are human|are you a robot|i'?m not a robot|checking your browser before accessing|cf-challenge|security check to access|complete the captcha|attention required! \| cloudflare|ddos protection by)\b/i.test(

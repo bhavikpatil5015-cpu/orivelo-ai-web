@@ -245,22 +245,31 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
     [baseData, liveOverride],
   );
 
-  // Sync persisted server status after a mobile reload or network reconnect.
+  // Sync persisted server status after a mobile reload, network reconnect, or cross-isolate cancel.
   useEffect(() => {
     if (!baseData || !userId) return;
+    const currentStatus = liveOverride?.status ?? baseData.status;
     if (
-      baseData.status !== "running" &&
-      baseData.status !== "paused" &&
-      baseData.status !== "awaiting_approval"
+      currentStatus !== "running" &&
+      currentStatus !== "paused" &&
+      currentStatus !== "awaiting_approval" &&
+      currentStatus !== "awaiting_user"
     ) {
       return;
     }
     let cancelled = false;
+    let polls = 0;
+    const maxPolls = currentStatus === "running" ? 15 : 1;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const headers: Record<string, string> = { "x-forge-user": userId };
-    void fetch(`/api/browser?taskId=${encodeURIComponent(baseData.taskId)}`, {
-      headers,
-    })
-      .then(async (res) => {
+    const syncStatus = async () => {
+      if (cancelled) return;
+      polls += 1;
+      try {
+        const res = await fetch(
+          `/api/browser?taskId=${encodeURIComponent(baseData.taskId)}`,
+          { headers },
+        );
         if (!res.ok || cancelled) return;
         const json = (await res.json()) as {
           task?: {
@@ -280,13 +289,20 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
             currentUrl: json.task.currentUrl ?? baseData.currentUrl,
             pendingApproval: json.task.pendingApproval,
           });
+          if (json.task.status === "running" && polls < maxPolls) {
+            timer = setTimeout(() => void syncStatus(), 4000);
+          }
         }
-      })
-      .catch(() => {});
+      } catch {
+        // Ignore transient offline sync failures.
+      }
+    };
+    void syncStatus();
     return () => {
       cancelled = true;
+      if (timer) clearTimeout(timer);
     };
-  }, [baseData, userId]);
+  }, [baseData, liveOverride?.status, userId]);
 
   if (!data) return null;
   const meta = statusMeta(data.status);

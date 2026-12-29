@@ -1,3 +1,4 @@
+import { detectPageError, sanitizeUrlCandidate } from "../lib/browser.ts";
 import { researchIntent } from "../lib/router.ts";
 import {
   hosts,
@@ -130,20 +131,174 @@ export function cleanSearchQuery(raw: string): string {
   const cleaned = raw
     .trim()
     .replace(
-      /^(?:please\s+|can you\s+|could you\s+)?(?:search (?:the )?(?:web|online)(?:\s+for)?|web search(?:\s+for)?|look up(?:\s+the)?|find sources(?:\s+for|\s+on)?|research)\s+/i,
+      /^(?:please\s+|can you\s+|could you\s+)?(?:search (?:the )?(?:web|online|google)(?:\s+for)?|google\s+(?:search|for)?|web search(?:\s+for)?|look up(?:\s+the)?|find sources(?:\s+for|\s+on)?|research)\s+/i,
       "",
     )
     .replace(
-      /^(?:वेब\s+पर\s+खोज(?:ो|ें|िए)?|ऑनलाइन\s+खोज(?:ो|ें)?|सर्च\s+करो)\s+/u,
+      /^(?:वेब\s+पर\s+खोज(?:ो|ें|िए)?|गूगल\s+पर\s+खोज(?:ो|ें|िए)?|ऑनलाइन\s+खोज(?:ो|ें)?|सर्च\s+करो|ગૂગલ\s+પર\s+શોધો|ઓનલાઇન\s+શોધો|સર્ચ\s+કરો)\s+/u,
       "",
     )
     .replace(
-      /\s+(?:with citations?|and cite sources?|search karo|वेब\s+पर\s+खोज(?:ो|ें)?|સર્ચ\s+કરો|શોધો)\s*[?.!।]*$/iu,
+      /\s+(?:with citations?|and cite sources?|search karo|google karo|वेब\s+पर\s+खोज(?:ो|ें)?|गूगल\s+पर\s+खोज(?:ो|ें)?|સર્ચ\s+કરો|શોધો)\s*[?.!।]*$/iu,
       "",
     )
     .replace(/\s+/g, " ")
     .trim();
   return cleaned.length >= 2 ? cleaned : raw.trim();
+}
+
+/**
+ * Reports actual compliant search provider availability without fabricating
+ * free Google API access.
+ */
+export function getSearchProviderStatus() {
+  const tavilyConfigured = Boolean(process.env.TAVILY_API_KEY?.trim());
+  return {
+    activeProvider: tavilyConfigured ? "tavily" : "none",
+    google: {
+      available: false,
+      compliantFreeOpenWebApi: false,
+      sunsetDate: "2027-01-01",
+      reason:
+        "Google Custom Search JSON API is closed to new customers and shuts down January 1, 2027. Programmable Search Engine free widget is capped at 50 domains with ads, and automated google.com scraping triggers anti-bot/CAPTCHA gates.",
+    },
+    tavily: {
+      configured: tavilyConfigured,
+      freeTier: true,
+      role: "primary_and_fallback",
+    },
+  };
+}
+
+/**
+ * Generates a single broader fallback query when an initial search returns
+ * zero usable organic results (preserves multilingual script tokens).
+ */
+export function refineSearchQuery(rawQuery: string): string | null {
+  const cleaned = cleanSearchQuery(rawQuery);
+  const relaxed = cleaned
+    .replace(/["“”'‘’`]/g, "")
+    .replace(/\b(?:please|explain|tell me|what is|what are|give me|the|a|an|exact|today|latest|current|best|top|official|website|page)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (
+    relaxed.length >= 3 &&
+    relaxed.toLowerCase() !== cleaned.toLowerCase()
+  ) {
+    return relaxed;
+  }
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length > 5) {
+    return words.slice(0, 5).join(" ");
+  }
+  return null;
+}
+
+const AD_REDIRECT_HOSTS = new Set([
+  "googleadservices.com",
+  "adservice.google.com",
+  "doubleclick.net",
+  "googlesyndication.com",
+  "pagead2.googlesyndication.com",
+  "taboola.com",
+  "outbrain.com",
+  "criteo.com",
+  "adnxs.com",
+  "mgid.com",
+]);
+
+const AD_MARKER_RE =
+  /^(?:\[?\s*(?:ad|sponsored|promoted|advertisement)\s*\]?[:\s-])/i;
+
+const UNRELIABLE_SNIPPET_RE =
+  /\b(?:domain\s+is\s+for\s+sale|buy\s+this\s+domain|parked\s+domain|this\s+account\s+has\s+been\s+suspended|claim\s+your\s+free\s+prize|click\s+here\s+to\s+win)\b/i;
+
+export type SearchResultKind =
+  | "official"
+  | "authoritative"
+  | "organic"
+  | "advertisement"
+  | "unreliable";
+
+export function classifySearchResult(
+  url: string,
+  title: string | undefined,
+  text: string,
+): {
+  kind: SearchResultKind;
+  score: number;
+  official: boolean;
+  isAd: boolean;
+  unreliableReason: string | null;
+  outdatedWarning: string | null;
+} {
+  let host = "";
+  let pathAndQuery = "";
+  try {
+    const parsed = new URL(url);
+    host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    pathAndQuery = `${parsed.pathname}${parsed.search}`.toLowerCase();
+  } catch {
+    return {
+      kind: "unreliable",
+      score: -10,
+      official: false,
+      isAd: false,
+      unreliableReason: "Malformed URL",
+      outdatedWarning: null,
+    };
+  }
+
+  const isAdHost = [...AD_REDIRECT_HOSTS].some(
+    (h) => host === h || host.endsWith("." + h),
+  );
+  const isAdPath =
+    (host === "bing.com" && pathAndQuery.startsWith("/aclick")) ||
+    (host.includes("google.") &&
+      (pathAndQuery.startsWith("/aclk") || pathAndQuery.startsWith("/pagead")));
+  if (isAdHost || isAdPath || (title && AD_MARKER_RE.test(title.trim()))) {
+    return {
+      kind: "advertisement",
+      score: -10,
+      official: false,
+      isAd: true,
+      unreliableReason: "Sponsored or advertisement redirect result",
+      outdatedWarning: null,
+    };
+  }
+
+  const pageErr = detectPageError({ title, text, url });
+  if (pageErr.isError || UNRELIABLE_SNIPPET_RE.test(`${title ?? ""} ${text}`)) {
+    return {
+      kind: "unreliable",
+      score: -6,
+      official: false,
+      isAd: false,
+      unreliableReason:
+        pageErr.message ?? "Parked, spam, or unreliable page content",
+      outdatedWarning: null,
+    };
+  }
+
+  const auth = scoreSourceAuthority(url, text);
+  const isOfficialHost =
+    host !== "example.com" &&
+    !host.endsWith(".example.com") &&
+    [...hosts].some((h) => host === h || host.endsWith("." + h));
+  const kind: SearchResultKind = isOfficialHost
+    ? "official"
+    : auth.official
+      ? "authoritative"
+      : "organic";
+
+  return {
+    kind,
+    score: auth.score,
+    official: auth.official,
+    isAd: false,
+    unreliableReason: null,
+    outdatedWarning: auth.outdatedWarning,
+  };
 }
 
 export function getCachedSearchResults(
@@ -166,7 +321,8 @@ const accountSearchLog = new Map<string, number[]>();
 let globalSearchLog: number[] = [];
 
 export function canonicalizeUrl(raw: string): string | null {
-  const safe = publicLink(raw);
+  const cleaned = sanitizeUrlCandidate(raw) ?? raw;
+  const safe = publicLink(cleaned);
   if (!safe) return null;
   try {
     const u = new URL(safe);
@@ -274,23 +430,47 @@ export function scoreSourceAuthority(url: string, text: string): {
 export function deduplicateEvidence(items: Evidence[]): Evidence[] {
   const seenUrls = new Set<string>();
   const seenPrints = new Set<string>();
-  const ranked = items
+  const classified = items
     .map((item) => {
       const url = canonicalizeUrl(item.url) ?? item.url;
-      const auth = scoreSourceAuthority(url, item.text);
-      return { item: { ...item, url }, auth, print: fingerprintContent(item.text) };
+      const cls = classifySearchResult(url, item.title, item.text);
+      return {
+        item: { ...item, url },
+        cls,
+        print: fingerprintContent(item.text),
+      };
     })
-    .sort((a, b) => b.auth.score - a.auth.score);
+    .filter((entry) => !entry.cls.isAd && entry.cls.kind !== "unreliable")
+    .sort((a, b) => b.cls.score - a.cls.score);
 
-  const output: Evidence[] = [];
-  for (const entry of ranked) {
+  const unique: typeof classified = [];
+  for (const entry of classified) {
     if (seenUrls.has(entry.item.url)) continue;
     if (entry.print && seenPrints.has(entry.print)) continue;
     seenUrls.add(entry.item.url);
     if (entry.print) seenPrints.add(entry.print);
-    output.push(entry.item);
+    unique.push(entry);
   }
-  return output;
+
+  // Prefer independent domains early so comparisons reflect multiple sources.
+  const firstPass: Evidence[] = [];
+  const overflow: Evidence[] = [];
+  const seenHosts = new Set<string>();
+  for (const entry of unique) {
+    let host = "";
+    try {
+      host = new URL(entry.item.url).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      host = "";
+    }
+    if (host && !seenHosts.has(host)) {
+      seenHosts.add(host);
+      firstPass.push(entry.item);
+    } else {
+      overflow.push(entry.item);
+    }
+  }
+  return [...firstPass, ...overflow];
 }
 
 export function clearSearchCache() {
@@ -347,11 +527,18 @@ function enforceSearchQuota(scope: string) {
   }
 }
 
+export interface SearchOptions {
+  page?: number;
+  excludeDomains?: string[];
+  maxResults?: number;
+}
+
 export async function search(
   query: string,
   signal: AbortSignal,
   send: Activity,
   docsOnly = false,
+  options: SearchOptions = {},
 ) {
   const key = process.env.TAVILY_API_KEY?.trim();
   if (!key)
@@ -360,19 +547,38 @@ export async function search(
       "Web search unavailable. No free search key configured.",
     );
   const normalizedQuery = cleanSearchQuery(query);
-  const cacheKey = JSON.stringify([docsOnly, normalizedQuery.toLowerCase()]);
+  const page = Math.max(1, Math.min(3, Math.floor(options.page ?? 1)));
+  const maxResults = Math.max(1, Math.min(8, Math.floor(options.maxResults ?? 5)));
+  const excludeDomains = (options.excludeDomains ?? [])
+    .map((d) => d.trim().toLowerCase())
+    .filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d))
+    .slice(0, 8);
+  const cacheKey = JSON.stringify([
+    docsOnly,
+    page,
+    excludeDomains,
+    normalizedQuery.toLowerCase(),
+  ]);
+  const legacyCacheKey = JSON.stringify([docsOnly, normalizedQuery.toLowerCase()]);
   const now = Date.now();
-  const hit = searchCache.get(cacheKey);
+  const hit =
+    searchCache.get(cacheKey) ??
+    (page === 1 && !excludeDomains.length
+      ? searchCache.get(legacyCacheKey)
+      : undefined);
   if (hit && hit.until > now) {
     send({ stage: "Using cached web search results" });
     return hit.results;
   }
+  const cacheKeyToWrite =
+    page === 1 && !excludeDomains.length ? legacyCacheKey : cacheKey;
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted();
     send({ stage: attempt ? "Retrying web search" : "Searching the web" });
     console.info("[orivelo:research] search_request", {
       attempt,
       docsOnly,
+      page,
       queryLength: normalizedQuery.length,
     });
     const reqTimeout = withTimeout(signal, 12000);
@@ -389,7 +595,8 @@ export async function search(
         body: JSON.stringify({
           query: normalizedQuery,
           include_domains: docsOnly ? [...hosts] : undefined,
-          max_results: 5,
+          exclude_domains: excludeDomains.length ? excludeDomains : undefined,
+          max_results: page > 1 ? Math.min(10, maxResults * page) : maxResults,
           search_depth: "basic",
           include_answer: false,
         }),
@@ -467,18 +674,21 @@ export async function search(
           });
       }
       const deduped = deduplicateEvidence(rawSources);
-      if (deduped.length) {
+      const paged =
+        page > 1 ? deduped.slice((page - 1) * maxResults, page * maxResults) : deduped;
+      const finalResults = paged.length ? paged : deduped;
+      if (finalResults.length) {
         for (const [k, v] of searchCache) {
           if (v.until <= now) searchCache.delete(k);
         }
         if (searchCache.size >= SEARCH_CACHE_MAX) {
           searchCache.delete(searchCache.keys().next().value!);
         }
-        searchCache.set(cacheKey, {
+        searchCache.set(cacheKeyToWrite, {
           until: now + SEARCH_CACHE_TTL_MS,
-          results: deduped,
+          results: finalResults,
         });
-        return deduped;
+        return finalResults;
       }
       break;
     } finally {
@@ -591,7 +801,28 @@ export async function research(
             }
             res = deduplicateEvidence(combined);
           } else {
-            res = await runSearch(subQueries[0], signal, send, plan.browser);
+            const attempted = new Set<string>([subQueries[0].toLowerCase()]);
+            try {
+              res = await runSearch(subQueries[0], signal, send, plan.browser);
+            } catch (err) {
+              // Automatically refine query ONCE when primary search returned no usable organic results.
+              if (
+                !signal.aborted &&
+                err instanceof Problem &&
+                err.status === 422
+              ) {
+                const refined = refineSearchQuery(subQueries[0]);
+                if (refined && !attempted.has(refined.toLowerCase())) {
+                  attempted.add(refined.toLowerCase());
+                  send({ stage: "Refining web search query" });
+                  res = await runSearch(refined, signal, send, plan.browser);
+                } else {
+                  throw err;
+                }
+              } else {
+                throw err;
+              }
+            }
           }
           if (quota) await quota.record();
           return res;

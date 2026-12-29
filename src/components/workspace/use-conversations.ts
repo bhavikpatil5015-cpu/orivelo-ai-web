@@ -484,10 +484,33 @@ export function useConversations(
   const stop = useCallback(() => {
     if (!current) return;
     const id = current.id;
+    const activeBrowser = streamMetaRef.current.get(id)?.browser;
     const buffer = buffersRef.current.get(id);
     const rendered = buffer ? buffer.stop().trim() : "";
     const meta = activeRunRef.current.get(id);
     pending.stop(id);
+    // Synchronize cancellation status with database for active browser tasks.
+    if (
+      activeBrowser?.taskId &&
+      (activeBrowser.status === "running" ||
+        activeBrowser.status === "paused" ||
+        activeBrowser.status === "awaiting_approval" ||
+        activeBrowser.status === "awaiting_user")
+    ) {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (userId) headers["x-forge-user"] = userId;
+      void fetch("/api/browser", {
+        method: "POST",
+        headers,
+        keepalive: true,
+        body: JSON.stringify({
+          action: "cancel",
+          taskId: activeBrowser.taskId,
+        }),
+      }).catch(() => {});
+    }
     if (rendered && meta && !meta.original) {
       const partialAnswer: Message = {
         id: makeId(),
@@ -500,7 +523,7 @@ export function useConversations(
         immediate: true,
       });
     }
-  }, [current, pending, update]);
+  }, [current, pending, update, userId]);
 
   const clearDrafts = useCallback(() => setDrafts(new Map()), []);
 

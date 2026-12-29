@@ -156,10 +156,27 @@ export function orchestrate(
             url: string;
             excerpt: string;
           }> = [];
+          const failedNotes: string[] = [];
           let escalatedToBrowser = false;
           for (const [idx, targetUrl] of browserRoute.urls.slice(0, 2).entries()) {
             send({ stage: `Extracting webpage (${idx + 1}/${Math.min(2, browserRoute.urls.length)})`, site: targetUrl });
-            const page = await extractWebpage(targetUrl, { signal });
+            let page: Awaited<ReturnType<typeof extractWebpage>>;
+            try {
+              page = await extractWebpage(targetUrl, { signal });
+            } catch (err) {
+              if (signal.aborted) throw err;
+              if (err instanceof Problem && err.code === "ssrf_blocked") throw err;
+              failedNotes.push(
+                `${targetUrl}: ${err instanceof Problem ? err.message : "website unreachable"}`,
+              );
+              continue;
+            }
+            if (page.isError) {
+              failedNotes.push(
+                `${page.finalUrl}: ${page.errorMessage ?? `HTTP ${page.status}`}`,
+              );
+              continue;
+            }
             if (page.needsBrowser && browserEnabled) {
               escalatedToBrowser = true;
               send({
@@ -169,7 +186,7 @@ export function orchestrate(
               break;
             }
             extractedResults.push({
-              source: idx + 1,
+              source: extractedResults.length + 1,
               title: page.title || page.finalUrl,
               url: page.finalUrl,
               excerpt: page.text.slice(0, 3200),
@@ -184,6 +201,9 @@ export function orchestrate(
                   `[${r.source} · ${r.title}](<${r.url}>)\n\n> ${r.excerpt.slice(0, 800)}`,
               )
               .join("\n\n");
+            if (failedNotes.length > 0) {
+              webMarkdown += `\n\n*Unavailable source(s): ${failedNotes.join("; ")}*`;
+            }
           } else if (escalatedToBrowser && browserEnabled) {
             const browserRun = await runBrowserTask({
               taskId: input.request,
@@ -196,6 +216,11 @@ export function orchestrate(
               onProgress: (ev) => send(ev),
             });
             return browserRun.markdown;
+          } else if (failedNotes.length > 0) {
+            throw new Problem(
+              502,
+              `Could not retrieve requested page(s): ${failedNotes.join("; ")}`,
+            );
           }
         }
 

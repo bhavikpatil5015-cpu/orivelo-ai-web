@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { BUILD_META } from "@/lib/build-meta.generated";
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
+import { getSearchProviderStatus } from "@/server/research";
 import { serverConfig } from "@/server/supabase-config";
 import { isWorkersAiAvailable, workersAiQuota } from "@/server/workers-ai";
 
@@ -42,6 +43,7 @@ export async function GET() {
         webSearch: webSearchConfigured ? "configured" : "unconfigured",
         browserResearch: browserResearchEnabled ? "enabled" : "disabled",
       },
+      searchProviders: getSearchProviderStatus(),
       timestamp: new Date().toISOString(),
     },
     {

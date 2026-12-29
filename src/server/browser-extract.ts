@@ -7,6 +7,11 @@
  * truly require Chromium launch a real browser session.
  */
 
+import {
+  detectPageError,
+  sanitizeUrlCandidate,
+  type PageErrorDetection,
+} from "../lib/browser.ts";
 import { safeMonitorFetch } from "./automations/security.ts";
 import { stripPromptNoise, validateBrowserUrl } from "./browser-security.ts";
 import { Problem } from "./security.ts";
@@ -22,6 +27,9 @@ export interface ExtractedWebpage {
   latencyMs: number;
   needsBrowser: boolean;
   needsBrowserReason?: string;
+  isError?: boolean;
+  errorKind?: PageErrorDetection["kind"];
+  errorMessage?: string;
 }
 
 const ENTITY_MAP: Record<string, string> = {
@@ -165,7 +173,8 @@ export async function extractWebpage(
     fetchImpl?: typeof fetch;
   } = {},
 ): Promise<ExtractedWebpage> {
-  const valid = validateBrowserUrl(targetUrl);
+  const cleanedTarget = sanitizeUrlCandidate(targetUrl) ?? targetUrl;
+  const valid = validateBrowserUrl(cleanedTarget);
   if (!valid.ok) {
     throw new Problem(403, `Blocked URL: ${valid.reason}`, { code: "ssrf_blocked" });
   }
@@ -188,29 +197,49 @@ export async function extractWebpage(
 
   const contentType = (res.headers["content-type"] ?? "").toLowerCase();
   if (contentType.includes("application/json")) {
+    const text = stripPromptNoise(res.bodyText, options.maxChars ?? 6000);
+    const errInfo = detectPageError({
+      status: res.status,
+      title: new URL(finalCheck.url).hostname,
+      text,
+      url: finalCheck.url,
+    });
     return {
       url: valid.url,
       finalUrl: finalCheck.url,
       title: new URL(finalCheck.url).hostname,
       description: "JSON endpoint",
-      text: stripPromptNoise(res.bodyText, options.maxChars ?? 6000),
+      text,
       links: [],
       status: res.status,
       latencyMs: res.latencyMs,
       needsBrowser: false,
+      isError: errInfo.isError,
+      errorKind: errInfo.kind,
+      errorMessage: errInfo.message,
     };
   }
   if (contentType.includes("text/plain") || contentType.includes("text/markdown")) {
+    const text = stripPromptNoise(res.bodyText, options.maxChars ?? 6000);
+    const errInfo = detectPageError({
+      status: res.status,
+      title: new URL(finalCheck.url).hostname,
+      text,
+      url: finalCheck.url,
+    });
     return {
       url: valid.url,
       finalUrl: finalCheck.url,
       title: new URL(finalCheck.url).hostname,
       description: "",
-      text: stripPromptNoise(res.bodyText, options.maxChars ?? 6000),
+      text,
       links: [],
       status: res.status,
       latencyMs: res.latencyMs,
       needsBrowser: false,
+      isError: errInfo.isError,
+      errorKind: errInfo.kind,
+      errorMessage: errInfo.message,
     };
   }
 
@@ -219,11 +248,31 @@ export async function extractWebpage(
     finalCheck.url,
     options.maxChars ?? 6000,
   );
+  const errInfo = detectPageError({
+    status: res.status,
+    title: parsed.title,
+    text: parsed.text,
+    url: finalCheck.url,
+  });
+  // Never waste free-tier Chromium launches on dead 4xx/5xx or explicit soft-404 pages.
+  const isGoogleSorry =
+    /https?:\/\/(?:www\.)?google\.[a-z.]+\/sorry\b/i.test(finalCheck.url) ||
+    /\bunusual traffic from your computer network\b/i.test(parsed.text);
+  const needsBrowser =
+    errInfo.isError || isGoogleSorry ? false : parsed.needsBrowser;
+
   return {
     url: valid.url,
     finalUrl: finalCheck.url,
     status: res.status,
     latencyMs: res.latencyMs,
     ...parsed,
+    needsBrowser,
+    needsBrowserReason: needsBrowser ? parsed.needsBrowserReason : undefined,
+    isError: errInfo.isError || isGoogleSorry,
+    errorKind: isGoogleSorry ? "forbidden" : errInfo.kind,
+    errorMessage: isGoogleSorry
+      ? "Google displayed an automated-traffic verification check; use compliant web search fallback instead."
+      : errInfo.message,
   };
 }

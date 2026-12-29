@@ -33,20 +33,55 @@ const EXPLICIT_OFFLINE_RE =
   /\b(?:offline|without (?:web|search|browsing)|(?:do not|don't|never) (?:browse|search)|no (?:web|search)|research plan|research workflow)\b/i;
 
 const EXPLICIT_SEARCH_RE =
-  /\b(?:search (?:the )?(?:web|online|for)|web search|(?:^(?:please\s+|can you\s+)?look up\b|look up\s+(?:the\s+)?(?:latest|current|recent|today))|find sources(?!\s+of\b)|latest (?:news|updates|prices?|version|release|score|results?)|current (?:price|weather|news|ceo|president|prime\s+minister|version|score|status|exchange\s+rate)|(?:today'?s|today|live)\s+(?:news|weather|prices?|rates?|scores?|exchange\s+rate|cricket\s+score|ipl\s+score)|(?:weather|forecast|temperature)\b.{0,30}\b(?:today|now|tonight|tomorrow|this\s+week|in\s+[a-z]{3,})|(?:gold|silver|petrol|diesel|dollar|usd|inr|euro|bitcoin|btc|eth|ethereum|stock|share)\s+(?:rate|price)s?\s+(?:today|now|live)|(?:cricket|ipl|football|match)\s+(?:live\s+)?score|recent (?:news|updates|events|release|developments)|research\s+(?!workflow|plan|notes|paper|method|methodology|methods|proposal|topic|question|essay|summary|outline|design|skills?|guide|framework|template|strategy|ethics|bias|gap|objective|hypothesis|sample|study|problem|process)\b|with citations|search karo|aaj k[ia] (?:khabar|news|taza|taaza|rate|price|mausam)|mausam (?:kaisa|batao|today|abhi)|taaza khabar|taza khabar)\b|वेब पर खोज|आज की खबर|ताज़ा खबर|आज का मौसम/i;
+  /^(?:please\s+|can you\s+)?google\s+(?!(?:cloud|docs|drive|sheets|chrome|android|workspace|account|pixel|maps|gemini|ai\s+studio|fonts|analytics|ads\s+policy)\b)\S+|\b(?:search (?:the )?(?:web|online|google|for)|google\s+(?:search|for)|web search|(?:look up\s+(?:the\s+)?(?:latest|current|recent|today))|find sources(?!\s+of\b)|latest (?:news|updates|prices?|version|release|score|results?)|current (?:price|weather|news|ceo|president|prime\s+minister|version|score|status|exchange\s+rate)|(?:today'?s|today|live)\s+(?:news|weather|prices?|rates?|scores?|exchange\s+rate|cricket\s+score|ipl\s+score)|(?:weather|forecast|temperature)\b.{0,30}\b(?:today|now|tonight|tomorrow|this\s+week|in\s+[a-z]{3,})|(?:gold|silver|petrol|diesel|dollar|usd|inr|euro|bitcoin|btc|eth|ethereum|stock|share)\s+(?:rate|price)s?\s+(?:today|now|live)|(?:cricket|ipl|football|match)\s+(?:live\s+)?score|recent (?:news|updates|events|release|developments)|research\s+(?!workflow|plan|notes|paper|method|methodology|methods|proposal|topic|question|essay|summary|outline|design|skills?|guide|framework|template|strategy|ethics|bias|gap|objective|hypothesis|sample|study|problem|process)\b|with citations|search karo|google karo|aaj k[ia] (?:khabar|news|taza|taaza|rate|price|mausam)|mausam (?:kaisa|batao|today|abhi)|taaza khabar|taza khabar)\b|^(?:please\s+|can you\s+)?look up\b|वेब पर खोज|गूगल पर खोज|ऑनलाइन खोज|आज की खबर|ताज़ा खबर|आज का मौसम|ગૂગલ પર શોધો|ઓનલાઇન શોધો|સર્ચ કરો/iu;
 
 const BROWSER_RE =
   /\b(?:deep research|browse the web|open the website|take a screenshot)\b/i;
 
+function extractCleanUrlsLocal(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s<>"']+/gi) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    let candidate = raw.trim().replace(/^[<("['“‘]+/, "");
+    while (candidate.length > 0) {
+      if (/[.,;:!\]}>"'”’।॥。！？、]+$/.test(candidate)) {
+        candidate = candidate.replace(/[.,;:!\]}>"'”’।॥。！？、]+$/, "");
+        continue;
+      }
+      if (candidate.endsWith(")")) {
+        const opens = (candidate.match(/\(/g) ?? []).length;
+        const closes = (candidate.match(/\)/g) ?? []).length;
+        if (closes > opens) {
+          candidate = candidate.slice(0, -1);
+          continue;
+        }
+      }
+      if (candidate.endsWith("?")) {
+        candidate = candidate.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (!parsed.hostname || (!parsed.hostname.includes(".") && parsed.hostname !== "localhost")) continue;
+      const clean = parsed.toString();
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+
 export function researchIntent(p: string) {
   if (EXPLICIT_OFFLINE_RE.test(p)) return;
-  const urls = [
-    ...new Set(
-      (p.match(/https?:\/\/[^\s<>"']+/gi) ?? []).map((u) =>
-        u.replace(/[.,)]+$/, ""),
-      ),
-    ),
-  ];
+  const urls = extractCleanUrlsLocal(p);
   const browser =
     BROWSER_RE.test(p) ||
     (!!urls.length &&

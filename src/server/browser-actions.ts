@@ -14,7 +14,9 @@ import {
   BROWSER_APPROVAL_TTL_MS,
   browserActionSchema,
   classifySensitiveAction,
+  detectPageError,
   detectUserIntervention,
+  sanitizeUrlCandidate,
   type BrowserAction,
   type BrowserActionResult,
   type BrowserActionStrategy,
@@ -127,43 +129,56 @@ async function readLiveElementInfo(
   inSensitiveForm?: boolean;
   isOccluded?: boolean;
   overlayHint?: string;
+  inDeepRoot?: boolean;
+  cx?: number;
+  cy?: number;
 } | null> {
   return page
     .evaluate((sel: string) => {
-      const findDeep = (root: Document | ShadowRoot): Element | null => {
+      const findDeep = (
+        root: Document | ShadowRoot,
+        inShadow: boolean,
+        offsetX = 0,
+        offsetY = 0,
+      ): { el: Element; inDeepRoot: boolean; offsetX: number; offsetY: number } | null => {
         const direct = root.querySelector(sel);
-        if (direct) return direct;
+        if (direct) return { el: direct, inDeepRoot: inShadow, offsetX, offsetY };
         for (const el of Array.from(root.querySelectorAll("*"))) {
           if (el.shadowRoot) {
-            const hit = findDeep(el.shadowRoot);
+            const hit = findDeep(el.shadowRoot, true, offsetX, offsetY);
             if (hit) return hit;
           }
         }
         return null;
       };
-      let el = findDeep(document);
-      if (!el) {
+      let found = findDeep(document, false);
+      if (!found) {
         for (const iframe of Array.from(document.querySelectorAll("iframe")).slice(0, 4)) {
           try {
             if (iframe.contentDocument) {
-              el = findDeep(iframe.contentDocument);
-              if (el) break;
+              const iRect = iframe.getBoundingClientRect();
+              const hit = findDeep(iframe.contentDocument, true, iRect.left, iRect.top);
+              if (hit) {
+                found = { ...hit, inDeepRoot: true };
+                break;
+              }
             }
           } catch {
             // Cross-origin iframe
           }
         }
       }
-      if (!el) return null;
+      if (!found) return null;
+      const el = found.el;
       if (typeof (el as HTMLElement).scrollIntoView === "function") {
         (el as HTMLElement).scrollIntoView({ block: "center", inline: "nearest" });
       }
       const rect = el.getBoundingClientRect();
+      const cx = Math.max(1, Math.min(window.innerWidth - 1, rect.left + found.offsetX + rect.width / 2));
+      const cy = Math.max(1, Math.min(window.innerHeight - 1, rect.top + found.offsetY + rect.height / 2));
       let isOccluded = false;
       let overlayHint: string | undefined;
-      if (rect.width > 1 && rect.height > 1 && el.ownerDocument === document) {
-        const cx = Math.max(1, Math.min(window.innerWidth - 1, rect.left + rect.width / 2));
-        const cy = Math.max(1, Math.min(window.innerHeight - 1, rect.top + rect.height / 2));
+      if (rect.width > 1 && rect.height > 1 && !found.inDeepRoot && el.ownerDocument === document) {
         const top = document.elementFromPoint(cx, cy);
         if (top && top !== el && !el.contains(top) && !top.contains(el)) {
           isOccluded = true;
@@ -203,6 +218,9 @@ async function readLiveElementInfo(
         inSensitiveForm,
         isOccluded,
         overlayHint,
+        inDeepRoot: found.inDeepRoot,
+        cx: Math.round(cx),
+        cy: Math.round(cy),
       };
     }, selector)
     .catch(() => null);
@@ -254,6 +272,28 @@ async function resolveElementSelector(
     const refSel = `[data-orivelo-ref="${target.ref}"]`;
     const found = await page.$(refSel).catch(() => null);
     if (found) return { selector: refSel, exists: true, strategyUsed: "ref" };
+    // Pierce open Shadow DOM / same-origin iframes where `page.$` misses.
+    const deepFound = await page
+      .evaluate((sel: string) => {
+        const findDeep = (root: Document | ShadowRoot): boolean => {
+          if (root.querySelector(sel)) return true;
+          for (const el of Array.from(root.querySelectorAll("*"))) {
+            if (el.shadowRoot && findDeep(el.shadowRoot)) return true;
+          }
+          return false;
+        };
+        if (findDeep(document)) return true;
+        for (const iframe of Array.from(document.querySelectorAll("iframe")).slice(0, 4)) {
+          try {
+            if (iframe.contentDocument && findDeep(iframe.contentDocument)) return true;
+          } catch {
+            // Cross-origin iframe
+          }
+        }
+        return false;
+      }, refSel)
+      .catch(() => false);
+    if (deepFound) return { selector: refSel, exists: true, strategyUsed: "ref" };
   }
   if (target.selector) {
     // Reject obvious script injection patterns inside selector strings.
@@ -344,9 +384,10 @@ export async function executeBrowserAction(
     ...partial,
   });
 
-  // 1. Pre-action SSRF validation for navigation/tab creation.
+  // 1. Pre-action URL sanitization & SSRF validation for navigation/tab creation.
   if (action.type === "navigate" || (action.type === "open_tab" && action.url)) {
-    const check = validateBrowserUrl(action.url!);
+    const cleaned = sanitizeUrlCandidate(action.url!) ?? action.url!;
+    const check = validateBrowserUrl(cleaned);
     if (!check.ok) {
       return finish({
         status: "blocked_ssrf",
@@ -356,6 +397,7 @@ export async function executeBrowserAction(
         stateChanged: false,
       });
     }
+    action.url = check.url;
   }
 
   // 2. Explicit approval gate for sensitive or irreversible actions.
@@ -412,12 +454,18 @@ export async function executeBrowserAction(
           signal: options.signal,
         });
         const httpStatus = resp?.status() ?? 0;
-        if (httpStatus >= 400) {
+        const pageError = detectPageError({
+          status: httpStatus,
+          title: obs.title,
+          text: obs.visibleText,
+          url: obs.url,
+        });
+        if (pageError.isError) {
           return finish({
             status: "navigation_failed",
-            verified: true,
-            message: `Page returned HTTP ${httpStatus}.`,
-            afterUrl: obs.url,
+            verified: false,
+            message: pageError.message ?? `Page returned HTTP ${httpStatus}.`,
+            afterUrl: redactSensitiveUrl(obs.url),
             stateChanged: obs.url !== beforeUrl,
             observation: obs,
           });
@@ -429,7 +477,7 @@ export async function executeBrowserAction(
           message: intervention
             ? intervention.message
             : `Navigated to ${obs.title || obs.url}`,
-          afterUrl: obs.url,
+          afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: obs.url !== beforeUrl || obs.visibleText.length > 0,
           observation: obs,
           intervention: intervention ?? undefined,
@@ -528,7 +576,19 @@ export async function executeBrowserAction(
         const navWait = page
           .waitForNavigation({ waitUntil: "domcontentloaded", timeout: 4000 })
           .catch(() => null);
-        await page.click(resolved.selector);
+        if (liveEl?.inDeepRoot && typeof liveEl.cx === "number" && typeof liveEl.cy === "number" && page.mouse?.click) {
+          await page.mouse.click(liveEl.cx, liveEl.cy);
+        } else {
+          try {
+            await page.click(resolved.selector);
+          } catch (clickErr) {
+            if (typeof liveEl?.cx === "number" && typeof liveEl?.cy === "number" && page.mouse?.click) {
+              await page.mouse.click(liveEl.cx, liveEl.cy);
+            } else {
+              throw clickErr;
+            }
+          }
+        }
         await Promise.race([
           navWait,
           new Promise((r) => setTimeout(r, 650)),
@@ -544,9 +604,19 @@ export async function executeBrowserAction(
           });
         }
 
+        const navResult = await Promise.race([
+          navWait,
+          new Promise<null>((r) => setTimeout(() => r(null), 1)),
+        ]);
         const obs = await observe(page, session, {
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
+        });
+        const clickPageError = detectPageError({
+          status: navResult && typeof navResult.status === "function" ? navResult.status() : 0,
+          title: obs.title,
+          text: obs.visibleText,
+          url: obs.url,
         });
         const diff = compareObservations(options.lastObservation, obs);
         const changed =
@@ -558,16 +628,22 @@ export async function executeBrowserAction(
           obs.visibleText.slice(0, 300) !== beforeText;
         const intervention = detectUserIntervention(obs);
         return finish({
-          status: intervention ? "user_intervention_required" : "ok",
-          verified: true,
+          status: intervention
+            ? "user_intervention_required"
+            : clickPageError.isError && diff.urlChanged
+              ? "navigation_failed"
+              : "ok",
+          verified: !(clickPageError.isError && diff.urlChanged),
           strategyUsed: resolved.strategyUsed,
           elementIdentityVerified: !resolved.staleRecovered,
           stateDiff: diff,
           message: intervention
             ? intervention.message
-            : changed
-              ? `Clicked (${resolved.strategyUsed}) and verified: ${diff.summary}`
-              : `Clicked element (${resolved.strategyUsed}; no URL or text change detected).`,
+            : clickPageError.isError && diff.urlChanged
+              ? clickPageError.message ?? "Clicked link led to an error page."
+              : changed
+                ? `Clicked (${resolved.strategyUsed}) and verified: ${diff.summary}`
+                : `Clicked element (${resolved.strategyUsed}; no URL or text change detected).`,
           afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: changed,
           observation: obs,
@@ -752,15 +828,72 @@ export async function executeBrowserAction(
             });
           }
         }
-        await page.focus(resolved.selector);
+        if (liveField?.inDeepRoot) {
+          await page
+            .evaluate((sel: string) => {
+              const findDeep = (root: Document | ShadowRoot): Element | null => {
+                const direct = root.querySelector(sel);
+                if (direct) return direct;
+                for (const el of Array.from(root.querySelectorAll("*"))) {
+                  if (el.shadowRoot) {
+                    const hit = findDeep(el.shadowRoot);
+                    if (hit) return hit;
+                  }
+                }
+                return null;
+              };
+              let el = findDeep(document);
+              if (!el) {
+                for (const iframe of Array.from(document.querySelectorAll("iframe")).slice(0, 4)) {
+                  try {
+                    if (iframe.contentDocument) {
+                      el = findDeep(iframe.contentDocument);
+                      if (el) break;
+                    }
+                  } catch {
+                    // Cross-origin iframe
+                  }
+                }
+              }
+              if (el && typeof (el as HTMLElement).focus === "function") {
+                (el as HTMLElement).focus();
+              }
+            }, resolved.selector)
+            .catch(() => {});
+        } else {
+          await page.focus(resolved.selector);
+        }
         if (action.clear !== false) {
           await page
             .evaluate((sel: string) => {
-              const el = document.querySelector(sel) as
+              const findDeep = (root: Document | ShadowRoot): Element | null => {
+                const direct = root.querySelector(sel);
+                if (direct) return direct;
+                for (const el of Array.from(root.querySelectorAll("*"))) {
+                  if (el.shadowRoot) {
+                    const hit = findDeep(el.shadowRoot);
+                    if (hit) return hit;
+                  }
+                }
+                return null;
+              };
+              let el = findDeep(document) as
                 | HTMLInputElement
                 | HTMLTextAreaElement
                 | HTMLElement
                 | null;
+              if (!el) {
+                for (const iframe of Array.from(document.querySelectorAll("iframe")).slice(0, 4)) {
+                  try {
+                    if (iframe.contentDocument) {
+                      el = findDeep(iframe.contentDocument) as HTMLElement | null;
+                      if (el) break;
+                    }
+                  } catch {
+                    // Cross-origin iframe
+                  }
+                }
+              }
               if (!el) return;
               if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
                 const proto =
@@ -770,25 +903,52 @@ export async function executeBrowserAction(
                 const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
                 if (setter) setter.call(el, "");
                 else el.value = "";
-                el.dispatchEvent(new Event("input", { bubbles: true }));
-                el.dispatchEvent(new Event("change", { bubbles: true }));
+                el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
               } else if (el.getAttribute("contenteditable") === "true") {
                 el.textContent = "";
-                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
               }
             }, resolved.selector)
             .catch(() => {});
         }
-        await page.type(resolved.selector, action.text, { delay: 8 });
+        if (liveField?.inDeepRoot && page.keyboard && typeof page.keyboard.type === "function") {
+          await page.keyboard.type(action.text, { delay: 8 });
+        } else {
+          await page.type(resolved.selector, action.text, { delay: 8 });
+        }
         // Verify value length changed without ever leaking raw typed secrets.
         const valueVerified = await page
           .evaluate(
             (sel: string, expectedLen: number) => {
-              const el = document.querySelector(sel) as
+              const findDeep = (root: Document | ShadowRoot): Element | null => {
+                const direct = root.querySelector(sel);
+                if (direct) return direct;
+                for (const el of Array.from(root.querySelectorAll("*"))) {
+                  if (el.shadowRoot) {
+                    const hit = findDeep(el.shadowRoot);
+                    if (hit) return hit;
+                  }
+                }
+                return null;
+              };
+              let el = findDeep(document) as
                 | HTMLInputElement
                 | HTMLTextAreaElement
                 | HTMLElement
                 | null;
+              if (!el) {
+                for (const iframe of Array.from(document.querySelectorAll("iframe")).slice(0, 4)) {
+                  try {
+                    if (iframe.contentDocument) {
+                      el = findDeep(iframe.contentDocument) as HTMLElement | null;
+                      if (el) break;
+                    }
+                  } catch {
+                    // Cross-origin iframe
+                  }
+                }
+              }
               if (!el) return false;
               const val =
                 el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
@@ -1118,7 +1278,7 @@ export async function executeBrowserAction(
       }
 
       case "reload": {
-        await page.reload({ waitUntil: "domcontentloaded", timeout: 12_000 });
+        const resp = await page.reload({ waitUntil: "domcontentloaded", timeout: 12_000 });
         if (!(await verifyAfterUrlSafe(page))) {
           return finish({
             status: "blocked_ssrf",
@@ -1132,10 +1292,18 @@ export async function executeBrowserAction(
           includeScreenshot: options.captureScreenshot,
           signal: options.signal,
         });
+        const reloadErr = detectPageError({
+          status: resp && typeof resp.status === "function" ? resp.status() : 0,
+          title: obs.title,
+          text: obs.visibleText,
+          url: obs.url,
+        });
         return finish({
-          status: "ok",
-          verified: true,
-          message: `Reloaded ${obs.title || obs.url}.`,
+          status: reloadErr.isError ? "navigation_failed" : "ok",
+          verified: !reloadErr.isError,
+          message: reloadErr.isError
+            ? reloadErr.message ?? "Reload returned an error page."
+            : `Reloaded ${obs.title || obs.url}.`,
           afterUrl: redactSensitiveUrl(obs.url),
           stateChanged: true,
           observation: obs,

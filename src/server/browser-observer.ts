@@ -16,6 +16,7 @@ import {
   BROWSER_MAX_ELEMENTS,
   BROWSER_MAX_SCREENSHOT_BASE64,
   BROWSER_MAX_VISIBLE_TEXT,
+  detectPageError,
   detectUserIntervention,
   type BrowserElementRect,
   type BrowserElementRef,
@@ -307,13 +308,24 @@ export async function observePage(
       };
 
       const getLabel = (el: Element): string => {
+        const ownerRoot =
+          typeof el.getRootNode === "function"
+            ? (el.getRootNode() as Document | ShadowRoot)
+            : document;
+        const findById = (id: string) => {
+          if (ownerRoot && "getElementById" in ownerRoot && typeof ownerRoot.getElementById === "function") {
+            return ownerRoot.getElementById(id) ?? document.getElementById(id);
+          }
+          const esc = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : id;
+          return ownerRoot?.querySelector?.(`#${esc}`) ?? document.getElementById(id);
+        };
         const aria = el.getAttribute("aria-label");
         if (aria) return norm(aria);
         const labelledBy = el.getAttribute("aria-labelledby");
         if (labelledBy) {
           const text = labelledBy
             .split(/\s+/)
-            .map((id) => document.getElementById(id)?.textContent ?? "")
+            .map((id) => findById(id)?.textContent ?? "")
             .join(" ");
           if (text.trim()) return norm(text);
         }
@@ -323,7 +335,10 @@ export async function observePage(
           el instanceof HTMLSelectElement
         ) {
           if (el.id) {
-            const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+            const esc = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(el.id) : el.id;
+            const lbl =
+              ownerRoot?.querySelector?.(`label[for="${esc}"]`) ??
+              document.querySelector(`label[for="${esc}"]`);
             if (lbl?.textContent) return norm(lbl.textContent);
           }
           const parentLbl = el.closest("label");
@@ -333,14 +348,21 @@ export async function observePage(
           }
           if (el.name) return norm(el.name);
         }
+        const placeholder =
+          el.getAttribute("aria-placeholder") || el.getAttribute("data-placeholder");
+        if (placeholder) return norm(placeholder);
         const title = el.getAttribute("title");
         if (title) return norm(title);
-        return norm((el as HTMLElement).innerText || el.textContent || "");
+        const text = norm((el as HTMLElement).innerText || el.textContent || "");
+        if (text) return text;
+        const testId = el.getAttribute("data-testid");
+        return testId ? norm(testId.replace(/[-_]+/g, " ")) : "";
       };
 
       const selector = [
         "a[href]",
         "button",
+        "summary",
         "input:not([type='hidden'])",
         "select",
         "textarea",
@@ -350,7 +372,10 @@ export async function observePage(
         "[role='searchbox']",
         "[role='checkbox']",
         "[role='radio']",
+        "[role='switch']",
+        "[role='slider']",
         "[role='combobox']",
+        "[role='listbox']",
         "[role='tab']",
         "[role='menuitem']",
         "[role='option']",
@@ -694,13 +719,21 @@ export async function observePage(
     forms,
   });
 
+  const pageError = detectPageError({
+    url: safeUrl,
+    title: safeTitle,
+    text: safeVisibleText,
+  });
+
   const pageIntel = raw.pageSignals
     ? classifyPageIntelligence(
         safeUrl,
         safeTitle,
         safeVisibleText,
         forms,
-        raw.pageSignals,
+        pageError.isError && !raw.pageSignals.errorBanner
+          ? { ...raw.pageSignals, errorBanner: pageError.message }
+          : raw.pageSignals,
         tables.length,
         raw.lang,
         intervention?.kind,
