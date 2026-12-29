@@ -129,6 +129,8 @@ export const POST = route(async (req) => {
       ? Math.min(
           28_000,
           (edCtx.selectedCode?.length ?? 0) +
+            (edCtx.projectSummary?.length ?? 0) +
+            (edCtx.relevantFiles ?? []).reduce((acc, r) => acc + (r.snippet?.length ?? 0) + 120, 0) +
             (edCtx.fileRefs ?? []).reduce((acc, r) => acc + (r.snippet?.length ?? 0) + 64, 0),
         )
       : 0;

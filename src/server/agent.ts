@@ -39,6 +39,23 @@ export const editorContextSchema = z
       )
       .max(5)
       .optional(),
+    projectSummary: z.string().max(2500).optional(),
+    diagnostics: z.array(z.string().max(240)).max(10).optional(),
+    relevantFiles: z
+      .array(
+        z.object({
+          path: z.string().max(240),
+          language: z.string().max(40).optional(),
+          role: z.string().max(24).optional(),
+          reason: z.string().max(160).optional(),
+          exports: z.array(z.string().max(80)).max(15).optional(),
+          imports: z.array(z.string().max(160)).max(15).optional(),
+          importedBy: z.array(z.string().max(160)).max(15).optional(),
+          snippet: z.string().max(2400),
+        }),
+      )
+      .max(5)
+      .optional(),
   })
   .optional();
 
@@ -458,6 +475,31 @@ export async function execute(
         editorDocs.push(
           `[EDITOR SELECTION] ${ed.activeFilePath ?? "active file"}${ed.selectedStartLine ? `:${ed.selectedStartLine}-${ed.selectedEndLine ?? ed.selectedStartLine}` : ""} (${ed.selectedLanguage ?? "text"})\n${ed.selectedCode.slice(0, 6000)}`,
         );
+      }
+      if (ed.projectSummary?.trim()) {
+        editorDocs.push(
+          `[PROJECT CODEGRAPH SUMMARY]\n${ed.projectSummary.slice(0, 2400)}${
+            ed.diagnostics?.length
+              ? `\n[DETECTED DIAGNOSTICS]\n${ed.diagnostics.slice(0, 8).join("\n")}`
+              : ""
+          }`,
+        );
+      }
+      if (ed.relevantFiles?.length) {
+        for (const rf of ed.relevantFiles.slice(0, 4)) {
+          const meta = [
+            rf.role ? `role=${rf.role}` : "",
+            rf.reason ? `match=${rf.reason}` : "",
+            rf.exports?.length ? `exports=[${rf.exports.join(", ")}]` : "",
+            rf.imports?.length ? `imports=[${rf.imports.join(", ")}]` : "",
+            rf.importedBy?.length ? `imported_by=[${rf.importedBy.join(", ")}]` : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          editorDocs.push(
+            `[CODEGRAPH RELEVANT FILE] ${rf.path} (${rf.language ?? "text"}${meta ? `, ${meta}` : ""})\n${rf.snippet.slice(0, 2200)}`,
+          );
+        }
       }
       if (ed.fileRefs?.length) {
         for (const ref of ed.fileRefs.slice(0, 5)) {

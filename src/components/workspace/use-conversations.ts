@@ -30,7 +30,7 @@ export function useConversations(
   userId: string,
   select: (id: string) => void,
   editorHooks?: {
-    getEditorContext?: () => EditorChatContext | undefined;
+    getEditorContext?: (promptText?: string) => EditorChatContext | undefined;
     onPromptIntent?: (promptText: string) => void;
     executeEditorCommand?: (promptText: string) => Promise<string | null>;
   },
@@ -283,7 +283,7 @@ export function useConversations(
         }
 
         const runId = crypto.randomUUID();
-        const edCtx = editorHooks?.getEditorContext?.();
+        const edCtx = editorHooks?.getEditorContext?.(prompt.content);
         const serializedEditorContext =
           edCtx &&
           (edCtx.projectId || edCtx.activeFilePath || edCtx.selection || edCtx.fileRefs?.length)
@@ -306,6 +306,26 @@ export function useConversations(
                         path: r.filePath,
                         language: r.language,
                         ...(r.snippet ? { snippet: r.snippet.slice(0, 4000) } : {}),
+                      })),
+                    }
+                  : {}),
+                ...(edCtx.projectSummary
+                  ? { projectSummary: edCtx.projectSummary.slice(0, 2400) }
+                  : {}),
+                ...(edCtx.diagnostics?.length
+                  ? { diagnostics: edCtx.diagnostics.slice(0, 8) }
+                  : {}),
+                ...(edCtx.relevantFiles?.length
+                  ? {
+                      relevantFiles: edCtx.relevantFiles.slice(0, 4).map((rf) => ({
+                        path: rf.filePath,
+                        language: rf.language,
+                        ...(rf.role ? { role: rf.role } : {}),
+                        ...(rf.reason ? { reason: rf.reason } : {}),
+                        ...(rf.exports?.length ? { exports: rf.exports.slice(0, 12) } : {}),
+                        ...(rf.imports?.length ? { imports: rf.imports.slice(0, 12) } : {}),
+                        ...(rf.importedBy?.length ? { importedBy: rf.importedBy.slice(0, 10) } : {}),
+                        snippet: rf.snippet.slice(0, 2200),
                       })),
                     }
                   : {}),

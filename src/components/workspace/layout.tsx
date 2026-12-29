@@ -142,19 +142,53 @@ export function Workspace({
     [editor.projects, layout.activeProjectId],
   );
 
-  const getEditorContext = useCallback((): EditorChatContext | undefined => {
-    if (!activeProject && !attachedSelection && attachedFileRefs.length === 0) {
-      return undefined;
-    }
-    return {
-      projectId: activeProject?.id,
-      projectName: activeProject?.name,
-      activeFilePath: layout.activeFilePath ?? undefined,
-      openFilePaths: layout.openFilePaths.slice(0, 10),
-      selection: attachedSelection ?? undefined,
-      fileRefs: attachedFileRefs.length > 0 ? attachedFileRefs : undefined,
-    };
-  }, [activeProject, layout.activeFilePath, layout.openFilePaths, attachedSelection, attachedFileRefs]);
+  const getEditorContext = useCallback(
+    (promptText?: string): EditorChatContext | undefined => {
+      if (!activeProject && !attachedSelection && attachedFileRefs.length === 0) {
+        return undefined;
+      }
+      const intel =
+        activeProject && promptText
+          ? editor.retrieveProjectIntelligence(
+              activeProject.id,
+              promptText,
+              layout.activeFilePath,
+            )
+          : null;
+      return {
+        projectId: activeProject?.id,
+        projectName: activeProject?.name,
+        activeFilePath: layout.activeFilePath ?? undefined,
+        openFilePaths: layout.openFilePaths.slice(0, 10),
+        selection: attachedSelection ?? undefined,
+        fileRefs: attachedFileRefs.length > 0 ? attachedFileRefs : undefined,
+        ...(intel
+          ? {
+              projectSummary: intel.architectureSummary.slice(0, 2400),
+              diagnostics: intel.diagnostics.slice(0, 8).map((d) => d.message.slice(0, 200)),
+              relevantFiles: intel.relevantFiles.slice(0, 4).map((rf) => ({
+                filePath: rf.path,
+                language: rf.language,
+                role: rf.role,
+                reason: rf.reason,
+                exports: rf.exports,
+                imports: rf.imports,
+                importedBy: rf.importedBy,
+                snippet: rf.snippet,
+              })),
+            }
+          : {}),
+      };
+    },
+    [
+      activeProject,
+      editor,
+      layout.activeFilePath,
+      layout.openFilePaths,
+      attachedSelection,
+      attachedFileRefs,
+    ],
+  );
 
   const onPromptIntent = useCallback(
     (promptText: string) => {

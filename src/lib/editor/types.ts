@@ -92,6 +92,17 @@ export interface EditorFileRef {
   snippet?: string;
 }
 
+export interface EditorRelevantFileRef {
+  filePath: string;
+  language: EditorLanguage;
+  role?: string;
+  reason?: string;
+  exports?: string[];
+  imports?: string[];
+  importedBy?: string[];
+  snippet: string;
+}
+
 export interface EditorChatContext {
   projectId?: string;
   projectName?: string;
@@ -99,6 +110,9 @@ export interface EditorChatContext {
   openFilePaths?: string[];
   selection?: EditorSelectionRef;
   fileRefs?: EditorFileRef[];
+  projectSummary?: string;
+  diagnostics?: string[];
+  relevantFiles?: EditorRelevantFileRef[];
 }
 
 export type EditorTaskIntent =

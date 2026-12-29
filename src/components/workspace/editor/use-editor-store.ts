@@ -22,6 +22,7 @@ import {
 } from "@/lib/editor/indexeddb";
 import { buildTemplateFiles, type ProjectTemplateId } from "@/lib/editor/templates";
 import { exportProjectToZip, importProjectFromZip } from "@/lib/editor/zip";
+import { ProjectCodeGraph } from "@/lib/editor/codegraph";
 import type {
   EditorFileEntry,
   EditorFileRevision,
@@ -66,6 +67,7 @@ export function useEditorStore(
   const draftTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const dirtyCacheRef = useRef<Map<string, EditorFileEntry>>(new Map());
   const syncingLocalIdsRef = useRef<Set<string>>(new Set());
+  const codeGraphRef = useRef<ProjectCodeGraph>(new ProjectCodeGraph());
   const filesRef = useRef<EditorFileEntry[]>([]);
   const projectsRef = useRef<EditorProject[]>([]);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
@@ -233,6 +235,7 @@ export function useEditorStore(
       if (localFiles.length > 0) {
         filesRef.current = localFiles;
         setFiles(localFiles);
+        void codeGraphRef.current.indexProject(projectId, localFiles);
       } else {
         filesRef.current = [];
         setFiles([]);
@@ -283,6 +286,7 @@ export function useEditorStore(
           }
           filesRef.current = merged;
           setFiles(merged);
+          void codeGraphRef.current.indexProject(projectId, merged);
           await idbPutProject(data.project);
           await idbPutFiles(userId, merged);
         }
@@ -337,6 +341,7 @@ export function useEditorStore(
           f.projectId === projectId && f.path === path && !f.dirty ? hydrated : f,
         );
         setFiles(filesRef.current);
+        void codeGraphRef.current.indexFile(projectId, path, hydrated.content);
         await idbPutFile(userId, hydrated);
         return hydrated;
       } catch {
@@ -569,6 +574,7 @@ export function useEditorStore(
           setTimeout(() => {
             draftTimersRef.current.delete(timerKey);
             void idbPutFile(userId, draftSnapshot);
+            void codeGraphRef.current.indexFile(projectId, path, content);
           }, 250),
         );
       }
@@ -794,6 +800,9 @@ export function useEditorStore(
       };
       filesRef.current = [...filesRef.current, entry];
       setFiles((prev) => [...prev, entry]);
+      if (kind === "file") {
+        void codeGraphRef.current.indexFile(projectId, check.path, content);
+      }
       await idbPutFile(userId, entry);
       const saved = await persistFileNow(projectId, check.path);
       return saved.ok && saved.file ? saved.file : entry;
@@ -880,6 +889,7 @@ export function useEditorStore(
       });
       filesRef.current = nextFiles;
       setFiles(nextFiles);
+      void codeGraphRef.current.renamePath(projectId, oldPath, newPath);
       await idbPutFiles(userId, remapped);
       return newPath;
     },
@@ -920,6 +930,7 @@ export function useEditorStore(
           draftTimersRef.current.delete(tk);
         }
         dirtyCacheRef.current.delete(tk);
+        void codeGraphRef.current.removeFile(projectId, item.path);
         await idbDeleteFile(userId, projectId, item.path);
       }
       filesRef.current = filesRef.current.filter(
@@ -1166,6 +1177,7 @@ export function useEditorStore(
       const merged = Array.from(byPath.values());
       filesRef.current = merged;
       setFiles(merged);
+      void codeGraphRef.current.indexProject(projectId, merged);
       await idbClearProjectFiles(userId, projectId);
       await idbPutFiles(userId, merged);
       onFlash?.(
@@ -1262,6 +1274,7 @@ export function useEditorStore(
           f.projectId === projectId && f.path === path ? restored : f,
         );
         setFiles(filesRef.current);
+        void codeGraphRef.current.indexFile(projectId, path, restored.content);
         await idbPutFile(userId, restored);
         onFlash?.(`Restored ${path} from revision r${revision}.`);
         return true;
@@ -1324,6 +1337,17 @@ export function useEditorStore(
     return { savedPaths, errors, ok: errors.length === 0 };
   }, [persistFileNow]);
 
+  const retrieveProjectIntelligence = useCallback(
+    (projectId: string, query: string, activeFilePath?: string | null) => {
+      return codeGraphRef.current.retrieveRelevantContext(projectId, query, {
+        activeFilePath,
+        maxFiles: 4,
+        maxSnippetChars: 2200,
+      });
+    },
+    [],
+  );
+
   return {
     projects,
     files,
@@ -1337,6 +1361,7 @@ export function useEditorStore(
     loadProjects,
     syncLocalProjectToCloud,
     ensureFileLoaded,
+    retrieveProjectIntelligence,
     updateFileContent,
     persistFileNow,
     flushAllDirty,
