@@ -2,7 +2,7 @@ name: Blood Toolchain Build & Verification
 
 on:
   push:
-    branches: [experiment/blood-evaluation, main]
+    branches: [experiment/blood-evaluation, feat/blood-production-expansion, main]
     paths:
       - "blood/**"
       - "src/lib/blood/**"
@@ -280,12 +280,29 @@ jobs:
           const benchReport = {
             nodeVersion: process.version,
             v8Version: process.versions.v8,
+            abiVersion: lock.abi.core_version,
             inputBytes: bigBytes.byteLength,
             graphNodes: N,
             fnv1a32_256k: { ts: fnvTsB, wasm_with_copy: fnvWasmB, wasm_nocopy: fnvWasmNoCopy },
             count_lines_256k: { ts: linesTsB, wasm_with_copy: linesWasmB, wasm_nocopy: linesWasmNoCopy },
             token_stats_256k: { wasm_nocopy: tokenStatsWasm },
             cycle_check_64n: { ts: cycleTsB, wasm_nocopy: cycleWasmB },
+            validate_text_256k: {
+              wasm_with_copy: bench(() => withBytes(bigBytes, (p, l) => e.orivelo_validate_text(p, l, 262144, 3) >>> 0)),
+            },
+            redact_scan_256k: {
+              wasm_with_copy: bench(() => withBytes(bigBytes, (p, l) => e.orivelo_redact_scan(p, l) >>> 0)),
+            },
+            prompt_score_256k: {
+              wasm_with_copy: (() => {
+                const kw = enc.encode('orivelo\nmodule\ncompute\nheader\nmissing');
+                const kwPtr = e.blood_alloc(kw.byteLength, 1) >>> 0;
+                new Uint8Array(e.memory.buffer, kwPtr, kw.byteLength).set(kw);
+                const r = bench(() => withBytes(bigBytes, (p, l) => e.orivelo_prompt_score(p, l, kwPtr, kw.byteLength) >>> 0));
+                e.blood_free(kwPtr, kw.byteLength);
+                return r;
+              })(),
+            },
             native_bench_all_4: {
               binary_bytes: fs.statSync(nativeBin).size,
               timing: stats(nTimes),
@@ -324,7 +341,7 @@ jobs:
               const h = e.orivelo_fnv1a32(ptr, enc.length) >>> 0;
               const lines = e.orivelo_count_lines(ptr, enc.length) >>> 0;
               e.blood_free(ptr, enc.length);
-              const ok = ver === 10001 && h === 1182584191 && lines === 1 && e.orivelo_pages(26) === 2;
+              const ok = ver === 10002 && h === 1182584191 && lines === 1 && e.orivelo_pages(26) === 2;
               return Response.json({ ok, ver, h, lines, pages26: e.orivelo_pages(26) }, { status: ok ? 200 : 500 });
             }
           };

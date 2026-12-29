@@ -12,7 +12,14 @@ Package {
             "orivelo_count_lines",
             "orivelo_line_at",
             "orivelo_token_stats",
-            "orivelo_cycle_check"
+            "orivelo_cycle_check",
+            "orivelo_estimate_tokens",
+            "orivelo_validate_text",
+            "orivelo_prompt_score",
+            "orivelo_redact_scan",
+            "orivelo_classify_task_error",
+            "orivelo_budget_pack",
+            "orivelo_checkpoint_verify"
         ]
     }
 }
