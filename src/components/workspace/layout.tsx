@@ -1,9 +1,10 @@
 "use client";
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Code2, Menu, RefreshCw, WifiOff, X } from "lucide-react";
+import { Menu, Plus, RefreshCw, WifiOff, X } from "lucide-react";
 import {
   initialState,
+  conversationView,
   type Conversation,
   type Mode,
   type View,
@@ -13,11 +14,7 @@ import {
   parseEditorCommand,
   type EditorToolCall,
 } from "@/lib/editor/agent-tools";
-import {
-  detectEditorIntent,
-  shouldAutoOpenEditor,
-  type EditorEvent,
-} from "@/lib/editor/events";
+import type { EditorEvent } from "@/lib/editor/events";
 import type {
   EditorChatContext,
   EditorFileEntry,
@@ -34,7 +31,6 @@ import { useWorkspaceLayout } from "./editor/use-workspace-layout";
 import { useEditorStore } from "./editor/use-editor-store";
 import type { CodeEditorHandle } from "./editor/code-editor";
 import {
-  EXPLORER_MIN_WIDTH,
   PANEL_MAX_WIDTH,
   PANEL_MIN_WIDTH,
 } from "@/lib/editor/workspace-state";
@@ -88,6 +84,7 @@ export function Workspace({
     setView,
     current,
     setCurrentId,
+    lastChatFor,
     mode,
     warning,
     update,
@@ -96,7 +93,9 @@ export function Workspace({
   const menuButton = useRef<HTMLButtonElement>(null);
   const drawer = useRef<HTMLDivElement>(null);
   const editorHandleRef = useRef<CodeEditorHandle | null>(null);
-  const isChat = view === "assistant" || view === "agent";
+  const isCoding = view === "editor";
+  const isChat = view === "assistant" || view === "agent" || isCoding;
+  const [codingPane, setCodingPane] = useState<"chat" | "editor">("editor");
 
   const {
     layout,
@@ -109,7 +108,6 @@ export function Workspace({
     endResize,
     onResizeKeyDown,
     saveScroll,
-    applyIntent,
     isMobilePortrait,
   } = useWorkspaceLayout(userId);
 
@@ -131,7 +129,7 @@ export function Workspace({
     layout.activeProjectId,
     (msg) => flashRef.current(msg),
     {
-      enabled: layout.panelOpen || Boolean(layout.activeProjectId),
+      enabled: isCoding || Boolean(layout.activeProjectId),
       onProjectIdReplaced: (oldId, newId) =>
         dispatchLayout({ type: "REPLACE_PROJECT_ID", oldId, newId }),
     },
@@ -188,16 +186,6 @@ export function Workspace({
       attachedSelection,
       attachedFileRefs,
     ],
-  );
-
-  const onPromptIntent = useCallback(
-    (promptText: string) => {
-      const intent = detectEditorIntent(promptText);
-      if (intent !== "general_chat") {
-        applyIntent(intent, shouldAutoOpenEditor(intent));
-      }
-    },
-    [applyIntent],
   );
 
   const runEditorTool = useCallback(
@@ -285,7 +273,7 @@ export function Workspace({
           setProjectHubOpen(false);
           dispatchLayout({ type: "SET_PROJECT", projectId: target.id });
           dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
-          dispatchLayout({ type: "SET_TAB", tab: "files" });
+          dispatchLayout({ type: "SET_EXPLORER_OPEN", open: true });
           return {
             ok: true,
             markdown: `Opened project **${target.name}** in the editor.\n\n${formatEditorEventBlock(
@@ -310,7 +298,7 @@ export function Workspace({
           }
           const entries = editor.files.filter((f) => f.projectId === proj.id);
           dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
-          dispatchLayout({ type: "SET_TAB", tab: "files" });
+          dispatchLayout({ type: "SET_EXPLORER_OPEN", open: true });
           const list =
             entries.length === 0
               ? "_No files in this project yet._"
@@ -360,7 +348,7 @@ export function Workspace({
             dispatchLayout({ type: "OPEN_FILE", path: created.path, openPanel: true });
           } else {
             dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
-            dispatchLayout({ type: "SET_TAB", tab: "files" });
+            dispatchLayout({ type: "SET_EXPLORER_OPEN", open: true });
           }
           return {
             ok: true,
@@ -530,8 +518,8 @@ export function Workspace({
   );
 
   const editorHooks = useMemo(
-    () => ({ getEditorContext, onPromptIntent, executeEditorCommand }),
-    [getEditorContext, onPromptIntent, executeEditorCommand],
+    () => isCoding ? { getEditorContext, executeEditorCommand } : undefined,
+    [isCoding, getEditorContext, executeEditorCommand],
   );
 
   const chat = useConversations(
@@ -542,56 +530,57 @@ export function Workspace({
     userId,
     setCurrentId,
     editorHooks,
+    isCoding,
   );
   const { notice, discard, flash } = chat;
   useEffect(() => {
     flashRef.current = flash;
   }, [flash]);
 
-  const openEditorFromRail = useCallback(() => {
-    if (view !== "assistant" && view !== "agent") {
-      setView(mode);
-    }
-    setProjectHubOpen(true);
-    dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
-    if (mobile) {
-      setMobile(false);
-    }
-  }, [view, setView, mode, dispatchLayout, mobile]);
-
   const navigate = useCallback(
     (v: View, fresh = false) => {
-      if (fresh) {
-        discard("new:assistant");
-        discard("new:agent");
-      }
-      if (fresh || ((v === "assistant" || v === "agent") && current?.mode !== v)) {
-        setCurrentId(null);
+      if (v === "assistant" || v === "agent" || v === "editor") {
+        if (fresh) {
+          discard("new:" + v);
+          setCurrentId(null);
+        } else if (v !== view) {
+          setCurrentId(lastChatFor(v));
+        }
       }
       setView(v);
       if (mobile) closeMenu();
     },
-    [current?.mode, setCurrentId, setView, discard, mobile, closeMenu],
+    [view, lastChatFor, setCurrentId, setView, discard, mobile, closeMenu],
   );
 
+  const openEditorFromRail = useCallback(() => {
+    if (!isCoding) {
+      setCodingPane("editor");
+      dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+      dispatchLayout({ type: "SET_FULLSCREEN", fullscreen: false });
+      dispatchLayout({ type: "SET_EXPLORER_OPEN", open: false });
+    }
+    navigate("editor");
+  }, [isCoding, dispatchLayout, navigate]);
+
   const handleModeChange = useCallback(
-    (nextMode: Mode) => {
-      if (current && current.mode !== nextMode) {
-        setCurrentId(null);
-      }
-      setView(nextMode);
-      setMobile(false);
-    },
-    [current, setCurrentId, setView],
+    (nextMode: Mode) => navigate(nextMode),
+    [navigate],
   );
 
   const choose = useCallback(
     (c: Conversation) => {
+      const nextView = conversationView(c);
+      if (nextView === "editor" && !isCoding) {
+        setCodingPane("editor");
+        dispatchLayout({ type: "SET_FULLSCREEN", fullscreen: false });
+        dispatchLayout({ type: "SET_EXPLORER_OPEN", open: false });
+      }
       setCurrentId(c.id);
-      setView(c.mode);
+      setView(nextView);
       if (mobile) closeMenu();
     },
-    [setCurrentId, setView, mobile, closeMenu],
+    [isCoding, dispatchLayout, setCurrentId, setView, mobile, closeMenu],
   );
 
   const remove = useCallback(
@@ -711,38 +700,38 @@ export function Workspace({
           },
         ];
       });
-      if (isMobilePortrait) {
-        dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
-      }
+      if (isMobilePortrait) setCodingPane("chat");
     },
-    [flash, isMobilePortrait, dispatchLayout],
+    [flash, isMobilePortrait],
   );
 
   const handleAttachSelectionToChat = useCallback(
     (sel: EditorSelectionRef) => {
       setAttachedSelection(sel);
       flash(`Attached ${sel.filePath}:${sel.startLine}-${sel.endLine} to chat.`);
-      if (isMobilePortrait) {
-        dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
-      }
+      if (isMobilePortrait) setCodingPane("chat");
     },
-    [flash, isMobilePortrait, dispatchLayout],
+    [flash, isMobilePortrait],
   );
 
   const handleEditorEvent = useCallback(
     (event: EditorEvent) => {
+      if (!isCoding) openEditorFromRail();
       if (event.type === "navigate_panel") {
         if (event.panel === "chat") {
-          dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
+          setCodingPane("chat");
+          dispatchLayout({ type: "SET_FULLSCREEN", fullscreen: false });
         } else if (event.panel === "fullscreen") {
+          setCodingPane("editor");
           dispatchLayout({ type: "SET_FULLSCREEN", fullscreen: true });
         } else if (event.panel === "files") {
+          setCodingPane("editor");
           dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
           dispatchLayout({ type: "SET_EXPLORER_OPEN", open: true });
-          dispatchLayout({ type: "SET_TAB", tab: "files" });
         } else {
+          setCodingPane("editor");
           dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
-          dispatchLayout({ type: "SET_TAB", tab: "editor" });
+          dispatchLayout({ type: "SET_EXPLORER_OPEN", open: false });
         }
         return;
       }
@@ -810,20 +799,20 @@ export function Workspace({
         }
       }
     },
-    [dispatchLayout, runEditorTool, layout.activeProjectId, editor],
+    [dispatchLayout, runEditorTool, layout.activeProjectId, editor, isCoding, openEditorFromRail],
   );
 
   // Sync activeProjectId to first available project when panel opens with none selected
   useEffect(() => {
     if (
-      layout.panelOpen &&
+      isCoding &&
       !layout.activeProjectId &&
       editor.projects.length > 0 &&
       !editor.loadingProjects
     ) {
       dispatchLayout({ type: "SET_PROJECT", projectId: editor.projects[0].id });
     }
-  }, [layout.panelOpen, layout.activeProjectId, editor.projects, editor.loadingProjects, dispatchLayout]);
+  }, [isCoding, layout.activeProjectId, editor.projects, editor.loadingProjects, dispatchLayout]);
 
   useEffect(() => {
     if (!mobile) return;
@@ -865,6 +854,7 @@ export function Workspace({
   }, [mobile, closeMenu]);
 
   const title =
+    isCoding ? "Coding Agent" :
     (view === "agent" || view === "assistant") && current?.title
       ? current.title
       : view === "assistant" || view === "agent"
@@ -873,10 +863,11 @@ export function Workspace({
           : "New chat"
         : names[view];
 
-  const showEditorPanel = isChat && layout.panelOpen;
+  const showEditorPanel = isCoding;
+  const codingChats = isCoding ? state.conversations.filter((c) => conversationView(c) === "editor").sort((a, b) => b.updatedAt - a.updatedAt) : [];
 
   return (
-    <div className={`workspace ${isChat ? "workspace-chat" : "workspace-module"}`}>
+    <div className={`workspace ${isChat ? "workspace-chat" : "workspace-module"} ${isCoding ? "workspace-editor" : ""}`}>
       <div
         className={`overlay ${mobile ? "show" : ""}`}
         onClick={closeMenu}
@@ -900,13 +891,12 @@ export function Workspace({
         <NavRail
           view={view}
           navigate={navigate}
-          editorOpen={showEditorPanel}
           onOpenEditor={openEditorFromRail}
           onCloseMobile={() => setMobile(false)}
           avatarUrl={avatarUrl}
           name={state.name}
         />
-        {isChat && (
+        {isChat && !isCoding && (
           <Sidebar
             {...{ mobile, view, mode, state, update, navigate, choose, remove }}
             onModeChange={handleModeChange}
@@ -932,24 +922,26 @@ export function Workspace({
             </button>
             <strong className="app-top-title">{ready ? title : ""}</strong>
           </div>
-          {isChat && (
-            <div className="app-top-right">
-              <button
-                type="button"
-                className={`ed-toggle-btn ${showEditorPanel ? "is-active" : ""}`}
-                aria-label={showEditorPanel ? "Close code editor" : "Open code editor"}
-                aria-pressed={showEditorPanel}
-                title="Toggle AI Code Editor"
-                onClick={() => {
-                  if (showEditorPanel) setProjectHubOpen(false);
-                  dispatchLayout({ type: "TOGGLE_OPEN" });
+          {isCoding && (
+            <div className="coding-top-actions">
+              <select
+                className="coding-chat-select"
+                aria-label="Coding chat history"
+                value={current?.id ?? ""}
+                onChange={(e) => {
+                  if (!e.target.value) setCurrentId(null);
+                  else {
+                    const selected = codingChats.find((c) => c.id === e.target.value);
+                    if (selected) choose(selected);
+                  }
+                  setCodingPane("chat");
                 }}
               >
-                <Code2 size={14} aria-hidden="true" />
-                <span className="ed-toggle-label">Editor</span>
-                {editor.hasDirtyFiles && (
-                  <span className="ed-toggle-dot" aria-label="Unsaved changes" />
-                )}
+                <option value="">New coding chat</option>
+                {codingChats.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
+              </select>
+              <button type="button" className="iconbtn" aria-label="New coding chat" title="New coding chat" onClick={() => { navigate("editor", true); setCodingPane("chat"); }}>
+                <Plus size={18} />
               </button>
             </div>
           )}
@@ -972,6 +964,13 @@ export function Workspace({
           </div>
         )}
 
+        {isCoding && isMobilePortrait && (
+          <div className="coding-mobile-switch" role="group" aria-label="Coding workspace">
+            <button type="button" aria-pressed={codingPane === "chat"} onClick={() => setCodingPane("chat")}>Chat</button>
+            <button type="button" aria-pressed={codingPane === "editor"} onClick={() => setCodingPane("editor")}>Editor</button>
+          </div>
+        )}
+
         <div
           className={`app-workspace-row ${isResizing ? "is-resizing" : ""} ${
             showEditorPanel && layout.panelFullscreen && !isMobilePortrait
@@ -979,7 +978,7 @@ export function Workspace({
               : ""
           }`}
         >
-          <main className="app-content">
+          <main className={`app-content ${isCoding && isMobilePortrait && codingPane === "editor" ? "coding-pane-hidden" : ""}`}>
             {!ready ? null : view === "assistant" ? (
               <AssistantWorkspace
                 current={current}
@@ -988,24 +987,19 @@ export function Workspace({
                 displayName={state.name}
                 onModeChange={handleModeChange}
                 onOpenAutomations={() => navigate("automations")}
-                editorFileRefs={attachedFileRefs}
-                editorSelection={attachedSelection}
-                onRemoveEditorRef={(path) =>
-                  setAttachedFileRefs((prev) => prev.filter((r) => r.filePath !== path))
-                }
-                onRemoveEditorSelection={() => setAttachedSelection(null)}
                 onEditorEvent={handleEditorEvent}
               />
-            ) : view === "agent" ? (
+            ) : view === "agent" || isCoding ? (
               <AgentWorkspace
                 current={current}
                 chat={chat}
                 userId={userId}
                 displayName={state.name}
-                onModeChange={handleModeChange}
+                codingWorkspace={isCoding}
+                onModeChange={isCoding ? undefined : handleModeChange}
                 onOpenAutomations={() => navigate("automations")}
-                editorFileRefs={attachedFileRefs}
-                editorSelection={attachedSelection}
+                editorFileRefs={isCoding ? attachedFileRefs : undefined}
+                editorSelection={isCoding ? attachedSelection : undefined}
                 onRemoveEditorRef={(path) =>
                   setAttachedFileRefs((prev) => prev.filter((r) => r.filePath !== path))
                 }
@@ -1054,18 +1048,13 @@ export function Workspace({
 
           {showEditorPanel && (
             <div
-              className="ed-panel-slot"
-              style={
-                isMobilePortrait
-                  ? { display: "contents" }
-                  : {
-                      width: effectivePanelWidth,
-                      minWidth: layout.panelFullscreen ? 0 : EXPLORER_MIN_WIDTH + 140,
-                      display: "flex",
-                      flex: layout.panelFullscreen ? "1 1 100%" : "0 0 auto",
-                      minHeight: 0,
-                    }
-              }
+              className={`ed-panel-slot ${isMobilePortrait && codingPane === "chat" ? "coding-pane-hidden" : ""}`}
+              style={{
+                width: effectivePanelWidth,
+                minWidth: 0,
+                maxWidth: isMobilePortrait || layout.panelFullscreen ? "100%" : "68%",
+                flex: isMobilePortrait || layout.panelFullscreen ? "1 1 100%" : "0 1 auto",
+              }}
             >
               <EditorPanel
                 theme={state.theme}
@@ -1084,14 +1073,9 @@ export function Workspace({
                 attachedRefs={attachedFileRefs}
                 projectHubOpen={projectHubOpen}
                 onSetProjectHubOpen={setProjectHubOpen}
-                onClose={() => {
-                  setProjectHubOpen(false);
-                  dispatchLayout({ type: "SET_OPEN", open: false, manual: true });
-                }}
                 onToggleFullscreen={() => dispatchLayout({ type: "TOGGLE_FULLSCREEN" })}
                 onToggleLocked={() => dispatchLayout({ type: "TOGGLE_LOCKED" })}
                 onToggleExplorer={() => dispatchLayout({ type: "TOGGLE_EXPLORER" })}
-                onSetTab={(tab) => dispatchLayout({ type: "SET_TAB", tab })}
                 onSelectProject={(projectId) => {
                   setAttachedFileRefs([]);
                   setAttachedSelection(null);

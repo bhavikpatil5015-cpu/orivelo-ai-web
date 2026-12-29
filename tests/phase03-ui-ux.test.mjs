@@ -100,9 +100,9 @@ test("workspace navigation separates chat history from full-width modules and cl
   const sidebar = fs.readFileSync("src/components/workspace/sidebar.tsx", "utf8");
   const css = fs.readFileSync("src/app/globals.css", "utf8");
   assert.match(layout, /const isChat = view === "assistant" \|\| view === "agent"/);
-  assert.match(layout, /\{isChat && \(\s*<Sidebar/);
+  assert.match(layout, /\{isChat && !isCoding && \(\s*<Sidebar/);
   assert.match(layout, /setView\(v\);\s*if \(mobile\) closeMenu\(\)/);
-  assert.match(layout, /setView\(c.mode\);\s*if \(mobile\) closeMenu\(\)/);
+  assert.match(layout, /setView\(nextView\);\s*if \(mobile\) closeMenu\(\)/);
   assert.match(layout, /inert=\{mobile\}/);
   assert.match(layout, /aria-controls="workspace-navigation"/);
   assert.match(sidebar, /const isCollapsed = collapsed && !mobile/);

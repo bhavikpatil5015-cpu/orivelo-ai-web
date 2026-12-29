@@ -40,7 +40,15 @@ export const initialState: OriveloState = {
   name: "Guest",
 };
 export type Mode = Conversation["mode"];
-export type View = Mode | "automations" | "settings" | "profile";
+export type View = Mode | "editor" | "automations" | "settings" | "profile";
+/** Existing conversation project metadata groups coding threads without a new DB schema. */
+export const CODING_CHAT_PROJECT = "AI Code Editor";
+export function conversationView(c: Conversation): Mode | "editor" {
+  return c.mode === "agent" && c.project === CODING_CHAT_PROJECT ? "editor" : c.mode;
+}
+export function modeForView(view: View): Mode {
+  return view === "agent" || view === "editor" ? "agent" : "assistant";
+}
 export type Update = (fn: (s: OriveloState) => OriveloState) => void;
 export type Draft = { text: string; files: File[] };
 
@@ -52,6 +60,7 @@ export function selection(state: OriveloState, id: string | null, mode: Mode) {
 const VALID_VIEWS: ReadonlySet<string> = new Set<View>([
   "assistant",
   "agent",
+  "editor",
   "automations",
   "settings",
   "profile",
@@ -72,10 +81,11 @@ export function restoreSelection(
     localChat?: string | null;
   },
 ): { id: string | null; view: View } {
-  const rawChat =
-    sources.urlChat || sources.sessionChat || sources.localChat || null;
   const rawView =
     sources.urlView || sources.sessionView || sources.localView || null;
+  const rawChat = sources.urlView === "editor"
+    ? sources.urlChat || null
+    : sources.urlChat || sources.sessionChat || sources.localChat || null;
   const current = rawChat
     ? state.conversations.find((c) => c.id === rawChat)
     : undefined;
@@ -83,7 +93,8 @@ export function restoreSelection(
     const view: View =
       rawView === "automations" || rawView === "settings" || rawView === "profile"
         ? rawView
-        : current.mode;
+        : conversationView(current);
+    if (rawView === "editor" && view !== "editor") return { id: null, view: "editor" };
     return { id: current.id, view };
   }
   const view: View = isView(rawView) ? rawView : "assistant";
@@ -96,8 +107,11 @@ export function makeId() {
         byte.toString(16).padStart(2, "0"),
       ).join("");
 }
-export function draftKey(id: string | null, mode: Mode) {
-  return id ?? "new:" + mode;
+export function draftKey(id: string | null, mode: Mode, coding = false) {
+  return id ?? (coding ? "new:editor" : "new:" + mode);
+}
+export function hasCommittedReply(messages: Message[], promptId: string, replacingId?: string) {
+  return messages.some((m) => m.role === "assistant" && m.replyTo === promptId && m.id !== replacingId);
 }
 export function promptFor(messages: Message[], response: Message) {
   const index = messages.findIndex((m) => m.id === response.id);
@@ -129,6 +143,7 @@ export function addPrompt(
   mode: Mode,
   message: Message,
   isNew: boolean,
+  project?: string,
 ) {
   if (
     !isNew &&
@@ -150,6 +165,7 @@ export function addPrompt(
           id,
           title: formatConversationTitle(message.content),
           mode,
+          ...(project ? { project } : {}),
           messages: [message],
           updatedAt: message.createdAt,
         },

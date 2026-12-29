@@ -22,7 +22,6 @@ const primaryItems: [View, string, typeof MessageSquare][] = [
 export function NavRail({
   view,
   navigate,
-  editorOpen = false,
   onOpenEditor,
   onCloseMobile,
   avatarUrl = null,
@@ -30,7 +29,6 @@ export function NavRail({
 }: {
   view: View;
   navigate: (v: View, fresh?: boolean) => void;
-  editorOpen?: boolean;
   onOpenEditor?: () => void;
   onCloseMobile?: () => void;
   avatarUrl?: string | null;
@@ -71,13 +69,13 @@ export function NavRail({
         {onOpenEditor && (
           <button
             type="button"
-            className={`rail-btn ${editorOpen ? "active" : ""}`}
+            className={`rail-btn ${view === "editor" ? "active" : ""}`}
             onClick={onOpenEditor}
             title="AI Code Editor"
             aria-label="AI Code Editor"
-            aria-pressed={editorOpen}
+            aria-current={view === "editor" ? "page" : undefined}
           >
-            <Code2 size={17} strokeWidth={editorOpen ? 2.1 : 1.75} />
+            <Code2 size={17} strokeWidth={view === "editor" ? 2.1 : 1.75} />
             <span className="rail-label">AI Code Editor</span>
           </button>
         )}
