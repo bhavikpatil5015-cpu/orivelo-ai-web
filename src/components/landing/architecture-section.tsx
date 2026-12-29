@@ -13,7 +13,7 @@ const STAGES = [
   {
     index: "02",
     name: "Mode Routing",
-    summary: "Choose Assistant or Agent with Qwen 3.8 27B free-tier safeguards.",
+    summary: "Choose Assistant, Agent, or a dedicated coding workspace with server-side usage safeguards.",
     detail: "Account-wide daily neuron limits and per-user quotas are enforced server-side before inference begins.",
   },
   {
@@ -26,7 +26,7 @@ const STAGES = [
     index: "04",
     name: "Sequential Processing",
     summary: "Agent mode analyzes, plans, works through subtasks, and checks completeness.",
-    detail: "Everything runs online as text and reasoning directly inside chat — no sandbox, terminal, or code execution.",
+    detail: "Work through tasks in chat or review proposed project changes in the Code Editor. No terminal or live runtime is included.",
   },
   {
     index: "05",
