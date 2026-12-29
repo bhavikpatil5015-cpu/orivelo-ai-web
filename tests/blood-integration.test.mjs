@@ -171,6 +171,12 @@ test("Blood WASM runtime parity, integrity check, rollback & TS fallback", () =>
       assert.equal(cycleCheckFallback(acyclic, 3), false);
       assert.equal(cycleCheckFallback(cyclic, 3), true);
 
+      // Lazy activation via globalThis.__ORIVELO_BLOOD_WASM_MODULE__ (Workers cold start)
+      resetBloodRuntime();
+      globalThis.__ORIVELO_BLOOD_WASM_MODULE__ = mod;
+      assert.equal(getBloodRuntimeStatus().engine, "blood-wasm");
+      assert.equal(getBloodRuntimeStatus().abiVersion, 10001);
+
       // Kill-switch & bounds guard
       disableBloodWasm("unit_test_rollback");
       assert.equal(getBloodRuntimeStatus().engine, "typescript-fallback");
