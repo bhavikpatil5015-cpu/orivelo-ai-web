@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 
+import { computeCallSignature, computeOperationIdempotencyKey } from "../src/lib/editor/agent-controller.ts";
 import { parseEditorCommand } from "../src/lib/editor/agent-tools.ts";
 import { parseEditorEvent } from "../src/lib/editor/events.ts";
 import { ProjectCodeGraph } from "../src/lib/editor/codegraph.ts";
@@ -160,6 +161,9 @@ test("Step 1: search_files command parsing, event validation, and approval guard
   const s3 = computeToolCallSignature({ type: "create_file", path: "a.js", content: "2" });
   assert.equal(s1, s2);
   assert.notEqual(s1, s3);
+  const event = { content: "1", path: "a.js", type: "create_file", summary: "changed" };
+  assert.equal(computeCallSignature(event), s1);
+  assert.equal(computeOperationIdempotencyKey("run-1", event), `run-1:${s1}`);
 });
 
 test("Step 1: multi-file create accepts `content` alias and blocks dirty user edits before apply", async () => {

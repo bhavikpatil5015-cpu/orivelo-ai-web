@@ -19,7 +19,8 @@
  * - Manual-edit conflict detection so user edits are never silently overwritten
  */
 
-import { bloodFnv1a32, bloodRedactScan } from "../blood/runtime.ts";
+import { bloodRedactScan } from "../blood/runtime.ts";
+import { computeToolCallSignature } from "./tool-loop.ts";
 import {
   computeCheckpointSha256,
   verifyCheckpointSha256,
@@ -230,34 +231,10 @@ export function computeOperationIdempotencyKey(
   runId: string,
   event: EditorEvent,
 ): string {
-  const canonical = JSON.stringify(event, (_k, v) => {
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      const sorted: Record<string, unknown> = {};
-      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
-        if (k === "summary" || k === "status") continue;
-        sorted[k] = (v as Record<string, unknown>)[k];
-      }
-      return sorted;
-    }
-    return v;
-  });
-  return `${runId}:${event.type}:${bloodFnv1a32(canonical).toString(16).padStart(8, "0")}`;
+  return `${runId}:${computeToolCallSignature(event)}`;
 }
 
-export function computeCallSignature(event: EditorEvent): string {
-  const canonical = JSON.stringify(event, (_k, v) => {
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      const sorted: Record<string, unknown> = {};
-      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
-        if (k === "summary" || k === "status") continue;
-        sorted[k] = (v as Record<string, unknown>)[k];
-      }
-      return sorted;
-    }
-    return v;
-  });
-  return `${event.type}:${bloodFnv1a32(canonical).toString(16).padStart(8, "0")}`;
-}
+export const computeCallSignature = computeToolCallSignature;
 
 export interface ToolValidationDecision {
   ok: boolean;
