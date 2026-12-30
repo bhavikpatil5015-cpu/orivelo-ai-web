@@ -98,7 +98,7 @@ const UNCLOSED_EDITOR_FENCE_RE = /```orivelo-editor[ \t]*\r?\n[\s\S]*$/i;
 const RAW_TOOL_CALL_TAG_RE = /<\/?tool_call\b[^>]*>[\s\S]*?(?:<\/tool_call>|$)/gi;
 const RAW_TOOL_CALL_TEST_RE = /<\/?tool_call\b/i;
 const KNOWN_TOOL_TYPE_RE =
-  /"type"\s*:\s*"(?:create_project|open_project|list_files|search_files|create_file|read_file|edit_file|rename_file|delete_file|save_file|open_file|propose_edits|navigate_panel)"/;
+  /"type"\s*:\s*"(?:create_project|open_project|list_files|search_files|create_file|read_file|edit_file|rename_file|delete_file|save_file|open_file|propose_edits|navigate_panel|run_file|run_tests)"/;
 
 /**
  * Extracts validated, executable `orivelo-editor` blocks from model output.

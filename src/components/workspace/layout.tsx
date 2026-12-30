@@ -14,6 +14,9 @@ import {
   parseEditorCommand,
   type EditorToolCall,
 } from "@/lib/editor/agent-tools";
+import { createBrowserIsolatedExecutor } from "@/lib/editor/browser-test-runner";
+import { executeProjectEntry } from "@/lib/editor/execution-adapter";
+import { buildRegressionPlan, runRegressionPlan } from "@/lib/editor/regression-runner";
 import type { EditorEvent } from "@/lib/editor/events";
 import { isSensitiveFilePath } from "@/lib/editor/patch-engine";
 import { isApprovalRequiredEvent } from "@/lib/editor/tool-loop";
@@ -846,6 +849,122 @@ export function Workspace({
                   )}`,
           };
         }
+        case "run_file": {
+          const projectId = resolvePid();
+          if (!projectId) {
+            const msg = "No project is currently open.";
+            return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
+          }
+          const projectFiles = editor.getProjectFilesSnapshot(projectId).filter(
+            (f) => f.kind === "file",
+          );
+          const loadedFiles: EditorFileEntry[] = [];
+          for (const f of projectFiles.slice(0, 64)) {
+            const loaded = f.loaded === true || f.dirty ? f : await editor.ensureFileLoaded(projectId, f.path);
+            if (loaded) loadedFiles.push(loaded);
+          }
+          const res = await executeProjectEntry({
+            projectId,
+            entryPath: call.path,
+            files: loadedFiles,
+            executeJs: createBrowserIsolatedExecutor(),
+          });
+          const modeLabel =
+            res.executionMode === "executed"
+              ? `Executed (${res.runtime}, ${res.durationMs} ms, exit ${res.exitCode})`
+              : res.executionMode === "static-preflight-only"
+                ? "Static preflight only (compiler NOT executed)"
+                : "Unsupported runtime (no code executed)";
+          const parts = [`**${modeLabel}** for \`${call.path}\``];
+          if (res.stdout.length > 0) {
+            parts.push(`\n\nStdout:\n\`\`\`text\n${res.stdout.join("\n")}\n\`\`\``);
+          }
+          if (res.stderr.length > 0) {
+            parts.push(`\n\nStderr:\n\`\`\`text\n${res.stderr.join("\n")}\n\`\`\``);
+          }
+          if (res.warnings.length > 0) {
+            parts.push(`\n\nNotes:\n${res.warnings.map((w) => `- ${w}`).join("\n")}`);
+          }
+          parts.push(
+            `\n\n${formatEditorEventBlock({
+              type: "run_file",
+              projectId,
+              path: call.path,
+              status: res.ok && res.executionMode === "executed" ? "verified" : res.ok ? "suggested" : "failed",
+              summary: modeLabel,
+            })}`,
+          );
+          return {
+            ok: res.ok,
+            result: makeResult(res.ok, modeLabel, {
+              projectId,
+              path: call.path,
+              ...(res.stderr.length > 0 ? { error: res.stderr.join("\n").slice(0, 350) } : {}),
+            }),
+            markdown: parts.join(""),
+          };
+        }
+        case "run_tests": {
+          const projectId = resolvePid();
+          if (!projectId) {
+            const msg = "No project is currently open.";
+            return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
+          }
+          const projectFiles = editor.getProjectFilesSnapshot(projectId).filter(
+            (f) => f.kind === "file",
+          );
+          const loadedFiles: EditorFileEntry[] = [];
+          for (const f of projectFiles.slice(0, 64)) {
+            const loaded = f.loaded === true || f.dirty ? f : await editor.ensureFileLoaded(projectId, f.path);
+            if (loaded) loadedFiles.push(loaded);
+          }
+          const plan = buildRegressionPlan(
+            projectId,
+            loadedFiles.map((f) => f.path),
+            loadedFiles,
+          );
+          if (plan.jsTestPaths.length === 0 && plan.bloodTestPaths.length === 0) {
+            const msg = "No test files (`*.test.js`, `*.test.ts`, `*.spec.js`, `*.spec.ts`, or `*.blood` with `test` blocks) were found in this project.";
+            return {
+              ok: false,
+              result: makeResult(false, msg, { projectId, error: msg }),
+              markdown: msg,
+            };
+          }
+          const report = await runRegressionPlan(plan, loadedFiles, {
+            executeJs: createBrowserIsolatedExecutor(),
+            timeoutMs: 4_000,
+          });
+          const jsRes = report.results.filter((r) => r.kind === "js");
+          const bloodRes = report.results.filter((r) => r.kind === "blood-static");
+          const summaryLines = [
+            `Executed JS/TS tests: **${jsRes.filter((r) => r.passed).length} passed, ${jsRes.filter((r) => !r.passed).length} failed**.`,
+          ];
+          if (bloodRes.length > 0) {
+            summaryLines.push(
+              `Static Blood checks (compiler NOT executed): **${bloodRes.filter((r) => r.passed).length} clean, ${bloodRes.filter((r) => !r.passed).length} issue(s)**.`,
+            );
+          }
+          const details = report.results
+            .filter((r) => !r.passed)
+            .map((r) => `- \`${r.path}\` (${r.kind}): ${r.error ?? "failed"}`);
+          const summary = `${report.totalPassed} passed, ${report.totalFailed} failed`;
+          return {
+            ok: report.ok,
+            result: makeResult(report.ok, summary, {
+              projectId,
+              ...(report.totalFailed > 0
+                ? { error: details.join("; ").slice(0, 350) }
+                : {}),
+            }),
+            markdown: `${summaryLines.join("\n")}${details.length > 0 ? `\n\n${details.join("\n")}` : ""}\n\n${formatEditorEventBlock({
+              type: "run_tests",
+              projectId,
+              status: report.ok && jsRes.length > 0 ? "verified" : report.ok ? "suggested" : "failed",
+              summary,
+            })}`,
+          };
+        }
       }
     },
     [editor, dispatchLayout, isMobileEditor],
@@ -1089,7 +1208,11 @@ export function Workspace({
                         ? { tool: "rename_file", oldPath: event.oldPath, newPath: event.newPath }
                         : event.type === "delete_file"
                           ? { tool: "delete_file", path: event.path }
-                          : { tool: "save_file", path: event.path };
+                          : event.type === "run_file"
+                            ? { tool: "run_file", path: event.path }
+                            : event.type === "run_tests"
+                              ? { tool: "run_tests" }
+                              : { tool: "save_file", path: event.path };
       const out = await runEditorTool(callMap, session);
       const cardMatch = out.markdown.match(/```orivelo-editor\s*\n[\s\S]*?\n```/);
       return {
@@ -1410,6 +1533,17 @@ export function Workspace({
           tool: "delete_file",
           path: event.path,
         });
+        return;
+      }
+      if (event.type === "run_file") {
+        void runEditorTool({
+          tool: "run_file",
+          path: event.path,
+        });
+        return;
+      }
+      if (event.type === "run_tests") {
+        void runEditorTool({ tool: "run_tests" });
         return;
       }
       if (event.type === "propose_edits") {

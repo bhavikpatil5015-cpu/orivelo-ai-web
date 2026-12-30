@@ -9,8 +9,12 @@
  * - read_file
  * - edit_file
  * - save_file
+ * - rename_file
+ * - delete_file
+ * - run_file (isolated JS/TS sandbox, honest static preflight for Blood, unsupported for Python)
+ * - run_tests (multi-file JS/TS regression suite via Blood Execution Engine)
  *
- * Strictly NO shell, NO terminal, NO sandbox, and NO code execution.
+ * Strictly NO shell, NO host terminal, and NO unsandboxed execution.
  * Every path is validated via `validateEditorPath` and every payload via Zod.
  */
 
@@ -78,6 +82,13 @@ export const editorToolCallSchema = z.discriminatedUnion("tool", [
   z.object({
     tool: z.literal("delete_file"),
     path: safePathSchema,
+  }),
+  z.object({
+    tool: z.literal("run_file"),
+    path: safePathSchema,
+  }),
+  z.object({
+    tool: z.literal("run_tests"),
   }),
 ]);
 
@@ -325,6 +336,28 @@ export function parseEditorCommand(prompt: string): EditorToolCall | null {
     const p = (deleteFileMatch[1] ?? "").replace(/[.,;!?]+$/g, "");
     const parsed = editorToolCallSchema.safeParse({
       tool: "delete_file",
+      path: p,
+    });
+    if (parsed.success) return parsed.data;
+  }
+
+  // 11. Run project tests
+  if (
+    /^(?:please\s+)?(?:run|execute)\s+(?:all\s+|the\s+|project\s+)?(?:regression\s+)?tests?(?:\s+in\s+(?:this|the|current)\s+project)?[.!]*$/i.test(
+      firstLine,
+    )
+  ) {
+    return { tool: "run_tests" };
+  }
+
+  // 12. Run file in isolated JS/TS runtime (or honest Blood static / Python status)
+  const runFileMatch = firstLine.match(
+    /^(?:please\s+)?(?:run|execute)\s+(?:the\s+)?(?:file\s+|script\s+)?["'`]?([a-zA-Z0-9_./-]+\.(?:m?[jt]s|cjs|cts|blood|py))["'`]?[.!]*$/i,
+  );
+  if (runFileMatch) {
+    const p = (runFileMatch[1] ?? "").replace(/[.,;!?]+$/g, "");
+    const parsed = editorToolCallSchema.safeParse({
+      tool: "run_file",
       path: p,
     });
     if (parsed.success) return parsed.data;

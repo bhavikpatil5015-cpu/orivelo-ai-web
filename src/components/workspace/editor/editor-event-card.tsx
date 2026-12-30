@@ -91,6 +91,10 @@ export const EditorEventCard = memo(function EditorEventCard({
           : `Save ${event.path ?? "changes"}`;
       case "open_file":
         return `Open ${event.path}${event.line ? `:${event.line}` : ""}`;
+      case "run_file":
+        return isVerified ? `Executed ${event.path}` : `Run ${event.path}`;
+      case "run_tests":
+        return isVerified ? "Tests passed" : "Run project tests";
       case "navigate_panel":
         return `Switch to ${event.panel} view`;
     }
@@ -122,6 +126,10 @@ export const EditorEventCard = memo(function EditorEventCard({
         return isVerified ? "Open Editor" : "Save Now";
       case "open_file":
         return "Open File";
+      case "run_file":
+        return isVerified ? "Run Again" : "Run File";
+      case "run_tests":
+        return isVerified ? "Re-run Tests" : "Run Tests";
       case "navigate_panel":
         return "Open Panel";
     }
