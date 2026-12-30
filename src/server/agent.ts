@@ -8,7 +8,6 @@ import {
 } from "../lib/browser.ts";
 import { understand, preparePlan } from "../lib/planning.ts";
 import { routeInternalCapabilities } from "../lib/internal-router.ts";
-import { isAutomationPrompt } from "../lib/automations.ts";
 import { classifyPrompt, type PromptClassification } from "../lib/route-engine.ts";
 import {
   buildOriveloSystemPrompt,
@@ -16,53 +15,8 @@ import {
 } from "../lib/system-context.ts";
 import { Problem } from "./security.ts";
 import { MAX_PROMPT_CHARS } from "../lib/workspace.ts";
-import {
-  editorToolContinuationSchema,
-  serializeToolResultsContext,
-} from "../lib/editor/tool-loop.ts";
 import { z } from "zod";
 import type { Turn } from "./intelligence.ts";
-
-export const editorContextSchema = z
-  .object({
-    codingWorkspace: z.boolean().optional(),
-    projectId: z.string().max(100).optional(),
-    projectName: z.string().max(120).optional(),
-    activeFilePath: z.string().max(240).optional(),
-    openFilePaths: z.array(z.string().max(240)).max(10).optional(),
-    selectedCode: z.string().max(8000).optional(),
-    selectedLanguage: z.string().max(40).optional(),
-    selectedStartLine: z.int().min(1).max(1_000_000).optional(),
-    selectedEndLine: z.int().min(1).max(1_000_000).optional(),
-    fileRefs: z
-      .array(
-        z.object({
-          path: z.string().max(240),
-          language: z.string().max(40).optional(),
-          snippet: z.string().max(4000).optional(),
-        }),
-      )
-      .max(5)
-      .optional(),
-    projectSummary: z.string().max(2500).optional(),
-    diagnostics: z.array(z.string().max(240)).max(10).optional(),
-    relevantFiles: z
-      .array(
-        z.object({
-          path: z.string().max(240),
-          language: z.string().max(40).optional(),
-          role: z.string().max(24).optional(),
-          reason: z.string().max(160).optional(),
-          exports: z.array(z.string().max(80)).max(15).optional(),
-          imports: z.array(z.string().max(160)).max(15).optional(),
-          importedBy: z.array(z.string().max(160)).max(15).optional(),
-          snippet: z.string().max(2400),
-        }),
-      )
-      .max(5)
-      .optional(),
-  })
-  .optional();
 
 export const job = z.object({
   request: z.uuid(),
@@ -77,11 +31,8 @@ export const job = z.object({
   clientContext: z
     .object({
       timezone: z.string().max(80).optional(),
-      disableAutomationSuggestions: z.boolean().optional(),
-      editorContext: editorContextSchema,
     })
     .optional(),
-  toolContinuation: editorToolContinuationSchema.optional(),
 });
 export type Job = z.infer<typeof job>;
 
@@ -108,31 +59,20 @@ export function orchestrate(
       conversationTurns: history.length,
       structuredOutput: input.structured,
     });
-  const isAutoPrompt = isAutomationPrompt(input.prompt);
   const browserEnabled =
     options?.toolStatus?.browserEnabled ??
     process.env.ORIVELO_BROWSER_FREE === "1";
-  const browserRoute = isAutoPrompt
-    ? {
-        mode: "normal" as const,
-        urls: [] as string[],
-        reason: "Automation prompt",
-        needsScreenshot: false,
-        needsInteraction: false,
-      }
-    : classifyBrowserRoute(input.prompt, {
-        hasFiles: input.files.length > 0,
-        browserEnabled,
-      });
+  const browserRoute = classifyBrowserRoute(input.prompt, {
+    hasFiles: input.files.length > 0,
+    browserEnabled,
+  });
   // Only invoke legacy researchPlan for Tavily search or when no autonomous
   // extract/browser URL flow handles it, keeping existing tests intact.
   const useAutonomousBrowserFlow =
-    !isAutoPrompt &&
     !input.structured &&
     (browserRoute.mode === "extract" ||
       (browserRoute.mode === "browser" && browserEnabled));
-  const web =
-    isAutoPrompt || useAutonomousBrowserFlow ? undefined : researchPlan(input);
+  const web = useAutonomousBrowserFlow ? undefined : researchPlan(input);
   if (input.automatic) {
     input.kind = classification.pipeline;
   }
@@ -521,54 +461,7 @@ export async function execute(
     signal.throwIfAborted();
     const last = i === plan.length - 1;
     const isPlainTurn = plainAssistant && shared.length === 0;
-    const ed = input.clientContext?.editorContext;
-    const editorDocs: string[] = [];
-    if (input.toolContinuation) {
-      editorDocs.push(serializeToolResultsContext(input.toolContinuation));
-    }
-    if (ed) {
-      if (ed.selectedCode?.trim()) {
-        editorDocs.push(
-          `[EDITOR SELECTION] ${ed.activeFilePath ?? "active file"}${ed.selectedStartLine ? `:${ed.selectedStartLine}-${ed.selectedEndLine ?? ed.selectedStartLine}` : ""} (${ed.selectedLanguage ?? "text"})\n${ed.selectedCode.slice(0, 6000)}`,
-        );
-      }
-      if (ed.projectSummary?.trim()) {
-        editorDocs.push(
-          `[PROJECT CODEGRAPH SUMMARY]\n${ed.projectSummary.slice(0, 2400)}${
-            ed.diagnostics?.length
-              ? `\n[DETECTED DIAGNOSTICS]\n${ed.diagnostics.slice(0, 8).join("\n")}`
-              : ""
-          }`,
-        );
-      }
-      if (ed.relevantFiles?.length) {
-        for (const rf of ed.relevantFiles.slice(0, 4)) {
-          const meta = [
-            rf.role ? `role=${rf.role}` : "",
-            rf.reason ? `match=${rf.reason}` : "",
-            rf.exports?.length ? `exports=[${rf.exports.join(", ")}]` : "",
-            rf.imports?.length ? `imports=[${rf.imports.join(", ")}]` : "",
-            rf.importedBy?.length ? `imported_by=[${rf.importedBy.join(", ")}]` : "",
-          ]
-            .filter(Boolean)
-            .join(" ");
-          editorDocs.push(
-            `[CODEGRAPH RELEVANT FILE] ${rf.path} (${rf.language ?? "text"}${meta ? `, ${meta}` : ""})\n${rf.snippet.slice(0, 2200)}`,
-          );
-        }
-      }
-      if (ed.fileRefs?.length) {
-        for (const ref of ed.fileRefs.slice(0, 5)) {
-          if (ref.snippet?.trim()) {
-            editorDocs.push(
-              `[EDITOR FILE REF] ${ref.path} (${ref.language ?? "text"})\n${ref.snippet.slice(0, 3500)}`,
-            );
-          }
-        }
-      }
-    }
-    const allDocs = editorDocs.length ? [...editorDocs, ...documents] : documents;
-    const hasExtraDocs = allDocs.length > 0;
+    const hasExtraDocs = documents.length > 0;
     const system = buildOriveloSystemPrompt({
       mode: input.kind,
       prompt: input.prompt,
@@ -579,25 +472,6 @@ export async function execute(
         browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
         supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
       },
-      editorContext: ed
-        ? {
-            codingWorkspace: ed.codingWorkspace,
-            projectId: ed.projectId,
-            projectName: ed.projectName,
-            activeFilePath: ed.activeFilePath,
-            openFilePaths: ed.openFilePaths,
-            selectedRange:
-              ed.selectedStartLine && ed.selectedEndLine
-                ? {
-                    startLine: ed.selectedStartLine,
-                    endLine: ed.selectedEndLine,
-                    language: ed.selectedLanguage,
-                  }
-                : undefined,
-            hasSelectedCode: Boolean(ed.selectedCode?.trim()),
-            fileRefPaths: ed.fileRefs?.map((r) => r.path),
-          }
-        : undefined,
       skillContext,
       structured: input.structured && last,
     });
@@ -615,8 +489,8 @@ export async function execute(
             task,
           });
     const messages = boundedFreeTurn
-      ? fitAgentContext(system, history, allDocs, userContent, verifiedResearch)
-      : [{ role: "system", content: system }, ...history, { role: "user", content: userContent(allDocs) }] as Turn[];
+      ? fitAgentContext(system, history, documents, userContent, verifiedResearch)
+      : [{ role: "system", content: system }, ...history, { role: "user", content: userContent(documents) }] as Turn[];
     for (let attempt = 0; ; attempt++) {
       try {
         result = await run(label, messages, last, i, proposal, verifiedResearch);

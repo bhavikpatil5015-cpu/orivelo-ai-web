@@ -18,7 +18,6 @@ export interface DiagnosticEvent {
     | "route"
     | "auth"
     | "research"
-    | "automations"
     | "db";
   event: string;
   requestId?: string;

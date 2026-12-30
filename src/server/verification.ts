@@ -24,8 +24,6 @@ export function verify(
   options?: {
     allowSearchMentions?: boolean;
     allowBrowserMentions?: boolean;
-    allowVerifiedEditorClaims?: boolean;
-    allowVerifiedTestClaims?: boolean;
   },
 ) {
   const reject = () =>
@@ -35,8 +33,8 @@ export function verify(
     );
   const forbidden = (s: string) =>
     unsupportedInfraOnly.test(s) ||
-    (!options?.allowVerifiedTestClaims && unsupportedTestRunOnly.test(s)) ||
-    (!options?.allowVerifiedEditorClaims && unsupportedFileEdits.test(s)) ||
+    unsupportedTestRunOnly.test(s) ||
+    unsupportedFileEdits.test(s) ||
     (!options?.allowBrowserMentions && unsupportedBrowser.test(s)) ||
     (!options?.allowSearchMentions && unsupportedWithSearch.test(s));
 

@@ -6,14 +6,10 @@
  */
 
 import { researchIntent } from "./router.ts";
-import { isAutomationPrompt } from "./automations.ts";
 
 export type InternalCapabilityId =
   | "research_engine"
   | "skills_engine"
-  | "automation_engine"
-  | "scheduling"
-  | "monitoring"
   | "github_ops"
   | "testing";
 
@@ -23,8 +19,7 @@ export type InternalSkillId =
   | "debugging"
   | "planning"
   | "writing"
-  | "code_review"
-  | "automation";
+  | "code_review";
 
 export interface InternalSkill {
   id: InternalSkillId;
@@ -43,7 +38,7 @@ export const INTERNAL_SKILLS: Readonly<Record<InternalSkillId, InternalSkill>> =
     id: "coding",
     label: "Coding",
     instruction:
-      "Provide clean, accurate, well-structured code explanations or examples as text only. Never claim code was executed.",
+      "Provide clean, accurate, well-structured code explanations or examples directly in chat as text only. Never claim code was executed or tested.",
   },
   debugging: {
     id: "debugging",
@@ -69,16 +64,10 @@ export const INTERNAL_SKILLS: Readonly<Record<InternalSkillId, InternalSkill>> =
     instruction:
       "Check correctness, security, edge cases, clarity, and maintainability.",
   },
-  automation: {
-    id: "automation",
-    label: "Automation",
-    instruction:
-      "Configure validated schedules, permissions, and honest runtime limits. Confirm ambiguous times or sensitive actions.",
-  },
 };
 
 export interface InternalRoutePlan {
-  kind: "simple" | "research" | "planning" | "analysis" | "writing" | "automation";
+  kind: "simple" | "research" | "planning" | "analysis" | "writing";
   capabilities: InternalCapabilityId[];
   skills: InternalSkill[];
   statuses: string[];
@@ -91,28 +80,6 @@ export function routeInternalCapabilities(
   const q = prompt.trim();
   if (!q) {
     return { kind: "simple", capabilities: [], skills: [], statuses: [] };
-  }
-
-  if (isAutomationPrompt(q)) {
-    const caps: InternalCapabilityId[] = ["automation_engine", "scheduling"];
-    if (/\b(?:website|site|api|uptime|endpoint|monitor|health)\b/i.test(q)) {
-      caps.push("monitoring");
-    }
-    if (/\b(?:github|pull\s+request|pr\b|repo(?:sitory)?)\b/i.test(q)) {
-      caps.push("github_ops");
-    }
-    if (/\b(?:test|regression|suite)\b/i.test(q)) {
-      caps.push("testing");
-    }
-    if (/\b(?:research|news|updates?|briefing)\b/i.test(q)) {
-      caps.push("research_engine");
-    }
-    return {
-      kind: "automation",
-      capabilities: caps,
-      skills: [INTERNAL_SKILLS.automation],
-      statuses: ["Preparing automation"],
-    };
   }
 
   if (researchIntent(q)) {

@@ -4,8 +4,6 @@ import Link from "next/link";
 import {
   MessageSquare,
   Bot,
-  Workflow,
-  Code2,
   Settings,
   User,
 } from "lucide-react";
@@ -16,20 +14,17 @@ import { BRAND } from "@/lib/brand";
 const primaryItems: [View, string, typeof MessageSquare][] = [
   ["assistant", BRAND.products.chat, MessageSquare],
   ["agent", BRAND.products.agent, Bot],
-  ["automations", "Automations", Workflow],
 ];
 
 export function NavRail({
   view,
   navigate,
-  onOpenEditor,
   onCloseMobile,
   avatarUrl = null,
   name = "Account",
 }: {
   view: View;
   navigate: (v: View, fresh?: boolean) => void;
-  onOpenEditor?: () => void;
   onCloseMobile?: () => void;
   avatarUrl?: string | null;
   name?: string;
@@ -66,19 +61,6 @@ export function NavRail({
             </button>
           );
         })}
-        {onOpenEditor && (
-          <button
-            type="button"
-            className={`rail-btn ${view === "editor" ? "active" : ""}`}
-            onClick={onOpenEditor}
-            title="AI Code Editor"
-            aria-label="AI Code Editor"
-            aria-current={view === "editor" ? "page" : undefined}
-          >
-            <Code2 size={17} strokeWidth={view === "editor" ? 2.1 : 1.75} />
-            <span className="rail-label">AI Code Editor</span>
-          </button>
-        )}
       </div>
 
       <div className="rail-bottom">

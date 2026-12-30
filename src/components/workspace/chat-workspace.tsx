@@ -5,8 +5,6 @@ import { formatWelcomeGreeting, hasCommittedReply, type Conversation, type Mode 
 import { MessageList } from "./messages";
 import { Composer } from "./composer";
 import type { Chat } from "./use-conversations";
-import type { EditorEvent } from "@/lib/editor/events";
-import type { EditorFileRef, EditorSelectionRef } from "@/lib/editor/types";
 
 type Props = {
   current?: Conversation;
@@ -14,13 +12,6 @@ type Props = {
   userId?: string;
   displayName?: string;
   onModeChange?: (mode: Mode) => void;
-  codingWorkspace?: boolean;
-  onOpenAutomations?: () => void;
-  editorFileRefs?: EditorFileRef[];
-  editorSelection?: EditorSelectionRef | null;
-  onRemoveEditorRef?: (path: string) => void;
-  onRemoveEditorSelection?: () => void;
-  onEditorEvent?: (event: EditorEvent) => void;
 };
 
 export function AssistantWorkspace(props: Props) {
@@ -69,13 +60,6 @@ function ChatWorkspace({
   userId,
   displayName,
   onModeChange,
-  codingWorkspace = false,
-  onOpenAutomations,
-  editorFileRefs,
-  editorSelection,
-  onRemoveEditorRef,
-  onRemoveEditorSelection,
-  onEditorEvent,
 }: { view: Mode } & Props) {
   const { busy, regenerate, flash } = chat;
   const composerInput = useRef<HTMLTextAreaElement>(null);
@@ -83,13 +67,7 @@ function ChatWorkspace({
   const isAgent = view === "agent";
   const isEmpty = !current?.messages.length && !busy && !chat.progress;
 
-  const suggestions = codingWorkspace
-    ? [
-        { label: "Review project", icon: Search, prompt: "Review the active project and identify issues. Do not modify files yet." },
-        { label: "Fix a bug", icon: ListChecks, prompt: "Help me diagnose a bug in the active project." },
-        { label: "Explain code", icon: BookOpen, prompt: "Explain the active project's architecture and important files." },
-      ]
-    : isAgent ? agentSuggestions : assistantSuggestions;
+  const suggestions = isAgent ? agentSuggestions : assistantSuggestions;
   const replyCommitted = Boolean(chat.progress?.promptId && hasCommittedReply(
     current?.messages ?? [], chat.progress.promptId, chat.progress.replacingId,
   ));
@@ -98,86 +76,18 @@ function ChatWorkspace({
     <div className="empty-chat welcome-intro">
       <WelcomeSymbol />
       <p className="welcome-greeting" dir="auto">{formatWelcomeGreeting(displayName, hour)}</p>
-      <h1>{codingWorkspace ? "What are we building?" : isAgent ? "What shall we investigate?" : "What will we explore today?"}</h1>
-      <p className="welcome-subtitle">{codingWorkspace ? "Ask the Agent to work with your active project." : isAgent ? "Research, compare and verify with Agent." : "Intelligence without boundaries."}</p>
+      <h1>{isAgent ? "What shall we investigate?" : "What will we explore today?"}</h1>
+      <p className="welcome-subtitle">{isAgent ? "Research, compare and verify with Agent." : "Intelligence without boundaries."}</p>
     </div>
   );
 
-  const activeRecoverable =
-    codingWorkspace && !busy
-      ? (chat.recoverableRuns.find((r) => r.conversationId === current?.id) ??
-        chat.recoverableRuns[0])
-      : undefined;
-
-  const recoveryBanner = activeRecoverable ? (
-    <div
-      className="ed-notice-bar"
-      role="status"
-      aria-label="Interrupted coding task recovery"
-      style={{
-        display: "flex",
-        flexWrap: "wrap",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 8,
-        marginBottom: 8,
-      }}
-    >
-      <span style={{ fontSize: 12 }}>
-        <strong>
-          {activeRecoverable.checkpoint.state.terminalStatus === "awaiting_approval"
-            ? "Awaiting approval"
-            : activeRecoverable.checkpoint.state.terminalStatus === "blocked"
-              ? "Blocked task"
-              : "Interrupted task"}
-        </strong>
-        {": "}
-        {activeRecoverable.checkpoint.completedStepIds.length} verified step
-        {activeRecoverable.checkpoint.completedStepIds.length === 1 ? "" : "s"} saved
-        {activeRecoverable.lockedByOtherTab ? " · active in another tab" : ""}
-      </span>
-      <span style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
-        <button
-          type="button"
-          className="btn btn-sm btn-accent"
-          disabled={Boolean(activeRecoverable.lockedByOtherTab)}
-          onClick={() => void chat.resumeRun(activeRecoverable.conversationId)}
-        >
-          Resume
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm btn-outline"
-          disabled={Boolean(activeRecoverable.lockedByOtherTab)}
-          onClick={() => void chat.retryRun(activeRecoverable.conversationId)}
-        >
-          Retry
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm btn-ghost"
-          onClick={() => void chat.cancelRecoverableRun(activeRecoverable.conversationId)}
-        >
-          Cancel
-        </button>
-      </span>
-    </div>
-  ) : null;
-
   const composer = (
-    <>
-      {recoveryBanner}
-      <Composer
-        view={view}
-        chat={chat}
-        onModeChange={codingWorkspace ? undefined : onModeChange}
-        inputRef={composerInput}
-        editorFileRefs={editorFileRefs}
-        editorSelection={editorSelection}
-        onRemoveEditorRef={onRemoveEditorRef}
-        onRemoveEditorSelection={onRemoveEditorSelection}
-      />
-    </>
+    <Composer
+      view={view}
+      chat={chat}
+      onModeChange={onModeChange}
+      inputRef={composerInput}
+    />
   );
 
   if (isEmpty) {
@@ -214,19 +124,17 @@ function ChatWorkspace({
     <div className="chat-shell">
       <div className="chat-feed">
         <MessageList
-            key={current?.id ?? "pending"}
-            messages={current?.messages ?? []}
-            busy={busy}
-            regenerate={regenerate}
-            flash={flash}
-            retry={chat.retry}
-            streaming={busy && !replyCommitted}
-            progress={replyCommitted ? undefined : chat.progress}
-            onStop={chat.stop}
-            userId={userId}
-            onOpenAutomations={onOpenAutomations}
-            onEditorEvent={onEditorEvent}
-          />
+          key={current?.id ?? "pending"}
+          messages={current?.messages ?? []}
+          busy={busy}
+          regenerate={regenerate}
+          flash={flash}
+          retry={chat.retry}
+          streaming={busy && !replyCommitted}
+          progress={replyCommitted ? undefined : chat.progress}
+          onStop={chat.stop}
+          userId={userId}
+        />
       </div>
 
       {composer}

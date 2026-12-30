@@ -5,7 +5,10 @@
   const ctx = cv.getContext('2d'); if (!ctx) return;
   const COLS = [['#c93a7c', '#ffc2de'], ['#d8466e', '#ffd0d9'], ['#7c4ad0', '#e0cbff'], ['#e2804a', '#ffdcb4'], ['#b0378f', '#ffb3e0']];
   const BLURS = [0, 1.5, 4, 8];
-  const lowPower = typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency <= 4;
+  const lowPower =
+    (typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency <= 4) ||
+    (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4) ||
+    Math.min(innerWidth, innerHeight) <= 767;
   // Pre-render each colour x blur once (per-frame canvas blur filters are expensive).
   const sprites = COLS.map(([a, b]) => BLURS.map(bl => {
     const s = 64, pad = 20, c = document.createElement('canvas'); c.width = c.height = s + pad * 2;
@@ -21,9 +24,9 @@
   }));
   let W = 0, H = 0, dpr = 1, P = [], mx = 0.5, my = 0.5, sx = 0, sy = 0, gust = 0, gustT = 0, alpha = 0, last = performance.now();
   const N = () => {
-    const area = Math.round(innerWidth * innerHeight / (lowPower ? 24000 : 19000));
-    const maxN = lowPower ? 48 : 74;
-    const minN = lowPower ? 22 : 28;
+    const area = Math.round(innerWidth * innerHeight / (lowPower ? 26000 : 19000));
+    const maxN = lowPower ? 36 : 74;
+    const minN = lowPower ? 16 : 28;
     return Math.min(maxN, Math.max(minN, area));
   };
   function make(p, top) {

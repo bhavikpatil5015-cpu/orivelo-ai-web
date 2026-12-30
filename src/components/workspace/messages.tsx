@@ -1,13 +1,10 @@
 import { memo, useRef, useEffect, useMemo, useState, createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { AutomationChatCard } from "./automations/automation-chat-card";
 import {
   BrowserActivityCard,
   BrowserLivePanel,
 } from "./browser/browser-activity-card";
-import { EditorEventCard } from "./editor/editor-event-card";
-import { parseEditorEvent, type EditorEvent } from "@/lib/editor/events";
 import {
   Paperclip,
   Copy,
@@ -63,7 +60,7 @@ function humanizeStage(stage?: string): string {
   if (/^context retrieved\b/i.test(raw)) return "Reviewing the conversation…";
   if (/^reading attachment/i.test(raw)) return "Reading attachments…";
   if (/^uploading\b/i.test(raw)) return raw;
-  if (/^(?:creating|editing|updating|reading|opening|saving|renaming|deleting|applying|preparing editor|reviewing|checking)\b/i.test(raw)) return raw;
+  if (/^(?:reviewing|checking)\b/i.test(raw)) return raw;
   if (/search|tavily|browse|research/i.test(raw)) return "Searching the web…";
   if (/plan/i.test(raw)) return "Preparing plan…";
   if (/analysis|analyz/i.test(raw)) return "Analyzing request…";
@@ -72,10 +69,8 @@ function humanizeStage(stage?: string): string {
   return raw;
 }
 
-const AutomationCardContext = createContext<{
+const BrowserCardContext = createContext<{
   userId?: string;
-  onOpenAutomations?: () => void;
-  onEditorEvent?: (event: EditorEvent) => void;
 }>({});
 
 const CodeBlock = memo(function CodeBlock({
@@ -85,7 +80,7 @@ const CodeBlock = memo(function CodeBlock({
   children?: React.ReactNode;
   streaming?: boolean;
 }) {
-  const autoCtx = useContext(AutomationCardContext);
+  const browserCtx = useContext(BrowserCardContext);
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -124,13 +119,7 @@ const CodeBlock = memo(function CodeBlock({
 
   const limit = streaming ? STREAM_HIGHLIGHT_LIMIT : STATIC_HIGHLIGHT_LIMIT;
   const highlighted = useMemo(() => {
-    if (
-      language === "orivelo-automation" ||
-      language === "orivelo-browser" ||
-      language === "orivelo-editor" ||
-      !rawCode ||
-      rawCode.length > limit
-    ) {
+    if (language === "orivelo-browser" || !rawCode || rawCode.length > limit) {
       return null;
     }
     return tokenizeCode(rawCode);
@@ -149,45 +138,9 @@ const CodeBlock = memo(function CodeBlock({
     }
   }
 
-  if (language === "orivelo-automation" && rawCode.trim()) {
-    return (
-      <AutomationChatCard
-        rawJson={rawCode.trim()}
-        userId={autoCtx.userId}
-        onOpenAutomations={autoCtx.onOpenAutomations}
-      />
-    );
-  }
-
   if (language === "orivelo-browser" && rawCode.trim()) {
     return (
-      <BrowserActivityCard rawJson={rawCode.trim()} userId={autoCtx.userId} />
-    );
-  }
-
-  if (language === "orivelo-editor") {
-    if (!rawCode.trim()) {
-      return streaming ? (
-        <div className="ed-event-card ed-event-card-pending" role="status">
-          <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
-          <span>Preparing editor action…</span>
-        </div>
-      ) : null;
-    }
-    const parsedCheck = parseEditorEvent(rawCode.trim());
-    if (!parsedCheck) {
-      return streaming ? (
-        <div className="ed-event-card ed-event-card-pending" role="status">
-          <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
-          <span>Preparing editor action…</span>
-        </div>
-      ) : null;
-    }
-    return (
-      <EditorEventCard
-        rawJson={rawCode.trim()}
-        onAction={autoCtx.onEditorEvent}
-      />
+      <BrowserActivityCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
   }
 
@@ -651,8 +604,6 @@ export const MessageList = memo(function MessageList({
   streaming,
   progress,
   userId,
-  onOpenAutomations,
-  onEditorEvent,
   ...actions
 }: Actions & {
   messages: Message[];
@@ -660,13 +611,8 @@ export const MessageList = memo(function MessageList({
   progress?: Progress;
   onStop?: () => void;
   userId?: string;
-  onOpenAutomations?: () => void;
-  onEditorEvent?: (event: EditorEvent) => void;
 }) {
-  const autoCtxValue = useMemo(
-    () => ({ userId, onOpenAutomations, onEditorEvent }),
-    [userId, onOpenAutomations, onEditorEvent],
-  );
+  const browserCtxValue = useMemo(() => ({ userId }), [userId]);
   const containerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
@@ -801,7 +747,7 @@ export const MessageList = memo(function MessageList({
   const deferThreshold = Math.max(0, messages.length - 6);
 
   return (
-    <AutomationCardContext.Provider value={autoCtxValue}>
+    <BrowserCardContext.Provider value={browserCtxValue}>
       <div ref={containerRef} className="message-stream">
         {messages.map((m, idx) => (
           <MessageRenderer
@@ -848,6 +794,6 @@ export const MessageList = memo(function MessageList({
           run?.();
         }}
       />
-    </AutomationCardContext.Provider>
+    </BrowserCardContext.Provider>
   );
 });

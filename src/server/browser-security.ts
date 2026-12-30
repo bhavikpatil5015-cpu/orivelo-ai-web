@@ -2,13 +2,13 @@
  * Orivelo AI — Browser Security & SSRF Protection Layer
  *
  * Reuses the audited SSRF validator and prompt-injection fencing from
- * `src/server/automations/security.ts` so there is one source of truth.
+ * `src/server/ssrf.ts` so there is one source of truth.
  */
 
 import {
   fenceUntrustedText,
   validateMonitorUrl,
-} from "./automations/security.ts";
+} from "./ssrf.ts";
 import { redactSensitiveText } from "./diagnostics.ts";
 import type { BrowserObservation } from "../lib/browser.ts";
 

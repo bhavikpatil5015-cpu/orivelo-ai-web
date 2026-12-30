@@ -36,27 +36,11 @@ import {
 } from "@/server/route-engine";
 import { isFreeOnlyMode } from "@/server/providers";
 import {
-  evaluateAutomationSuggestion,
-  formatScheduleLabel,
-  isAutomationCreationPrompt,
-  isAutomationPrompt,
-  parseAutomationManagementCommand,
-  parseAutomationPrompt,
-} from "@/lib/automations";
-import {
-  createAutomation,
-  handleAutomationChatCommand,
-} from "@/server/automations/orchestrator";
-import {
   checkAccountWideWorkersAiQuota,
   isWorkersAiAvailable,
   recordUsageRecord,
 } from "@/server/workers-ai";
 import { type VerifiedToolStatus } from "@/lib/system-context";
-import {
-  verifyClaimedEditorMutations,
-  verifyClaimedTestRuns,
-} from "@/server/editor";
 
 export const POST = route(async (req) => {
   const { id, client } = await identity(req);
@@ -81,31 +65,15 @@ export const POST = route(async (req) => {
       code: "invalid_prompt",
     });
   }
-  const autoCommand =
-    !input.structured && input.files.length === 0
-      ? parseAutomationManagementCommand(input.prompt)
-      : null;
-  const wantsAutomationCreate =
-    !autoCommand && isAutomationCreationPrompt(input.prompt);
-  const wantsAutomation =
-    Boolean(autoCommand) ||
-    wantsAutomationCreate ||
-    isAutomationPrompt(input.prompt);
-  const isFastAutomationPath =
-    wantsAutomation && !input.structured && input.files.length === 0;
   const freeOnly = isFreeOnlyMode();
   // Overlap independent pre-inference checks (indexed single-conversation fetch,
-  // distributed burst rate limit, and only for AI turns: catalog/binding/quota)
-  // instead of deserializing all 500 conversations or running AI checks on
-  // deterministic automation commands.
+  // distributed burst rate limit, catalog/binding/quota) instead of serializing them.
   const [loadedRun, activeCatalog, workersAiReady, rl] = await Promise.all([
     readConversationForRun(client, id, input.conversation),
-    isFastAutomationPath
-      ? Promise.resolve(null)
-      : getActiveModelCatalog(freeOnly, req.signal),
-    isFastAutomationPath ? Promise.resolve(false) : isWorkersAiAvailable(),
+    getActiveModelCatalog(freeOnly, req.signal),
+    isWorkersAiAvailable(),
     checkDistributedRateLimit("run", id, 20, 60),
-    freeOnly && !isFastAutomationPath
+    freeOnly
       ? checkAccountWideWorkersAiQuota(Date.now(), freeOnly).catch(() => null)
       : Promise.resolve(null),
   ]);
@@ -139,13 +107,7 @@ export const POST = route(async (req) => {
     // Byte-aware history budget inside the free Workers AI input window
     // (24K est tokens = ~72 KB JSON). Gives English chats up to 48K chars
     // while preventing Indic/CJK/Arabic (3 bytes/char) from hitting HTTP 413.
-    const edCtx = input.clientContext?.editorContext;
-    const editorBytesReserve =
-      (edCtx ? new TextEncoder().encode(JSON.stringify(edCtx)).length : 0) +
-      (input.toolContinuation
-        ? new TextEncoder().encode(JSON.stringify(input.toolContinuation)).length
-        : 0);
-    const attachmentBytesReserve = (input.files.length ? 30_000 : 0) + editorBytesReserve;
+    const attachmentBytesReserve = input.files.length ? 30_000 : 0;
     const availableHistoryBytes = Math.max(
       0,
       68_000 - promptBytes - 6_000 - attachmentBytesReserve,
@@ -168,12 +130,10 @@ export const POST = route(async (req) => {
   let historyChars = 0;
   for (const turn of history) historyChars += turn.content.length + 24;
   const catalogModels = activeCatalog?.models ?? [];
-  const edCtxForRoute = input.clientContext?.editorContext;
   const routePlanInitial = await planServerRoute(
     {
       prompt: input.prompt,
       hasFiles: input.files.length > 0,
-      hasActiveProject: Boolean(edCtxForRoute?.projectId || edCtxForRoute?.codingWorkspace),
       conversationMode: input.kind,
       conversationTurns: history.length,
       estimatedHistoryTokens: Math.ceil(historyChars / 3.5),
@@ -194,11 +154,9 @@ export const POST = route(async (req) => {
     preferredLanguage: runPrefs.language,
     userId: id,
   });
-  if (!wantsAutomation) {
-    checkResearchAccess(pipeline.web);
-  }
+  checkResearchAccess(pipeline.web);
 
-  if (!wantsAutomation && !pipeline.web && !workersAiReady) {
+  if (!pipeline.web && !workersAiReady) {
     throw new Problem(503, "Workers AI binding (AI) unavailable.", {
       code: "unconfigured",
     });
@@ -206,124 +164,6 @@ export const POST = route(async (req) => {
 
   const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
   const key = input.request;
-
-  // Fast deterministic chat-to-automation path: zero unnecessary AI invocation.
-  if (isFastAutomationPath) {
-    let cardPayload: Record<string, unknown>;
-    let introLine = "";
-    if (autoCommand) {
-      try {
-        const res = await handleAutomationChatCommand(
-          id,
-          autoCommand,
-          AbortSignal.any([req.signal, AbortSignal.timeout(45_000)]),
-        );
-        introLine = res.introLine;
-        cardPayload = res.cardPayload;
-      } catch (err) {
-        const msg = err instanceof Problem ? err.message : "Could not update automation right now.";
-        cardPayload = {
-          state: "error",
-          name: autoCommand.type === "list" ? "Automations" : autoCommand.query,
-          error: msg,
-        };
-        introLine = `Could not complete automation request: ${msg}`;
-      }
-    } else {
-      const parsed = parseAutomationPrompt(
-        input.prompt,
-        input.clientContext?.timezone ?? "UTC",
-      );
-      const scheduleLabel = formatScheduleLabel(
-        parsed.draft.triggerType,
-        parsed.draft.scheduleConfig,
-        parsed.draft.timezone,
-      );
-      if (!parsed.needsConfirmation && parsed.confidence === "high") {
-        try {
-          const created = await createAutomation(id, {
-            ...parsed.draft,
-            conversationId: input.conversation,
-            status: "active",
-          });
-          cardPayload = {
-            state: "created",
-            id: created.automation.id,
-            name: created.automation.name,
-            templateId: created.automation.template_id,
-            status: created.automation.status,
-            triggerType: created.automation.trigger_type,
-            scheduleLabel,
-            timezone: created.automation.timezone,
-            nextRunAt: created.automation.next_run_at,
-            targetUrl: created.automation.event_conditions?.url ?? created.automation.target_ref?.url ?? null,
-            requiresAi: Boolean(created.automation.permissions?.allowAiInference),
-            draft: null,
-          };
-          introLine = `Created and activated **${created.automation.name}** (${scheduleLabel}).`;
-        } catch (err) {
-          const msg = err instanceof Problem ? err.message : "Could not save automation right now.";
-          cardPayload = {
-            state: "error",
-            name: parsed.draft.name,
-            scheduleLabel,
-            error: msg,
-            draft: parsed.draft,
-          };
-          introLine = `Could not activate automation: ${msg}`;
-        }
-      } else {
-        cardPayload = {
-          state: "awaiting_confirmation",
-          name: parsed.draft.name,
-          templateId: parsed.draft.templateId ?? null,
-          status: "paused",
-          triggerType: parsed.draft.triggerType,
-          scheduleLabel,
-          timezone: parsed.draft.timezone,
-          ambiguousFields: parsed.ambiguousFields,
-          sensitivePermissions: parsed.sensitivePermissions,
-          requiresAi: Boolean(parsed.draft.permissions?.allowAiInference),
-          draft: parsed.draft,
-        };
-        const needsMeridiem = parsed.ambiguousFields.includes("schedule.meridiem");
-        const needsTask = parsed.ambiguousFields.includes("task");
-        const needsUrl = parsed.ambiguousFields.includes("eventConditions.url");
-        if (needsMeridiem || needsTask || needsUrl) {
-          const missing: string[] = [];
-          if (needsMeridiem) missing.push("whether this is AM or PM");
-          if (needsTask) missing.push("what task or reminder you want to set");
-          if (needsUrl) missing.push("which website URL to monitor");
-          introLine = `Please clarify ${missing.join(" and ")} before activating **${parsed.draft.name}** (${scheduleLabel}).`;
-        } else {
-          introLine = `Review and confirm this automation before activation: **${parsed.draft.name}**.`;
-        }
-      }
-    }
-
-    const markdown = `${introLine}\n\n\`\`\`orivelo-automation\n${JSON.stringify(cardPayload)}\n\`\`\``;
-    const autoStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const enc = new TextEncoder();
-        const emit = (payload: object) =>
-          controller.enqueue(
-            enc.encode("data: " + JSON.stringify({ sessionId: key, timestamp: Date.now(), ...payload }) + "\n\n"),
-          );
-        emit({ seq: 1, event: "task_started", stage: "Configuring automation", capabilities: pipeline.internalPlan.capabilities });
-        emit({ seq: 2, delta: markdown });
-        emit({ seq: 3, event: "task_completed", done: true });
-        controller.close();
-      },
-    });
-    return new Response(autoStream, {
-      headers: {
-        ...privateHeaders,
-        "Cache-Control": "private, no-store, no-transform",
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "X-Accel-Buffering": "no",
-      },
-    });
-  }
 
   await reserve(id, key, input.kind);
 
@@ -555,34 +395,16 @@ export const POST = route(async (req) => {
                 estimatedOutputTokens: answer.estimatedOutput ?? null,
               });
               signal.throwIfAborted();
-              // Zero-trust: NEVER trust client-reported ok=true to bypass verification.
-              // Confirm claimed cloud mutations directly against PostgreSQL via RLS.
-              const allowVerifiedEditorClaims = await verifyClaimedEditorMutations(
-                client,
-                id,
-                input.toolContinuation,
-                edCtxForRoute?.projectId,
-              );
-              const allowVerifiedTestClaims = await verifyClaimedTestRuns(
-                client,
-                id,
-                input.toolContinuation,
-                edCtxForRoute?.projectId,
-              );
               let validated: string;
               try {
                 validated = verify(
                   answer.text,
                   input.structured && last,
                   last ? proposal : undefined,
-                  verifiedResearch || allowVerifiedEditorClaims || allowVerifiedTestClaims
+                  verifiedResearch
                     ? {
-                        allowSearchMentions: Boolean(verifiedResearch),
-                        allowBrowserMentions: Boolean(
-                          verifiedResearch && pipeline.useAutonomousBrowserFlow,
-                        ),
-                        allowVerifiedEditorClaims,
-                        allowVerifiedTestClaims,
+                        allowSearchMentions: true,
+                        allowBrowserMentions: pipeline.useAutonomousBrowserFlow,
                       }
                     : undefined,
                 );
@@ -620,34 +442,6 @@ export const POST = route(async (req) => {
           );
           signal.throwIfAborted();
           if (result) send({ delta: result });
-          // Non-intrusive post-answer suggestion: only after primary answer completes,
-          // at most one compact draft card, never activates without user consent.
-          if (
-            !input.structured &&
-            input.files.length === 0 &&
-            !input.toolContinuation &&
-            !input.clientContext?.editorContext?.codingWorkspace
-          ) {
-            const suggestion = evaluateAutomationSuggestion(input.prompt, {
-              timezone: input.clientContext?.timezone ?? "UTC",
-              disabled: Boolean(input.clientContext?.disableAutomationSuggestions),
-            });
-            if (suggestion) {
-              const sugPayload = {
-                state: "suggestion",
-                name: suggestion.title,
-                reason: suggestion.reason,
-                fingerprint: suggestion.fingerprint,
-                templateId: suggestion.templateId,
-                scheduleLabel: suggestion.scheduleLabel,
-                requiresAi: Boolean(suggestion.draft.permissions?.allowAiInference),
-                draft: suggestion.draft,
-              };
-              send({
-                delta: `\n\n\`\`\`orivelo-automation\n${JSON.stringify(sugPayload)}\n\`\`\``,
-              });
-            }
-          }
           await finish(id, key, "done");
           logDiagnosticEvent("info", {
             scope: "run",

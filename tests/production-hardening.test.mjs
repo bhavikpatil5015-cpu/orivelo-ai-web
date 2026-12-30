@@ -15,7 +15,7 @@ import { verify } from "../src/server/verification.ts";
 import {
   safeMonitorFetch,
   timingSafeEqualSecret,
-} from "../src/server/automations/security.ts";
+} from "../src/server/ssrf.ts";
 import { researchIntent } from "../src/lib/router.ts";
 import {
   buildOriveloSystemPrompt,

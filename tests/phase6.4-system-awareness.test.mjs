@@ -53,7 +53,7 @@ test("buildOriveloSystemPrompt reflects honest Assistant + Agent online platform
   assert.match(prompt, /Asia\/Kolkata/);
   assert.match(prompt, /Respond naturally in the user's language, script and conversational style/);
   assert.match(prompt, /web_search=unavailable/);
-  assert.match(prompt, /no IDE, terminal, sandbox, shell, or code execution/i);
+  assert.match(prompt, /No IDE, code editor, terminal, sandbox, shell, automations, or code execution/i);
   assert.doesNotMatch(prompt, /Orivelo Linux Engine|QuickJS|CodeGraph|daytona|E2B/i);
 });
 

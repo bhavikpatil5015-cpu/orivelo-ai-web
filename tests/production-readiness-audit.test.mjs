@@ -49,41 +49,8 @@ test("Production readiness audit: Blood WASM executes live with zero fallbacks a
   const after = getBloodRuntimeStatus();
   assert.ok(after.calls >= 6, `Expected live Blood WASM calls >= 6, got ${after.calls}`);
   assert.equal(after.fallbacks, 0, "Expected zero fallbacks during healthy WASM execution");
-});
 
-test("Production readiness audit: disconnected hooks are wired (auto-recovery, per-step checkpoints, real test runner)", () => {
-  const layoutSrc = fs.readFileSync(path.join(ROOT, "src/components/workspace/layout.tsx"), "utf8");
-  assert.ok(
-    layoutSrc.includes("editor.recoverInterruptedTasksForProject") &&
-      layoutSrc.includes("recoverInterruptedTasksForProject(pid)"),
-    "layout.tsx must automatically invoke recoverInterruptedTasksForProject on project open/refresh",
-  );
-
-  const storeSrc = fs.readFileSync(
-    path.join(ROOT, "src/components/workspace/editor/use-editor-store.ts"),
-    "utf8",
-  );
-  assert.ok(
-    storeSrc.includes("stepIndex: i + 1"),
-    "use-editor-store.ts must persist incremental per-step checkpoints inside applyMultiFileProposal",
-  );
-  assert.ok(
-    storeSrc.includes("createBrowserIsolatedExecutor"),
-    "use-editor-store.ts must execute real JS regression tests in the isolated browser sandbox",
-  );
-  assert.ok(
-    storeSrc.includes("Static Blood checks (no compiler)"),
-    "use-editor-store.ts must distinguish static Blood checks from compiler-executed tests",
-  );
-
-  const runnerSrc = fs.readFileSync(
-    path.join(ROOT, "src/lib/editor/browser-test-runner.ts"),
-    "utf8",
-  );
-  assert.ok(runnerSrc.includes('sandbox", "allow-scripts"'));
-  assert.ok(runnerSrc.includes("buildRunnerDocument"));
   // Ensure Blood WASM binary is never imported directly into client components
-  assert.equal(storeSrc.includes("orivelo-core.wasm"), false);
-  assert.equal(runnerSrc.includes("orivelo-core.wasm"), false);
+  const layoutSrc = fs.readFileSync(path.join(ROOT, "src/components/workspace/layout.tsx"), "utf8");
   assert.equal(layoutSrc.includes("orivelo-core.wasm"), false);
 });

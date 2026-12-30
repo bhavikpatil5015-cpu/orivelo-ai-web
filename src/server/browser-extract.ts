@@ -12,7 +12,7 @@ import {
   sanitizeUrlCandidate,
   type PageErrorDetection,
 } from "../lib/browser.ts";
-import { safeMonitorFetch } from "./automations/security.ts";
+import { safeMonitorFetch } from "./ssrf.ts";
 import { stripPromptNoise, validateBrowserUrl } from "./browser-security.ts";
 import { Problem } from "./security.ts";
 

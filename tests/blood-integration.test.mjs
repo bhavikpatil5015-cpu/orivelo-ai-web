@@ -34,18 +34,13 @@ import {
   tokenStatsBytesFallback,
 } from "../src/lib/blood/index.ts";
 import { tokenizeCode } from "../src/lib/code-highlight.ts";
-import { ProjectCodeGraph } from "../src/lib/editor/codegraph.ts";
-import { detectLanguageFromPath, languageDisplayLabel } from "../src/lib/editor/paths.ts";
 import { buildOriveloSystemPrompt } from "../src/lib/system-context.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const WASM_PATH = path.join(ROOT, "src", "lib", "blood", "orivelo-core.wasm");
 const META_PATH = path.join(ROOT, "src", "lib", "blood", "orivelo-core.meta.json");
 
-test("Blood language detection, display label, and code tokenizer", () => {
-  assert.equal(detectLanguageFromPath("src/core.blood"), "blood");
-  assert.equal(detectLanguageFromPath("package.blood"), "blood");
-  assert.equal(languageDisplayLabel("blood"), "Blood");
+test("Blood code tokenizer highlights Blood keywords", () => {
   const tokens = tokenizeCode("namespace demo;\npub fn add(a: u32) -> u32 { a + 1 }");
   const kwTexts = tokens.filter((t) => t.kind === "kw").map((t) => t.text);
   assert.ok(kwTexts.includes("namespace"));
@@ -58,14 +53,6 @@ test("Blood knowledge injection is selective (zero bloat for non-Blood chats)", 
   assert.equal(isBloodPrompt("Explain React hooks"), false);
   assert.equal(isBloodPrompt("Write a Blood fn to parse JSON"), true);
   assert.equal(isBloodPrompt("Fix my .blood compiler error"), true);
-  assert.equal(
-    isBloodPrompt("Help me fix this", { activeFilePath: "blood/app/main.blood" }),
-    true,
-  );
-  assert.equal(
-    isBloodPrompt("Explain this", { selectedLanguage: "blood" }),
-    true,
-  );
 
   const nonBloodSys = buildOriveloSystemPrompt({
     mode: "assistant",
@@ -215,37 +202,4 @@ test("Blood WASM runtime parity, integrity check, rollback & TS fallback", () =>
     else process.env.ORIVELO_BLOOD_WASM = prevFlag;
     resetBloodRuntime();
   }
-});
-
-test("CodeGraph indexes .blood files, surfaces Blood diagnostics, and detects cycles", async () => {
-  const graph = new ProjectCodeGraph();
-  const make = (p, content, language) => ({
-    id: `id:${p}`,
-    projectId: "blood-proj",
-    path: p,
-    kind: "file",
-    language,
-    content,
-    byteSize: content.length,
-    contentHash: "h",
-    revision: 1,
-    updatedAt: "2026-12-29T00:00:00Z",
-    loaded: true,
-  });
-  await graph.indexProject("blood-proj", [
-    make(
-      "core.blood",
-      "namespace core;\npub const ABI: u32 = 1\npub fn compute(x: u32) -> u32 {\n  let mut y = x\n  y\n}\n",
-      "blood",
-    ),
-    make("src/a.ts", 'import { b } from "./b";\nexport const a = b;', "typescript"),
-    make("src/b.ts", 'import { a } from "./a";\nexport const b = a;', "typescript"),
-  ]);
-
-  const syms = await graph.findSymbols("blood-proj", "compute");
-  assert.ok(syms.some((s) => s.path === "core.blood" && s.name === "compute"));
-
-  const diags = graph.analyzeDiagnostics("blood-proj");
-  assert.ok(diags.some((d) => d.kind === "blood_diagnostic" && d.message.includes("old_syntax_let_mut")));
-  assert.ok(diags.some((d) => d.kind === "circular_dependency"));
 });

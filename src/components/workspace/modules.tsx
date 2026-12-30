@@ -1,6 +1,5 @@
 import { Account, Settings } from "./account";
 import { ProfileSection } from "./settings/profile-section";
-import { AutomationsDashboard } from "./automations/automations-dashboard";
 import type { OriveloState, Update, View } from "@/lib/workspace";
 
 export function Modules({
@@ -34,10 +33,6 @@ export function Modules({
   syncError?: string;
   onRetrySync?: () => void;
 }) {
-  if (view === "automations") {
-    return <AutomationsDashboard userId={user} />;
-  }
-
   if (view === "settings") {
     return (
       <div className="module-page">

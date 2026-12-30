@@ -67,8 +67,10 @@ test("landing links, motion sync, botanical frames, mobile, keyboard and reduced
   assert.match(ui, /orivelo-scene-resume/);
   assert.match(ui, /orivelo-scene-pointer/);
   assert.match(ui, /orivelo-scene-gust/);
-  assert.match(ui, /AI Code Editor/);
-  assert.match(ui, /Agent & Debugging/);
+  assert.match(ui, /Assistant/);
+  assert.match(ui, /Agent Mode/);
+  assert.match(ui, /Coding Intelligence/);
+  assert.doesNotMatch(ui, /AI Code Editor|Manage Automations/);
   assert.match(ui, /MagneticButton/);
   assert.doesNotMatch(ui, /aria-pressed/);
   assert.doesNotMatch(ui, /fake metrics|demo preview|winery|Lilac Arbor|fh-orbit/i);

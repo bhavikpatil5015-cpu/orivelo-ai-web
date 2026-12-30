@@ -1,9 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react";
-import { ArrowUp, Code2, FileCode2, Paperclip, Plus, Square, X } from "lucide-react";
+import { ArrowUp, Paperclip, Plus, Square, X } from "lucide-react";
 import type { Chat } from "./use-conversations";
 import { MAX_PROMPT_CHARS, type Mode } from "@/lib/workspace";
-import { baseName } from "@/lib/editor/paths";
-import type { EditorFileRef, EditorSelectionRef } from "@/lib/editor/types";
 import { ModelPickerButton } from "./model-picker";
 
 const MAX_FILES = 3;
@@ -51,19 +49,11 @@ export function Composer({
   view,
   onModeChange,
   inputRef,
-  editorFileRefs,
-  editorSelection,
-  onRemoveEditorRef,
-  onRemoveEditorSelection,
 }: {
   chat: Chat;
   view: Mode;
   onModeChange?: (mode: Mode) => void;
   inputRef?: RefObject<HTMLTextAreaElement | null>;
-  editorFileRefs?: EditorFileRef[];
-  editorSelection?: EditorSelectionRef | null;
-  onRemoveEditorRef?: (path: string) => void;
-  onRemoveEditorSelection?: () => void;
 }) {
   const {
     draft: { text: draft, files },
@@ -117,49 +107,9 @@ export function Composer({
   const nearLimit = draft.length >= MAX_PROMPT_CHARS - 8000;
   const canSend = Boolean(draft.trim()) && !busy;
 
-  const hasEditorChips = Boolean(editorSelection || (editorFileRefs && editorFileRefs.length > 0));
-
   return (
     <div className="composer">
       <div className="composer-box cmp-unified">
-        {hasEditorChips && (
-          <div className="cmp-editor-chips" aria-label="Attached editor context">
-            {editorSelection && (
-              <span className="cmp-ed-chip" title={`Selected code from ${editorSelection.filePath}`}>
-                <Code2 size={11} aria-hidden="true" />
-                <span className="cmp-ed-chip-label">
-                  {baseName(editorSelection.filePath)}:{editorSelection.startLine}-{editorSelection.endLine}
-                </span>
-                {onRemoveEditorSelection && (
-                  <button
-                    type="button"
-                    className="iconbtn cmp-ed-chip-remove"
-                    aria-label="Remove selected code"
-                    onClick={onRemoveEditorSelection}
-                  >
-                    <X size={10} />
-                  </button>
-                )}
-              </span>
-            )}
-            {editorFileRefs?.map((ref) => (
-              <span className="cmp-ed-chip" key={ref.filePath} title={ref.filePath}>
-                <FileCode2 size={11} aria-hidden="true" />
-                <span className="cmp-ed-chip-label">@{baseName(ref.filePath)}</span>
-                {onRemoveEditorRef && (
-                  <button
-                    type="button"
-                    className="iconbtn cmp-ed-chip-remove"
-                    aria-label={`Remove ${ref.filePath}`}
-                    onClick={() => onRemoveEditorRef(ref.filePath)}
-                  >
-                    <X size={10} />
-                  </button>
-                )}
-              </span>
-            ))}
-          </div>
-        )}
         <Attachments files={files} setFiles={setFiles} />
         <textarea
           ref={textareaRef}

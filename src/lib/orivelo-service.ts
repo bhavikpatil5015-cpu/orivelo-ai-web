@@ -64,17 +64,6 @@ export async function generateText(
       return "UTC";
     }
   })();
-  const disableSuggestions = (() => {
-    try {
-      return (
-        typeof localStorage !== "undefined" &&
-        localStorage.getItem(`orivelo:auto-suggestions-disabled:${user}`) === "1"
-      );
-    } catch {
-      return false;
-    }
-  })();
-
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     // Use a fresh request UUID on retry attempts so `forge_reserve` never rejects
@@ -96,7 +85,6 @@ export async function generateText(
           request: requestId,
           clientContext: {
             timezone: browserTimezone,
-            disableAutomationSuggestions: disableSuggestions,
             ...input.clientContext,
           },
         }),

@@ -8,9 +8,9 @@ import { ribbonPose } from "./ribbon-layout";
 const PANELS = [
   { title: "Assistant", category: "Think", tone: "amber", detail: "Chat, write and reason in your language." },
   { title: "Agent", category: "Plan", tone: "blue", detail: "Work through complex tasks, step by step." },
-  { title: "Code Editor", category: "Build", tone: "green", detail: "Explore projects and review coordinated code changes." },
+  { title: "Coding Help", category: "Build", tone: "green", detail: "Generate, review, and debug code right in chat." },
   { title: "Web Research", category: "Discover", tone: "violet", detail: "Research with sources and citations." },
-  { title: "Automations", category: "Connect", tone: "orange", detail: "Organize recurring tasks and workflows." },
+  { title: "Memory", category: "Sync", tone: "orange", detail: "Searchable conversations synchronized securely." },
   { title: "Your Workspace", category: "Focus", tone: "silver", detail: "Keep conversations, files and settings together." },
 ] as const;
 

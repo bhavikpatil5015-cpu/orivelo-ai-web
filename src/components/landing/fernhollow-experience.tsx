@@ -15,69 +15,132 @@ interface ChapterItem {
   routeLabel: string;
   href: string;
   archVariant: string;
+  artKey: string;
+  artAlt: string;
+  artCaption: string;
 }
 
 const PILLARS = [
-  { label: "AI Code Editor", detail: "Multi-file editing · CodeGraph · Diff review", href: "#code" },
-  { label: "Debugging & Planning", detail: "Root-cause tracing · Stepwise patches", href: "#agent" },
-  { label: "Backend Engineering", detail: "APIs · SQL schemas · Secure workflows", href: "#assistant" },
+  { label: "Assistant", detail: "Fast reasoning · Streaming Markdown · Multilingual", href: "#assistant" },
+  { label: "Agent Mode", detail: "Sequential planning · Deep research · Verification", href: "#agent" },
+  { label: "Web Research", detail: "Cited sources · Live page inspection · Grounded answers", href: "#research" },
+] as const;
+
+const HERO_INDEX = [
+  { label: "Assistant", href: "#assistant" },
+  { label: "Agent", href: "#agent" },
+  { label: "Reasoning", href: "#reasoning" },
+  { label: "Coding Help", href: "#coding" },
+  { label: "Research", href: "#research" },
+  { label: "Memory", href: "#memory" },
+  { label: "Security", href: "#security" },
 ] as const;
 
 const CHAPTERS: readonly ChapterItem[] = [
   {
-    id: "code",
+    id: "assistant",
     index: "01",
-    kicker: "AI Code Editor",
-    title: "Build across the whole codebase.",
-    copy: "Open multi-file projects, index dependencies with CodeGraph, review atomic diffs, and edit code beside your conversation with checkpoint recovery.",
-    capabilities: ["CodeMirror 6", "Incremental CodeGraph", "Atomic Diff Review", "Checkpoints"],
-    routeLabel: "Open Code Editor",
+    kicker: "Assistant",
+    title: "Think clearly through every decision.",
+    copy: "Fast, streaming conversational AI for writing, analysis, problem-solving, and everyday assistance in the language that feels most natural.",
+    capabilities: ["Streaming Markdown", "Thread Context", "Multilingual Support", "File Analysis"],
+    routeLabel: "Start a Conversation",
     href: "/workspace",
     archVariant: "fh-arch-0",
+    artKey: "assistant",
+    artAlt:
+      "Two organic hand-blown smoked-lavender and warm-alabaster glass vessels floating in equilibrium joined by a luminous meniscus",
+    artCaption: "Calm, context-aware dialogue",
   },
   {
     id: "agent",
     index: "02",
-    kicker: "Agent & Debugging",
-    title: "Trace deeper. Ship with control.",
-    copy: "Give Orivelo a concrete engineering goal. It decomposes work into ordered steps, diagnoses root causes across files, and waits for your approval before applying changes.",
-    capabilities: ["Sequential Planning", "Root-Cause Debugging", "Approval Gates", "Verified Steps"],
+    kicker: "Agent",
+    title: "Turn intent into ordered reasoning.",
+    copy: "Give Orivelo a complex goal. Agent mode decomposes work into transparent sequential steps, verifies key details, and delivers a structured report right in chat.",
+    capabilities: ["Sequential Planning", "Web Research", "Structured Reports", "Honest Limits"],
     routeLabel: "Launch Agent",
     href: "/workspace",
     archVariant: "fh-arch-1",
+    artKey: "agent",
+    artAlt:
+      "Ascending spiral of translucent amethyst quartz planes suspended along brushed champagne guide filaments through twilight mist",
+    artCaption: "Stepwise planning with full transparency",
   },
   {
-    id: "assistant",
+    id: "reasoning",
     index: "03",
-    kicker: "Assistant",
-    title: "Think clearly through every system.",
-    copy: "Design backend APIs, refine SQL schemas, reason through edge cases, and collaborate in the language that feels most natural with live streaming responses.",
-    capabilities: ["Backend Architecture", "Streaming Markdown", "Multilingual Support", "Thread Context"],
-    routeLabel: "Start a Conversation",
+    kicker: "Advanced Reasoning",
+    title: "Trace deeper. Verify every assumption.",
+    copy: "Break down multi-part questions, compare trade-offs with evidence, spot logical gaps, and receive concise, grounded answers with zero robotic filler.",
+    capabilities: ["Root-Cause Analysis", "Evidence Synthesis", "Structured Checks", "Clear Trade-offs"],
+    routeLabel: "Explore Workspace",
     href: "/workspace",
     archVariant: "fh-arch-2",
+    artKey: "debugging",
+    artAlt:
+      "Precision smoked crystal optical lenses and brushed brass aperture rings focusing scattered misty rays into a single warm ivory pinpoint",
+    artCaption: "Optical precision for complex questions",
+  },
+  {
+    id: "coding",
+    index: "04",
+    kicker: "Coding Intelligence",
+    title: "Write, review, and debug right in chat.",
+    copy: "Get clear code generation, architecture guidance, API design, SQL schemas, and root-cause debugging directly inside your conversation — without IDE clutter.",
+    capabilities: ["Code Generation", "Debugging Help", "API & SQL Design", "Security Reviews"],
+    routeLabel: "Open Workspace",
+    href: "/workspace",
+    archVariant: "fh-arch-3",
+    artKey: "code",
+    artAlt:
+      "Sculptural smoked obsidian glass monoliths and fluted champagne-framed planes catching twilight light beside a refracted botanical silhouette",
+    artCaption: "Focused software engineering guidance in chat",
   },
   {
     id: "research",
-    index: "04",
-    kicker: "Research & Browser",
+    index: "05",
+    kicker: "Web Research",
     title: "Verify facts beyond the prompt.",
-    copy: "Ground technical decisions with read-only web search and cited sources. Optional browser sessions inspect live pages where server configuration and permissions allow.",
+    copy: "Ground answers with read-only web search and cited sources. Optional browser sessions inspect live pages where permissions and server bindings allow.",
     capabilities: ["Read-Only Web Search", "Cited Sources", "Live Page Inspection", "Permission-Gated"],
     routeLabel: "Explore Capabilities",
     href: "/features",
-    archVariant: "fh-arch-3",
+    archVariant: "fh-arch-4",
+    artKey: "research",
+    artAlt:
+      "Smoked-quartz prism blades and satin pewter astronomical meridian rings illuminating preserved botanical flora sealed inside clear crystal",
+    artCaption: "Grounded discovery with cited evidence",
   },
   {
-    id: "automations",
-    index: "05",
-    kicker: "Automations",
-    title: "Let repeatable engineering flow.",
-    copy: "Schedule recurring workflows, configure webhook triggers, and inspect full run history — keeping full visibility over what runs automatically and what requires review.",
-    capabilities: ["Scheduled Workflows", "Webhook Dispatch", "Run History", "Approval Controls"],
-    routeLabel: "Manage Automations",
+    id: "memory",
+    index: "06",
+    kicker: "History & Sync",
+    title: "Pick up every conversation seamlessly.",
+    copy: "Conversations, response preferences, and private TXT, MD, or CSV attachments stay synchronized across sessions with offline snapshot recovery.",
+    capabilities: ["Cloud Sync", "Private Attachments", "Pin & Search", "Full Data Export"],
+    routeLabel: "Open Workspace",
     href: "/workspace",
-    archVariant: "fh-arch-4",
+    archVariant: "fh-arch-5",
+    artKey: "backend",
+    artAlt:
+      "Serene subterranean fluted basalt vault with stacked smoked-glass strata, bronze conduits, and still water reflecting a warm ivory arch",
+    artCaption: "Reliable persistence across every session",
+  },
+  {
+    id: "security",
+    index: "07",
+    kicker: "Security & Privacy",
+    title: "Built with minimal attack surface.",
+    copy: "Per-user Row-Level Security, server-side rate limits, prompt-injection fencing, and transparent quota controls keep your data isolated and predictable.",
+    capabilities: ["Row-Level Security", "Rate Limiting", "SSRF Guardrails", "Data Controls"],
+    routeLabel: "Review Security",
+    href: "/security",
+    archVariant: "fh-arch-6",
+    artKey: "automations",
+    artAlt:
+      "Sculptural kinetic mobile of concentric obsidian and champagne orbital arcs with frosted opal glass counterweights gliding in twilight mist",
+    artCaption: "Strict isolation and predictable safeguards",
   },
 ];
 
@@ -88,14 +151,16 @@ const NAV_LINKS = [
   { label: "About", href: "/about" },
 ] as const;
 
+const ASSET_VER = "2";
+
 function makeSceneDocument(origin: string) {
   // Opaque-origin sandbox: no access to app cookies, navigation, forms, or arbitrary network hosts.
   const base = origin + "/fernhollow/";
   const scripts = [
-    ...Array.from({ length: 8 }, (_, i) => "texture-" + String(i).padStart(2, "0") + ".js"),
+    ...Array.from({ length: 8 }, (_, i) => "texture-" + String(i).padStart(2, "0") + ".js?v=" + ASSET_VER),
     ...Array.from({ length: 17 }, (_, i) => "chunk-" + String(i).padStart(2, "0") + ".js"),
-    "boot.js",
-    "petals.js",
+    "boot.js?v=" + ASSET_VER,
+    "petals.js?v=" + ASSET_VER,
   ];
   return (
     '<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">' +
@@ -111,9 +176,10 @@ function makeSceneDocument(origin: string) {
 
 interface SceneProps {
   gustActive: boolean;
+  occludedByFooter: boolean;
 }
 
-function Scene({ gustActive }: SceneProps) {
+function Scene({ gustActive, occludedByFooter }: SceneProps) {
   const frame = useRef<HTMLIFrameElement>(null);
   const readyRef = useRef(false);
   const [motionEnabled, setMotionEnabled] = useState(false);
@@ -124,12 +190,13 @@ function Scene({ gustActive }: SceneProps) {
 
   useEffect(() => {
     const query = matchMedia("(prefers-reduced-motion: reduce)");
-    const narrow = matchMedia("(max-width: 767px)");
     const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
 
     const evaluateDefault = () => {
       if (userOverride !== null) return;
-      const shouldRun = !query.matches && !narrow.matches && !conn?.saveData;
+      // Enable adaptive cinematic WebGL on capable mobile, tablet, and desktop devices;
+      // boot.js scales DPR dynamically based on device class and live frame rate.
+      const shouldRun = !query.matches && !conn?.saveData;
       setMotionEnabled(shouldRun);
       if (shouldRun && !src) {
         setSrc(makeSceneDocument(location.origin));
@@ -138,36 +205,34 @@ function Scene({ gustActive }: SceneProps) {
 
     const raf = requestAnimationFrame(evaluateDefault);
     query.addEventListener("change", evaluateDefault);
-    narrow.addEventListener("change", evaluateDefault);
 
     return () => {
       cancelAnimationFrame(raf);
       query.removeEventListener("change", evaluateDefault);
-      narrow.removeEventListener("change", evaluateDefault);
     };
   }, [userOverride, src]);
 
-  // Pause/resume WebGL & petals smoothly on tab visibility change without tearing down textures.
+  // Pause/resume WebGL & petals smoothly on tab visibility, user toggle, or footer occlusion.
   useEffect(() => {
-    const onVisibility = () => {
+    const syncPlayback = () => {
       const win = frame.current?.contentWindow;
       if (!win) return;
-      if (document.hidden || !motionEnabled) {
+      if (document.hidden || !motionEnabled || occludedByFooter) {
         win.postMessage({ type: "orivelo-scene-pause" }, "*");
       } else if (readyRef.current) {
         win.postMessage({ type: "orivelo-scene-resume" }, "*");
       }
     };
-    document.addEventListener("visibilitychange", onVisibility);
-    onVisibility();
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [motionEnabled]);
+    document.addEventListener("visibilitychange", syncPlayback);
+    syncPlayback();
+    return () => document.removeEventListener("visibilitychange", syncPlayback);
+  }, [motionEnabled, occludedByFooter]);
 
   // Forward petal gust state on hero scroll/CTA hover.
   useEffect(() => {
-    if (!readyRef.current || !motionEnabled) return;
+    if (!readyRef.current || !motionEnabled || occludedByFooter) return;
     frame.current?.contentWindow?.postMessage({ type: "orivelo-scene-gust", active: gustActive }, "*");
-  }, [gustActive, motionEnabled]);
+  }, [gustActive, motionEnabled, occludedByFooter]);
 
   // Listen to scene readiness/errors and synchronize scroll + fine pointer parallax.
   useEffect(() => {
@@ -178,7 +243,7 @@ function Scene({ gustActive }: SceneProps) {
       if (event.data?.type === "orivelo-scene-ready") {
         readyRef.current = true;
         setReady(true);
-        if (!motionEnabled || document.hidden) {
+        if (!motionEnabled || document.hidden || occludedByFooter) {
           frame.current?.contentWindow?.postMessage({ type: "orivelo-scene-pause" }, "*");
         }
       }
@@ -200,7 +265,7 @@ function Scene({ gustActive }: SceneProps) {
     let lastY = scrollY;
     let scrollRaf = 0;
     const onScroll = () => {
-      if (!motionEnabled || scrollRaf) return;
+      if (!motionEnabled || occludedByFooter || scrollRaf) return;
       scrollRaf = requestAnimationFrame(() => {
         const nowY = scrollY;
         const dy = nowY - lastY;
@@ -217,7 +282,7 @@ function Scene({ gustActive }: SceneProps) {
     let px = 0.5;
     let py = 0.5;
     const onPointerMove = (e: PointerEvent) => {
-      if (!motionEnabled || !finePointer) return;
+      if (!motionEnabled || !finePointer || occludedByFooter) return;
       px = e.clientX / Math.max(1, innerWidth);
       py = e.clientY / Math.max(1, innerHeight);
       if (pointerRaf) return;
@@ -242,7 +307,7 @@ function Scene({ gustActive }: SceneProps) {
         removeEventListener("pointermove", onPointerMove);
       }
     };
-  }, [src, failed, motionEnabled]);
+  }, [src, failed, motionEnabled, occludedByFooter]);
 
   const handleToggle = () => {
     if (failed) {
@@ -295,12 +360,109 @@ function Scene({ gustActive }: SceneProps) {
   );
 }
 
+interface ChapterSectionProps {
+  chapter: ChapterItem;
+  reversed: boolean;
+}
+
+function ChapterSection({ chapter, reversed }: ChapterSectionProps) {
+  const sectionRef = useRef<HTMLElement>(null);
+  const { scrollYProgress } = useScroll({
+    target: sectionRef,
+    offset: ["start end", "end start"],
+  });
+
+  // Subtle depth-based parallax synced to scroll without heavy layout thrash.
+  const artY = useTransform(scrollYProgress, [0, 1], [-22, 22]);
+  const artScale = useTransform(scrollYProgress, [0, 0.5, 1], [1.09, 1.04, 1.08]);
+
+  const base = `/fernhollow/art/${chapter.artKey}`;
+
+  return (
+    <section
+      ref={sectionRef}
+      className={`fh-chapter ${reversed ? "is-reversed" : ""}`}
+      id={chapter.id}
+      aria-labelledby={`fh-${chapter.id}`}
+    >
+      <motion.div
+        className="fh-chapter-content"
+        initial={{ opacity: 0, y: 26 }}
+        whileInView={{ opacity: 1, y: 0 }}
+        viewport={{ once: true, amount: 0.25 }}
+        transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <p className="fh-kicker">
+          <span className="fh-chapter-num">{chapter.index}</span>
+          <span>{chapter.kicker}</span>
+        </p>
+        <h2 id={`fh-${chapter.id}`}>{chapter.title}</h2>
+        <p className="fh-copy">{chapter.copy}</p>
+        <ul className="fh-cap-list" aria-label={`${chapter.kicker} capabilities`}>
+          {chapter.capabilities.map((cap) => (
+            <li key={cap}>{cap}</li>
+          ))}
+        </ul>
+        <Link className="fh-text-link" href={chapter.href}>
+          <span>{chapter.routeLabel}</span>
+          <span aria-hidden="true">↗</span>
+        </Link>
+      </motion.div>
+
+      <motion.div
+        className={`fh-arch ${chapter.archVariant}`}
+        initial={{ opacity: 0, y: 34, scale: 0.965 }}
+        whileInView={{ opacity: 1, y: 0, scale: 1 }}
+        viewport={{ once: true, amount: 0.2 }}
+        transition={{ duration: 0.85, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <figure className="fh-arch-glass">
+          <motion.div className="fh-arch-media" style={{ y: artY, scale: artScale }}>
+            <picture>
+              <source
+                type="image/avif"
+                srcSet={`${base}-576.avif 576w, ${base}-864.avif 864w`}
+                sizes="(max-width: 960px) 90vw, (max-width: 1400px) 40vw, 520px"
+              />
+              <source
+                type="image/webp"
+                srcSet={`${base}-576.webp 576w, ${base}-864.webp 864w`}
+                sizes="(max-width: 960px) 90vw, (max-width: 1400px) 40vw, 520px"
+              />
+              <img
+                className="fh-arch-art"
+                src={`${base}-864.webp`}
+                alt={chapter.artAlt}
+                width={864}
+                height={1152}
+                loading="lazy"
+                decoding="async"
+              />
+            </picture>
+          </motion.div>
+          <span className="fh-arch-botanical" aria-hidden="true" />
+          <span className="fh-arch-mist" aria-hidden="true" />
+          <span className="fh-arch-index" aria-hidden="true">
+            {chapter.index}
+          </span>
+          <figcaption className="fh-arch-caption">
+            <span className="fh-arch-caption-kicker">{chapter.kicker}</span>
+            <span className="fh-arch-caption-meta">{chapter.artCaption}</span>
+          </figcaption>
+        </figure>
+      </motion.div>
+    </section>
+  );
+}
+
 export function FernhollowExperience() {
   const [scrolled, setScrolled] = useState(false);
   const [activeChapter, setActiveChapter] = useState<string>("code");
   const [gustActive, setGustActive] = useState(false);
+  const [footerOccludes, setFooterOccludes] = useState(false);
   const mobileMenuRef = useRef<HTMLDetailsElement>(null);
   const heroRef = useRef<HTMLElement>(null);
+  const footerRef = useRef<HTMLElement>(null);
 
   const { scrollYProgress } = useScroll();
   const progressScale = useSpring(scrollYProgress, {
@@ -345,6 +507,20 @@ export function FernhollowExperience() {
     return () => io.disconnect();
   }, []);
 
+  // Pause background WebGL when the solid footer fills nearly the entire viewport.
+  useEffect(() => {
+    const el = footerRef.current;
+    if (!el) return;
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        setFooterOccludes(Boolean(entry && entry.intersectionRatio >= 0.92));
+      },
+      { threshold: [0, 0.92, 1] },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
   // Close mobile <details> menu on Escape or outside click.
   useEffect(() => {
     const closeMenu = () => {
@@ -374,7 +550,7 @@ export function FernhollowExperience() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="fh-shell">
-        <Scene gustActive={gustActive} />
+        <Scene gustActive={gustActive} occludedByFooter={footerOccludes} />
         <a className="fh-skip" href="#main">
           Skip to content
         </a>
@@ -453,15 +629,15 @@ export function FernhollowExperience() {
               className="fh-hero-content"
               style={{ y: heroY, opacity: heroOpacity, scale: heroScale }}
             >
-              <p className="fh-kicker">AI Engineering Workspace</p>
+              <p className="fh-kicker">Assistant &amp; Agent Platform</p>
               <h1 id="fh-title">
                 Intelligence
                 <br />
                 in motion.
               </h1>
               <p className="fh-lead">
-                An AI code editor, debugger, and backend engineering workspace built for clarity,
-                control, and real software delivery.
+                A focused AI Assistant and Agent platform built for clear reasoning,
+                deep research, coding guidance, and reliable everyday intelligence.
               </p>
               <div className="fh-hero-actions">
                 <MagneticButton>
@@ -482,6 +658,13 @@ export function FernhollowExperience() {
                   </Link>
                 </MagneticButton>
               </div>
+              <nav className="fh-hero-index" aria-label="Workspace chapters">
+                {HERO_INDEX.map((item) => (
+                  <a key={item.href} href={item.href} className="fh-hero-index-link">
+                    {item.label}
+                  </a>
+                ))}
+              </nav>
             </motion.div>
 
             <a
@@ -528,55 +711,7 @@ export function FernhollowExperience() {
 
           <div className="fh-chapters">
             {CHAPTERS.map((chapter, index) => (
-              <section
-                className={`fh-chapter ${index % 2 === 1 ? "is-reversed" : ""}`}
-                key={chapter.id}
-                id={chapter.id}
-                aria-labelledby={`fh-${chapter.id}`}
-              >
-                <motion.div
-                  className="fh-chapter-content"
-                  initial={{ opacity: 0, y: 28 }}
-                  whileInView={{ opacity: 1, y: 0 }}
-                  viewport={{ once: true, amount: 0.28 }}
-                  transition={{ duration: 0.68, ease: [0.22, 1, 0.36, 1] }}
-                >
-                  <p className="fh-kicker">
-                    <span className="fh-chapter-num">{chapter.index}</span>
-                    <span>{chapter.kicker}</span>
-                  </p>
-                  <h2 id={`fh-${chapter.id}`}>{chapter.title}</h2>
-                  <p className="fh-copy">{chapter.copy}</p>
-                  <ul className="fh-cap-list" aria-label={`${chapter.kicker} capabilities`}>
-                    {chapter.capabilities.map((cap) => (
-                      <li key={cap}>{cap}</li>
-                    ))}
-                  </ul>
-                  <Link className="fh-text-link" href={chapter.href}>
-                    <span>{chapter.routeLabel}</span>
-                    <span aria-hidden="true">↗</span>
-                  </Link>
-                </motion.div>
-
-                <motion.div
-                  className={`fh-arch ${chapter.archVariant}`}
-                  aria-hidden="true"
-                  initial={{ opacity: 0, y: 32, scale: 0.96 }}
-                  whileInView={{ opacity: 1, y: 0, scale: 1 }}
-                  viewport={{ once: true, amount: 0.22 }}
-                  transition={{ duration: 0.78, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
-                >
-                  <div className="fh-arch-glass">
-                    <span className="fh-arch-botanical" />
-                    <span className="fh-arch-mist" />
-                    <span className="fh-arch-index">{chapter.index}</span>
-                    <div className="fh-arch-caption">
-                      <span className="fh-arch-caption-kicker">{chapter.kicker}</span>
-                      <span className="fh-arch-caption-meta">{chapter.capabilities[0]} · {chapter.capabilities[1]}</span>
-                    </div>
-                  </div>
-                </motion.div>
-              </section>
+              <ChapterSection key={chapter.id} chapter={chapter} reversed={index % 2 === 1} />
             ))}
           </div>
 
@@ -621,7 +756,7 @@ export function FernhollowExperience() {
           </section>
         </main>
 
-        <footer className="fh-footer">
+        <footer ref={footerRef} className="fh-footer">
           <div className="fh-footer-brand">
             <Link href="/" className="fh-brand">
               Orivelo<span> AI</span>

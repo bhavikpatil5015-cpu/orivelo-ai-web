@@ -40,14 +40,9 @@ export const initialState: OriveloState = {
   name: "Guest",
 };
 export type Mode = Conversation["mode"];
-export type View = Mode | "editor" | "automations" | "settings" | "profile";
-/** Existing conversation project metadata groups coding threads without a new DB schema. */
-export const CODING_CHAT_PROJECT = "AI Code Editor";
-export function conversationView(c: Conversation): Mode | "editor" {
-  return c.mode === "agent" && c.project === CODING_CHAT_PROJECT ? "editor" : c.mode;
-}
+export type View = Mode | "settings" | "profile";
 export function modeForView(view: View): Mode {
-  return view === "agent" || view === "editor" ? "agent" : "assistant";
+  return view === "agent" ? "agent" : "assistant";
 }
 export type Update = (fn: (s: OriveloState) => OriveloState) => void;
 export type Draft = { text: string; files: File[] };
@@ -60,8 +55,6 @@ export function selection(state: OriveloState, id: string | null, mode: Mode) {
 const VALID_VIEWS: ReadonlySet<string> = new Set<View>([
   "assistant",
   "agent",
-  "editor",
-  "automations",
   "settings",
   "profile",
 ]);
@@ -83,18 +76,15 @@ export function restoreSelection(
 ): { id: string | null; view: View } {
   const rawView =
     sources.urlView || sources.sessionView || sources.localView || null;
-  const rawChat = sources.urlView === "editor"
-    ? sources.urlChat || null
-    : sources.urlChat || sources.sessionChat || sources.localChat || null;
+  const rawChat = sources.urlChat || sources.sessionChat || sources.localChat || null;
   const current = rawChat
     ? state.conversations.find((c) => c.id === rawChat)
     : undefined;
   if (current) {
     const view: View =
-      rawView === "automations" || rawView === "settings" || rawView === "profile"
+      rawView === "settings" || rawView === "profile"
         ? rawView
-        : conversationView(current);
-    if (rawView === "editor" && view !== "editor") return { id: null, view: "editor" };
+        : current.mode;
     return { id: current.id, view };
   }
   const view: View = isView(rawView) ? rawView : "assistant";
@@ -107,8 +97,8 @@ export function makeId() {
         byte.toString(16).padStart(2, "0"),
       ).join("");
 }
-export function draftKey(id: string | null, mode: Mode, coding = false) {
-  return id ?? (coding ? "new:editor" : "new:" + mode);
+export function draftKey(id: string | null, mode: Mode) {
+  return id ?? "new:" + mode;
 }
 export function hasCommittedReply(messages: Message[], promptId: string, replacingId?: string) {
   return messages.some((m) => m.role === "assistant" && m.replyTo === promptId && m.id !== replacingId);
