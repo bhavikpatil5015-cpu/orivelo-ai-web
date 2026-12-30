@@ -15,7 +15,7 @@ import type { ProjectCodeGraph } from "./codegraph.ts";
 import { bundleMultiFileModules } from "./module-runtime.ts";
 import type { EditorFileEntry } from "./types.ts";
 
-const JS_TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.+\.(?:m?js)|.+\.(?:test|spec)\.(?:m?js))$/i;
+const JS_TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.+\.(?:m?[jt]s)|.+\.(?:test|spec)\.(?:m?[jt]s))$/i;
 
 export interface DiscoveredTests {
   jsTests: string[];
