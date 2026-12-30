@@ -611,7 +611,10 @@ export function useConversations(
           let continuationInterruptedNote = "";
           const overflowNotes: string[] = [];
 
-          for (let step = 1; step <= MAX_TOOL_LOOP_STEPS; step++) {
+          const startStep = resumeFromState
+            ? Math.max(1, Math.min(MAX_TOOL_LOOP_STEPS, resumeFromState.step || 1))
+            : 1;
+          for (let step = startStep; step <= MAX_TOOL_LOOP_STEPS; step++) {
             runState = { ...runState, step };
             const extracted = extractEditorToolBlocks(generated);
             const validationErrors: string[] = [];

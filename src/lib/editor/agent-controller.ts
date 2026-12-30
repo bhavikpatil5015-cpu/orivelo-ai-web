@@ -286,7 +286,18 @@ export function validateToolCallForRun(
     }
   }
 
-  // 2. Duplicate project creation prevention
+  // 2. Idempotent replay check: never treat an already-completed mutating operation as a failure
+  //    (checked before duplicate_project_blocked so replaying create_project on resume skips safely).
+  const idempKey = computeOperationIdempotencyKey(state.runId, event);
+  if (state.completedIdempotencyKeys.includes(idempKey) && MUTATING_TOOLS.has(event.type)) {
+    return {
+      ok: false,
+      code: "already_completed",
+      reason: `Operation (${event.type}) already completed in this run; skipping duplicate execution.`,
+    };
+  }
+
+  // 3. Duplicate project creation prevention
   if (event.type === "create_project") {
     if (state.createdProjectId) {
       return {
@@ -304,7 +315,7 @@ export function validateToolCallForRun(
     }
   }
 
-  // 3. Require project context for file/test/run operations
+  // 4. Require project context for file/test/run operations
   if (
     !state.projectId &&
     event.type !== "create_project" &&
@@ -318,7 +329,7 @@ export function validateToolCallForRun(
     };
   }
 
-  // 4. Reject executable `edit_file` missing `content` so files can never be wiped to ""
+  // 5. Reject executable `edit_file` missing `content` so files can never be wiped to ""
   if (event.type === "edit_file" && typeof event.content !== "string") {
     return {
       ok: false,
@@ -327,7 +338,7 @@ export function validateToolCallForRun(
     };
   }
 
-  // 5. Reject destructive/sensitive actions from running automatically (pause for approval)
+  // 6. Reject destructive/sensitive actions from running automatically (pause for approval)
   if (event.type === "delete_file") {
     return {
       ok: false,
@@ -358,16 +369,6 @@ export function validateToolCallForRun(
       ok: false,
       code: "requires_approval",
       reason: `Renaming sensitive path "${event.oldPath}" -> "${event.newPath}" requires explicit user approval.`,
-    };
-  }
-
-  // 6. Idempotent replay check: never treat an already-completed operation as a failure.
-  const idempKey = computeOperationIdempotencyKey(state.runId, event);
-  if (state.completedIdempotencyKeys.includes(idempKey) && MUTATING_TOOLS.has(event.type)) {
-    return {
-      ok: false,
-      code: "already_completed",
-      reason: `Operation (${event.type}) already completed in this run; skipping duplicate execution.`,
     };
   }
 

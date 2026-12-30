@@ -238,6 +238,86 @@ test("Phase 1 IDB & Store Safety: deleting project removes checkpoints; cloud re
   const convSrc = fs.readFileSync("src/components/workspace/use-conversations.ts", "utf8");
   assert.match(convSrc, /if \(check\.code === "already_completed"\)|check\.code === "already_completed"/);
   assert.match(convSrc, /resumeFromState\?\.seenSignatures/);
+  assert.match(convSrc, /const startStep = resumeFromState/);
+});
+
+test("Phase 1 Resume Idempotency, Multi-line ES Imports & Prompt Consistency", async () => {
+  const { computeOperationIdempotencyKey } = await import("../src/lib/editor/agent-controller.ts");
+  const { bundleMultiFileModules } = await import("../src/lib/editor/module-runtime.ts");
+  const { buildOriveloSystemPrompt } = await import("../src/lib/system-context.ts");
+
+  // 1. Replaying an already-completed create_project returns already_completed (not duplicate_project_blocked)
+  let state = createAgentRunState({
+    runId: "run-cp-resume",
+    userId: "u-1",
+    projectId: null,
+    prompt: "Build a todo app",
+  });
+  const cpEv = { type: "create_project", name: "Todo App", template: "web" };
+  const cpKey = computeOperationIdempotencyKey(state.runId, cpEv);
+  state = recordToolEvidence(state, {
+    id: "cp-1",
+    idempotencyKey: cpKey,
+    step: 1,
+    phase: "execute",
+    tool: "create_project",
+    status: "verified",
+    projectId: "proj-todo-1",
+    files: [],
+    persistence: "cloud",
+  });
+  const replayCheck = validateToolCallForRun(state, cpEv);
+  assert.equal(replayCheck.ok, false);
+  assert.equal(replayCheck.code, "already_completed");
+  // A DIFFERENT create_project MUST still be blocked as duplicate_project_blocked!
+  const dupCheck = validateToolCallForRun(state, { type: "create_project", name: "Other App", template: "web" });
+  assert.equal(dupCheck.ok, false);
+  assert.equal(dupCheck.code, "duplicate_project_blocked");
+
+  // 2. Multi-line ES module import with inline comments & trailing comma bundles cleanly
+  const bundled = bundleMultiFileModules("app.js", [
+    {
+      path: "math.js",
+      content: "export default function fmt(n) { return String(n); }\nexport const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;",
+    },
+    {
+      path: "app.js",
+      content: [
+        'import "./side.js";',
+        "import fmt, {",
+        "  add, // addition",
+        "  mul, /* multiply */",
+        '} from "./math.js";',
+        "console.log(fmt(add(2, mul(3, 4))));",
+      ].join("\n"),
+    },
+    {
+      path: "side.js",
+      content: "globalThis.__SIDE = true;",
+    },
+  ]);
+  assert.equal(bundled.ok, true);
+  assert.equal(bundled.modules.length, 3);
+  assert.doesNotMatch(bundled.bundleSource, /^\s*import\s+/m);
+  assert.doesNotMatch(bundled.bundleSource, /\/\/\s*addition/);
+
+  // 3. System prompt removes sandbox contradiction in coding workspace while keeping strict limits
+  const codingPrompt = buildOriveloSystemPrompt({
+    mode: "agent",
+    prompt: "Build a calculator app",
+    tools: { tavilyConfigured: true, browserEnabled: true, supabaseConfigured: true },
+    editorContext: { codingWorkspace: true },
+  });
+  assert.doesNotMatch(codingPrompt, /No IDE, terminal, sandbox, shell, or code execution\./);
+  assert.match(codingPrompt, /No terminal, shell, package installs, git commands, or native compiler execution\./);
+  assert.match(codingPrompt, /isolated JS\/TS sandbox via run_file\/run_tests/);
+
+  const normalPrompt = buildOriveloSystemPrompt({
+    mode: "assistant",
+    prompt: "Hello",
+    tools: { tavilyConfigured: false, browserEnabled: false, supabaseConfigured: true },
+  });
+  assert.match(normalPrompt, /No IDE, terminal, sandbox, shell, or code execution\./);
 });
 
 test("Phase 1 Streaming Reliability: bounded retry with fresh requestId on transient 502, never retries 403/409/exhausted", async () => {

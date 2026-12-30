@@ -196,7 +196,10 @@ export function resolveJsModulePath(
 }
 
 function parseNamedSpecifiers(raw: string): Array<{ imported: string; local: string }> {
-  return raw
+  const cleaned = raw
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/[^\n]*/g, "");
+  return cleaned
     .split(",")
     .map((part) => part.trim())
     .filter(Boolean)
@@ -243,8 +246,11 @@ function rewriteModuleToCjs(
 
   // Side-effect import: import "./a.js";
   scan(/(?:^|\n)[ \t]*import[ \t]+["'][ ]*["'][ \t]*;?/g, "import_side");
-  // Standard import: import ... from "./a.js";
-  scan(/(?:^|\n)[ \t]*import[ \t]+[^;\n]+?[ \t]+from[ \t]+["'][ ]*["'][ \t]*;?/g, "import_from");
+  // Standard import (supports single-line and multi-line named/default/namespace/combined clauses)
+  scan(
+    /(?:^|\n)[ \t]*import[ \t]+(?:[A-Za-z_$][A-Za-z0-9_$]*[ \t]*,[ \t]*\{[^}]*\}|\{[^}]*\}|\*[ \t]+as[ \t]+[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*)[ \t]+from[ \t]+["'][ ]*["'][ \t]*;?/g,
+    "import_from",
+  );
   // Re-export: export * from "./a.js"; / export { ... } from "./a.js";
   scan(/(?:^|\n)[ \t]*export[ \t]+(?:\*(?:[ \t]+as[ \t]+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^}]*\})[ \t]+from[ \t]+["'][ ]*["'][ \t]*;?/g, "export_from");
   // Named export block: export { a, b as c };
