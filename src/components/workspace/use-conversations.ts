@@ -1,7 +1,13 @@
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { makeId } from "@/lib/workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { generateText, upload, type Progress } from "@/lib/orivelo-service";
+import {
+  cancelCodingAgentRun,
+  generateText,
+  runCodingAgentStream,
+  upload,
+  type Progress,
+} from "@/lib/orivelo-service";
 import { AdaptiveStreamBuffer } from "@/lib/stream-buffer";
 import {
   MAX_PROMPT_CHARS,
@@ -116,6 +122,8 @@ export function useConversations(
         original?: Message;
         verifiedCards?: string[];
         runState?: AgentRunState;
+        doRunId?: string;
+        doProjectId?: string | null;
       }
     >
   >(new Map());
@@ -533,8 +541,12 @@ export function useConversations(
               maxSteps: MAX_TOOL_LOOP_STEPS,
               baseRevisions,
             });
-        const initialActive = activeRunRef.current.get(id);
-        if (initialActive) initialActive.runState = runState;
+        const activeRunRecord = activeRunRef.current.get(id);
+        if (activeRunRecord) {
+          activeRunRecord.runState = runState;
+          activeRunRecord.doProjectId = toolSession.projectId;
+          activeRunRecord.doRunId = runId;
+        }
         const serializedEditorContext = buildSerializedEditorContext(initialEdCtx);
         const runToolLoop = Boolean(codingWorkspace && editorHooks?.executeEditorToolEvent);
         const reportVisible = (status: Progress) => {
@@ -545,6 +557,66 @@ export function useConversations(
           const clean = stripToolBlocksForDisplay(status.content, { keepResultCards: true });
           report({ ...status, content: clean });
         };
+
+        // Authoritative unified path: durable PiHarness DO (`/api/editor/agent`).
+        // Only falls back to legacy client tool loop if the Worker DO binding is unconfigured (e.g. non-CF dev).
+        const isCloudUuid = (v?: string | null) =>
+          Boolean(v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v));
+        if (
+          codingWorkspace &&
+          fileIds.length === 0 &&
+          (!toolSession.projectId || isCloudUuid(toolSession.projectId)) &&
+          !resumeFromState
+        ) {
+          try {
+            const doOutcome = await runCodingAgentStream(
+              userId,
+              {
+                runId,
+                conversationId: id,
+                ...(toolSession.projectId && isCloudUuid(toolSession.projectId)
+                  ? { projectId: toolSession.projectId }
+                  : {}),
+                prompt: prompt.content,
+                ...(initialEdCtx?.projectName ? { projectName: initialEdCtx.projectName } : {}),
+                ...(initialEdCtx?.activeFilePath ? { activeFilePath: initialEdCtx.activeFilePath } : {}),
+                ...(initialEdCtx?.projectSummary ? { projectSummary: initialEdCtx.projectSummary } : {}),
+              },
+              signal,
+              reportVisible,
+            );
+            if (signal.aborted) return;
+            const unifiedText = [doOutcome.summary, doOutcome.text]
+              .filter(Boolean)
+              .join("\n\n")
+              .trim();
+            if (unifiedText) {
+              await waitForDrain(unifiedText);
+              if (signal.aborted) return;
+            } else {
+              buffer.flush();
+            }
+            const answer: Message = {
+              id: makeId(),
+              role: "assistant",
+              content: unifiedText || "Coding agent finished with no output.",
+              createdAt: Date.now(),
+              replyTo: prompt.id,
+            };
+            delivered = true;
+            await update((state) => deliver(state, id, answer, original));
+            return;
+          } catch (doErr) {
+            if (signal.aborted) return;
+            const code =
+              doErr && typeof doErr === "object" && "code" in doErr
+                ? String((doErr as { code?: unknown }).code ?? "")
+                : "";
+            if (code !== "unconfigured") {
+              throw doErr;
+            }
+          }
+        }
 
         const resumeContinuation = resumeFromState
           ? {
@@ -1204,6 +1276,13 @@ export function useConversations(
     const rendered = buffer ? buffer.stop().trim() : "";
     const meta = activeRunRef.current.get(id);
     pending.stop(id);
+    if (codingWorkspace && meta?.doRunId && meta?.doProjectId && userId) {
+      void cancelCodingAgentRun(userId, {
+        runId: meta.doRunId,
+        conversationId: id,
+        projectId: meta.doProjectId,
+      });
+    }
     // Synchronize cancellation status with database for active browser tasks.
     if (
       activeBrowser?.taskId &&

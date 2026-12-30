@@ -8,6 +8,20 @@
   "triggers": {
     "crons": ["*/5 * * * *"]
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORIVELO_CODING_AGENT",
+        "class_name": "OriveloCodingAgentDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["OriveloCodingAgentDO"]
+    }
+  ],
   "browser": { "binding": "ORIVELO_BROWSER" },
   "ai": { "binding": "AI" },
   "previews": {

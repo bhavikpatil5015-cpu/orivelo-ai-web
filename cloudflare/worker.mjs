@@ -1,13 +1,14 @@
 /**
- * Orivelo AI — Cloudflare Worker Cron Wrapper around OpenNext
+ * Orivelo AI — Cloudflare Worker Cron Wrapper around OpenNext + Durable Pi Coding Agent
  *
- * Preserves the exact OpenNext fetch handler while adding a free-tier
- * Cloudflare Cron Trigger (`scheduled`) that dispatches due automations
- * in-process (respects `global_fetch_strictly_public` with zero self-egress).
+ * Preserves the exact OpenNext fetch handler while adding:
+ *   1. Free-tier Cloudflare Cron Trigger (`scheduled`) dispatching due automations in-process.
+ *   2. Exported `OriveloCodingAgentDO` Durable Object hosting Cloudflare Agents SDK `PiHarness`.
  */
 
 import openNextWorker from "../.open-next/worker.js";
 import bloodCoreWasm from "../src/lib/blood/orivelo-core.wasm";
+export { OriveloCodingAgentDO } from "../src/server/coding-agent-do.ts";
 
 function syncBloodRuntimeBinding(env) {
   const raw = String(env?.ORIVELO_BLOOD_WASM ?? "").trim().toLowerCase();

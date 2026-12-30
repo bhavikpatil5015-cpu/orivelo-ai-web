@@ -157,6 +157,137 @@ export async function generateText(
   throw makeStreamError("Stream interrupted. Retry the request.");
 }
 
+export interface CodingAgentRunParams {
+  runId: string;
+  conversationId: string;
+  projectId?: string;
+  prompt: string;
+  projectName?: string;
+  activeFilePath?: string;
+  projectSummary?: string;
+}
+
+export interface CodingAgentRunOutcome {
+  runId: string;
+  status: string;
+  reason?: string | null;
+  summary: string;
+  text: string;
+  evidence: Array<Record<string, unknown>>;
+  replayed?: boolean;
+  ttftMs?: number | null;
+  durationMs?: number | null;
+}
+
+/**
+ * Streams a durable Coding Agent run through `/api/editor/agent` (`OriveloCodingAgentDO` + `PiHarness`).
+ */
+export async function runCodingAgentStream(
+  user: string,
+  params: CodingAgentRunParams,
+  signal: AbortSignal,
+  report: (progress: Progress) => void,
+): Promise<CodingAgentRunOutcome> {
+  const response = await fetch("/api/editor/agent", {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      "x-forge-user": user,
+      "x-request-id": params.runId,
+    },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok || !response.body) {
+    let message = `Unable to start coding agent (HTTP ${response.status}).`;
+    let code: string | undefined;
+    try {
+      const parsed = (await response.json()) as { error?: string; code?: string };
+      if (parsed?.error) message = parsed.error;
+      if (parsed?.code) code = parsed.code;
+    } catch {
+      /* keep fallback message */
+    }
+    throw Object.assign(new Error(message), { status: response.status, code });
+  }
+  const dedupe = createEventDeduplicator(0);
+  let content = "";
+  let stage = "Starting durable coding agent";
+  for await (const line of events(response.body, signal)) {
+    if (!line) continue;
+    const ev = JSON.parse(line) as RuntimeSSEEvent & {
+      status?: string;
+      reason?: string | null;
+      summary?: string;
+      text?: string;
+      evidence?: Array<Record<string, unknown>>;
+      replayed?: boolean;
+      ttftMs?: number | null;
+      durationMs?: number | null;
+      toolEvidence?: { summary?: string };
+    };
+    if (!dedupe.accept(ev)) continue;
+    if (ev.stage) stage = ev.stage;
+    if (ev.toolEvidence?.summary) stage = ev.toolEvidence.summary;
+    if (ev.delta) content += ev.delta;
+    if (ev.event === "task_cancelled") {
+      return {
+        runId: params.runId,
+        status: "cancelled",
+        reason: ev.reason ?? "Cancelled by user.",
+        summary: ev.summary ?? "**Status:** Cancelled",
+        text: content,
+        evidence: ev.evidence ?? [],
+        replayed: ev.replayed,
+      };
+    }
+    if (ev.event === "task_failed" || ev.error) {
+      return {
+        runId: params.runId,
+        status: ev.status ?? "failed",
+        reason: ev.error ?? ev.reason ?? "Coding agent run failed.",
+        summary: ev.summary ?? `**Status:** Failed — ${ev.error ?? "unknown error"}`,
+        text: content,
+        evidence: ev.evidence ?? [],
+      };
+    }
+    if (ev.event === "task_completed" || ev.done) {
+      return {
+        runId: params.runId,
+        status: ev.status ?? "completed",
+        reason: ev.reason ?? null,
+        summary: ev.summary ?? "",
+        text: ev.text || content,
+        evidence: ev.evidence ?? [],
+        replayed: ev.replayed,
+        ttftMs: ev.ttftMs ?? null,
+        durationMs: ev.durationMs ?? null,
+      };
+    }
+    report({ stage, content, sessionId: params.runId, seq: ev.seq });
+  }
+  throw new Error("Coding agent stream ended unexpectedly.");
+}
+
+export async function cancelCodingAgentRun(
+  user: string,
+  params: { runId: string; conversationId: string; projectId: string },
+): Promise<boolean> {
+  try {
+    const res = await fetch("/api/editor/agent", {
+      method: "DELETE",
+      headers: {
+        "Content-Type": "application/json",
+        "x-forge-user": user,
+      },
+      body: JSON.stringify(params),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function upload(
   user: string,
   file: File,

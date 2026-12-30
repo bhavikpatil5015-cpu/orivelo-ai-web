@@ -122,12 +122,20 @@ export function mapEditorDbError(err: unknown): never {
   if (msg.includes("editor_path_not_found") || code === "P0002") {
     throw new Problem(404, "File or folder not found.", { code: "not_found" });
   }
+  if (msg.includes("operation identity conflict")) {
+    throw new Problem(
+      409,
+      "Operation ID was already used with different inputs.",
+      { code: "operation_conflict" },
+    );
+  }
   if (
     msg.includes("editor_project_file_limit") ||
     msg.includes("editor_project_size_limit") ||
-    msg.includes("editor_file_too_large")
+    msg.includes("editor_file_too_large") ||
+    msg.includes("editor_receipt_limit")
   ) {
-    throw new Problem(413, "Project or file size quota exceeded.", {
+    throw new Problem(413, "Project, file size, or operation receipt quota exceeded.", {
       code: "quota_exceeded",
     });
   }
@@ -361,7 +369,7 @@ export async function verifyClaimedTestRuns(
       const { data: row, error } = await client
         .from("editor_trusted_execution")
         .select(
-          "id,user_id,project_id,kind,status,step_index,completed_step_ids,has_mutations,checkpoint_sha256,checkpoint_json",
+          "id,user_id,project_id,run_id,kind,status,step_index,completed_step_ids,has_mutations,checkpoint_sha256,checkpoint_json",
         )
         .eq("user_id", userId)
         .eq("project_id", projectId)
@@ -370,6 +378,13 @@ export async function verifyClaimedTestRuns(
         .eq("status", "completed")
         .maybeSingle();
       if (error || !row) return false;
+      if (
+        continuation.runId &&
+        typeof (row as { run_id?: unknown }).run_id === "string" &&
+        (row as { run_id: string }).run_id !== continuation.runId
+      ) {
+        return false;
+      }
 
       const payload = (row.checkpoint_json ?? {}) as Record<string, unknown>;
       const integrityOk = await verifyCheckpointSha256(

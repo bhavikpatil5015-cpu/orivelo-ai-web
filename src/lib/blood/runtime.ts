@@ -79,6 +79,13 @@ const RECOVERY_CODE_MAP: ReadonlyArray<BloodRecoveryDecisionCode> = [
 let cachedExports: BloodCoreExports | null = null;
 let cachedWasmBytes: number | null = null;
 let cachedInitMs: number | null = null;
+// Reusable 64 KiB linear-memory scratch region + cached stats output slot to
+// avoid per-call blood_alloc/blood_free and intermediate JS Uint8Array churn.
+const WASM_SCRATCH_CAPACITY = 64 * 1024;
+let scratchPtr = 0;
+let scratchBuffer: ArrayBufferLike | null = null;
+let scratchView: Uint8Array | null = null;
+let statsOutPtr = 0;
 let circuitOpen = false;
 let fallbackReason: string | null = null;
 let lastError: string | null = null;
@@ -147,6 +154,10 @@ export function registerBloodWasmModule(
     }
 
     cachedExports = exports;
+    scratchPtr = 0;
+    scratchBuffer = null;
+    scratchView = null;
+    statsOutPtr = 0;
     cachedWasmBytes = options?.byteLength ?? null;
     cachedInitMs = +(
       (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0
@@ -168,12 +179,20 @@ export function registerBloodWasmModule(
 
 export function disableBloodWasm(reason = "manual_rollback"): void {
   cachedExports = null;
+  scratchPtr = 0;
+  scratchBuffer = null;
+  scratchView = null;
+  statsOutPtr = 0;
   circuitOpen = true;
   fallbackReason = reason;
 }
 
 export function resetBloodRuntime(): void {
   cachedExports = null;
+  scratchPtr = 0;
+  scratchBuffer = null;
+  scratchView = null;
+  statsOutPtr = 0;
   cachedWasmBytes = null;
   cachedInitMs = null;
   circuitOpen = false;
@@ -203,6 +222,10 @@ function tripCircuit(err: unknown): void {
   circuitOpen = true;
   fallbackReason = `runtime_trap: ${lastError}`;
   cachedExports = null;
+  scratchPtr = 0;
+  scratchBuffer = null;
+  scratchView = null;
+  statsOutPtr = 0;
 }
 
 function assertSliceBounds(memory: WebAssembly.Memory, ptr: number, bytes: number): void {
@@ -217,6 +240,34 @@ function assertSliceBounds(memory: WebAssembly.Memory, ptr: number, bytes: numbe
   }
 }
 
+function ensureScratchView(exports: BloodCoreExports): Uint8Array | null {
+  if (!scratchPtr) {
+    const ptr = exports.blood_alloc(WASM_SCRATCH_CAPACITY, 1) >>> 0;
+    if (ptr === 0) return null;
+    assertSliceBounds(exports.memory, ptr, WASM_SCRATCH_CAPACITY);
+    scratchPtr = ptr;
+    scratchBuffer = null;
+    scratchView = null;
+  }
+  if (!scratchView || scratchBuffer !== exports.memory.buffer) {
+    assertSliceBounds(exports.memory, scratchPtr, WASM_SCRATCH_CAPACITY);
+    scratchBuffer = exports.memory.buffer;
+    scratchView = new Uint8Array(scratchBuffer, scratchPtr, WASM_SCRATCH_CAPACITY);
+  }
+  return scratchView;
+}
+
+function ensureStatsOutPtr(exports: BloodCoreExports): number {
+  if (!statsOutPtr) {
+    const ptr = exports.blood_alloc(8 * 4, 4) >>> 0;
+    if (ptr === 0) throw new Error("blood_alloc failed for stats output");
+    assertSliceBounds(exports.memory, ptr, 32);
+    statsOutPtr = ptr;
+  }
+  assertSliceBounds(exports.memory, statsOutPtr, 32);
+  return statsOutPtr;
+}
+
 function withWasmBytes<T>(
   exports: BloodCoreExports,
   bytes: Uint8Array,
@@ -227,6 +278,13 @@ function withWasmBytes<T>(
   if (len > BLOOD_MAX_INPUT_BYTES) {
     throw new Error(`Input exceeds ${BLOOD_MAX_INPUT_BYTES} byte limit`);
   }
+  if (len <= WASM_SCRATCH_CAPACITY) {
+    const view = ensureScratchView(exports);
+    if (view) {
+      view.set(bytes);
+      return fn(scratchPtr, len);
+    }
+  }
   const ptr = exports.blood_alloc(len, 1) >>> 0;
   if (ptr === 0) throw new Error("blood_alloc returned null");
   assertSliceBounds(exports.memory, ptr, len);
@@ -236,6 +294,29 @@ function withWasmBytes<T>(
   } finally {
     exports.blood_free(ptr, len);
   }
+}
+
+function withWasmInput<T>(
+  exports: BloodCoreExports,
+  input: string | Uint8Array,
+  fn: (ptr: number, len: number) => T,
+): T {
+  if (typeof input !== "string") {
+    return withWasmBytes(exports, input, fn);
+  }
+  const strLen = input.length;
+  if (strLen === 0) return fn(0, 0);
+  // Worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit.
+  if (strLen * 3 <= WASM_SCRATCH_CAPACITY) {
+    const view = ensureScratchView(exports);
+    if (view) {
+      const encoded = TEXT_ENCODER.encodeInto(input, view);
+      if (encoded.read === strLen) {
+        return fn(scratchPtr, encoded.written);
+      }
+    }
+  }
+  return withWasmBytes(exports, TEXT_ENCODER.encode(input), fn);
 }
 
 // ---------------------------------------------------------------------------
@@ -541,9 +622,16 @@ export function bloodPages(rows: number): number {
 
 export function bloodFnv1a32(input: string | Uint8Array): number {
   totalCalls++;
-  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
   const e = getActiveExports();
-  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+  if (e && (typeof input === "string" ? input.length * 3 <= WASM_SCRATCH_CAPACITY : input.byteLength <= BLOOD_MAX_INPUT_BYTES)) {
+    try {
+      return withWasmInput(e, input, (p, l) => e.orivelo_fnv1a32(p, l) >>> 0);
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
+  if (e && !circuitOpen && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
     try {
       return withWasmBytes(e, bytes, (p, l) => e.orivelo_fnv1a32(p, l) >>> 0);
     } catch (err) {
@@ -556,9 +644,16 @@ export function bloodFnv1a32(input: string | Uint8Array): number {
 
 export function bloodCountLines(input: string | Uint8Array): number {
   totalCalls++;
-  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
   const e = getActiveExports();
-  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+  if (e && (typeof input === "string" ? input.length * 3 <= WASM_SCRATCH_CAPACITY : input.byteLength <= BLOOD_MAX_INPUT_BYTES)) {
+    try {
+      return withWasmInput(e, input, (p, l) => e.orivelo_count_lines(p, l) >>> 0);
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
+  if (e && !circuitOpen && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
     try {
       return withWasmBytes(e, bytes, (p, l) => e.orivelo_count_lines(p, l) >>> 0);
     } catch (err) {
@@ -587,35 +682,54 @@ export function bloodLineAt(input: string | Uint8Array, offset: number): number 
 
 export function bloodAnalyzeTokenStats(input: string | Uint8Array): BloodCodeStats {
   totalCalls++;
-  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
   const e = getActiveExports();
-  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+  if (e && (typeof input === "string" ? input.length * 3 <= WASM_SCRATCH_CAPACITY : input.byteLength <= BLOOD_MAX_INPUT_BYTES)) {
     try {
-      const outPtr = e.blood_alloc(8 * 4, 4) >>> 0;
-      if (outPtr === 0) throw new Error("blood_alloc failed for stats output");
-      assertSliceBounds(e.memory, outPtr, 32);
-      try {
-        const ok = withWasmBytes(
-          e,
-          bytes,
-          (p, l) => e.orivelo_token_stats(p, l, outPtr, 8) >>> 0,
-        );
-        if (ok !== 1) throw new Error("orivelo_token_stats returned error code 0");
-        const view = new Int32Array(e.memory.buffer, outPtr, 8);
-        return {
-          lines: view[0] >>> 0,
-          nonWsBytes: view[1] >>> 0,
-          braceBalance: view[2],
-          parenBalance: view[3],
-          bracketBalance: view[4],
-          quoteCount: view[5] >>> 0,
-          commentLines: view[6] >>> 0,
-          maxBraceDepth: view[7] >>> 0,
-          engine: "blood-wasm" as BloodRuntimeEngine,
-        };
-      } finally {
-        e.blood_free(outPtr, 32);
-      }
+      const outPtr = ensureStatsOutPtr(e);
+      const ok = withWasmInput(
+        e,
+        input,
+        (p, l) => e.orivelo_token_stats(p, l, outPtr, 8) >>> 0,
+      );
+      if (ok !== 1) throw new Error("orivelo_token_stats returned error code 0");
+      const view = new Int32Array(e.memory.buffer, outPtr, 8);
+      return {
+        lines: view[0] >>> 0,
+        nonWsBytes: view[1] >>> 0,
+        braceBalance: view[2],
+        parenBalance: view[3],
+        bracketBalance: view[4],
+        quoteCount: view[5] >>> 0,
+        commentLines: view[6] >>> 0,
+        maxBraceDepth: view[7] >>> 0,
+        engine: "blood-wasm" as BloodRuntimeEngine,
+      };
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
+  if (e && !circuitOpen && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+    try {
+      const outPtr = ensureStatsOutPtr(e);
+      const ok = withWasmBytes(
+        e,
+        bytes,
+        (p, l) => e.orivelo_token_stats(p, l, outPtr, 8) >>> 0,
+      );
+      if (ok !== 1) throw new Error("orivelo_token_stats returned error code 0");
+      const view = new Int32Array(e.memory.buffer, outPtr, 8);
+      return {
+        lines: view[0] >>> 0,
+        nonWsBytes: view[1] >>> 0,
+        braceBalance: view[2],
+        parenBalance: view[3],
+        bracketBalance: view[4],
+        quoteCount: view[5] >>> 0,
+        commentLines: view[6] >>> 0,
+        maxBraceDepth: view[7] >>> 0,
+        engine: "blood-wasm" as BloodRuntimeEngine,
+      };
     } catch (err) {
       tripCircuit(err);
     }
@@ -664,9 +778,16 @@ export function bloodHasDependencyCycle(
 
 export function bloodEstimateTokens(input: string | Uint8Array): number {
   totalCalls++;
-  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
   const e = getActiveExports();
-  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+  if (e && (typeof input === "string" ? input.length * 3 <= WASM_SCRATCH_CAPACITY : input.byteLength <= BLOOD_MAX_INPUT_BYTES)) {
+    try {
+      return withWasmInput(e, input, (p, l) => e.orivelo_estimate_tokens(p, l) >>> 0);
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
+  if (e && !circuitOpen && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
     try {
       return withWasmBytes(e, bytes, (p, l) => e.orivelo_estimate_tokens(p, l) >>> 0);
     } catch (err) {
@@ -687,13 +808,34 @@ export function bloodValidateText(
   },
 ): BloodTextValidationResult {
   totalCalls++;
-  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
   const flags =
     (options?.rejectControlChars ? 1 : 0) |
     (options?.rejectEmpty ? 2 : 0) |
     (options?.checkDelimiters ? 4 : 0);
   const e = getActiveExports();
-  if (e && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
+  if (e && (typeof input === "string" ? input.length * 3 <= WASM_SCRATCH_CAPACITY : input.byteLength <= BLOOD_MAX_INPUT_BYTES)) {
+    try {
+      const mask = withWasmInput(
+        e,
+        input,
+        (p, l) => e.orivelo_validate_text(p, l, maxBytes >>> 0, flags >>> 0) >>> 0,
+      );
+      return {
+        ok: mask === 0,
+        mask,
+        tooLarge: (mask & 1) !== 0,
+        empty: (mask & 2) !== 0,
+        hasControlChars: (mask & 4) !== 0,
+        invalidUtf8: (mask & 8) !== 0,
+        unbalancedDelimiters: (mask & 16) !== 0,
+        engine: "blood-wasm",
+      };
+    } catch (err) {
+      tripCircuit(err);
+    }
+  }
+  const bytes = typeof input === "string" ? TEXT_ENCODER.encode(input) : input;
+  if (e && !circuitOpen && bytes.byteLength <= BLOOD_MAX_INPUT_BYTES) {
     try {
       const mask = withWasmBytes(
         e,
