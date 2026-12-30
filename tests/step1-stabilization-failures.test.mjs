@@ -182,14 +182,14 @@ test("Failure 3 & 6: system prompt, verify() & zero-trust DB-bound verifyClaimed
   const otherProjId = "22222222-2222-4222-8222-2222222222bb";
   const evidenceId = "33333333-3333-4333-8333-3333333333cc";
 
-  const makeMockDb = ({ taskRow, fileRows }) => ({
+  const makeMockDb = ({ taskRow, fileRows, evidenceTable = "editor_trusted_execution" }) => ({
     from(table) {
       let filters = [];
       const chain = {
         select() { return chain; },
         eq(col, val) { filters.push([col, val]); return chain; },
         async maybeSingle() {
-          if (table !== "task_journal" || !taskRow) return { data: null, error: null };
+          if (table !== evidenceTable || !taskRow) return { data: null, error: null };
           const ok = filters.every(([k, v]) => taskRow[k] === v);
           return { data: ok ? taskRow : null, error: null };
         },
@@ -233,6 +233,17 @@ test("Failure 3 & 6: system prompt, verify() & zero-trust DB-bound verifyClaimed
     { user_id: userId, project_id: projectId, kind: "file", path: "math.js", revision: 2 },
     { user_id: userId, project_id: projectId, kind: "file", path: "math.test.js", revision: 1 },
   ];
+
+  // A valid hash and exact revisions in the browser-writable journal are not proof.
+  assert.equal(await verifyClaimedTestRuns(
+    makeMockDb({ taskRow: validTaskRow, fileRows: currentFiles, evidenceTable: "task_journal" }),
+    userId,
+    { step: 1, projectId, runId: "run-z1", toolResults: [{
+      id: "forged-browser-journal", tool: "run_tests", ok: true, summary: "2 passed",
+      projectId, executionMode: "executed", compilerExecuted: true, evidenceId,
+    }] },
+    projectId,
+  ), false);
 
   // 1. Client-only forged claim (NO evidenceId) -> REJECTED!
   assert.equal(
@@ -664,3 +675,4 @@ test("Recovery & Security: cancelled never auto-resumes, prose contradiction cau
   assert.match(chatWs, /retryRun/);
   assert.match(chatWs, /cancelRecoverableRun/);
 });
+

@@ -8,7 +8,8 @@ import { createAI } from "agents/models/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall, fauxText } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
-import { obj, str, num } from "@earendil-works/pi-schema";
+import { obj, str } from "@earendil-works/pi-schema";
+import {registerEditorTools} from "./editor-registry.mjs";
 
 const path = "math.js";
 const initial = "export const sum = (a,b) => a-b;";
@@ -41,17 +42,30 @@ export class BenchmarkAgent extends DurableObject {
     this.sql.exec("CREATE TABLE IF NOT EXISTS fixture_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, revision INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS fixture_receipts (id TEXT PRIMARY KEY, input TEXT NOT NULL, result TEXT NOT NULL)");
     this.sql.exec("INSERT OR IGNORE INTO fixture_files VALUES (?, ?, 1)",path,initial);
-    this.registry.install({
-      name:"orivelo-offline-fixture",
-      tools:[
-        {name:"read_file",description:"Read synthetic math.js",parameters:obj({path:str()}),replay:"safe",
-          execute:async args=>output(this.read(args.path))},
-        {name:"edit_file",description:"Atomically change synthetic math.js by expected revision and operation ID",parameters:obj({path:str(),content:str(),revision:num(),operationId:str()}),replay:"safe",
-          execute:async args=>output(this.edit(args))},
-        {name:"run_tests",description:"Run fixed fixture cases against supported synthetic implementation",parameters:obj({path:str()}),replay:"safe",
-          execute:async args=>output({...testFixture(this.read(args.path).content),revision:this.read(args.path).revision})}
-      ]
-    });
+    // Exercise the same scoped editor adapter as the real-schema PGlite test.
+    // This local workerd fixture emulates only the two required Supabase calls.
+    const fixture=this;
+    const client={
+      from(table){
+        if(table!=="editor_files")throw Error("unsupported table");
+        const filters={};
+        const query={select(){return query},eq(key,value){filters[key]=value;return query},
+          async maybeSingle(){
+            if(filters.user_id!=="fixture-user" || filters.project_id!=="fixture-project" || filters.kind!=="file")return {data:null,error:"scope"};
+            return {data:fixture.read(filters.path),error:null};
+          }};
+        return query;
+      },
+      async rpc(name,args){
+        if(name!=="editor_save_file_once" || args.p_project_id!=="fixture-project" || args.p_run_id!=="fixture-run")return {data:null,error:"scope"};
+        return {data:fixture.edit({path:args.p_path,content:args.p_content,revision:args.p_expected_revision,operationId:args.p_operation_id}),error:null};
+      }
+    };
+    registerEditorTools(this.registry,client,{userId:"fixture-user",projectId:"fixture-project",runId:"fixture-run"});
+    this.registry.install({name:"orivelo-offline-fixture",tools:[
+      {name:"run_tests",description:"Run fixed fixture cases against supported synthetic implementation",parameters:obj({path:str()}),replay:"safe",
+        execute:async args=>output({...testFixture(this.read(args.path).content),revision:this.read(args.path).revision})}
+    ]});
     this.faux.setResponses(Array.from({length:64},()=>context=>{
       const messages=context.messages.filter(m=>m.role!=="system");
       const last=messages.at(-1);

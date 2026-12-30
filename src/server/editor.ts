@@ -321,7 +321,7 @@ export async function verifyClaimedEditorMutations(
  * Zero-trust execution evidence verification.
  * NEVER trusts client-supplied `ok`, `executionMode`, `compilerExecuted`, or test counts alone.
  * Every claimed executed `run_tests` / `run_file` MUST be backed by a persisted, SHA-256
- * verified `task_journal` row owned by `(userId, projectId)` whose recorded file revisions
+ * verified `editor_trusted_execution` row owned by `(userId, projectId)` whose recorded file revisions
  * EXACTLY match the current PostgreSQL `editor_files` revisions. Fails closed on any error.
  */
 export async function verifyClaimedTestRuns(
@@ -357,8 +357,9 @@ export async function verifyClaimedTestRuns(
     for (const r of runEntries) {
       const projectId = r.projectId!;
       const evidenceId = r.evidenceId!;
+      // Browser-journal rows are explicitly NOT trusted execution receipts.
       const { data: row, error } = await client
-        .from("task_journal")
+        .from("editor_trusted_execution")
         .select(
           "id,user_id,project_id,kind,status,step_index,completed_step_ids,has_mutations,checkpoint_sha256,checkpoint_json",
         )
@@ -428,3 +429,4 @@ export async function verifyClaimedTestRuns(
     return false;
   }
 }
+

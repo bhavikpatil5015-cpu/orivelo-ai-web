@@ -57,5 +57,37 @@ synthetic path/identity checks are not production authentication.
 6. Only then replace the current coding orchestration path (no parallel
    production engines). Do not alter unrelated functionality.
 
-No production API, worker configuration, inference, authentication, editor,
+No live production API, worker configuration, inference, authentication, editor,
 landing page, Supabase migration or data has been changed.
+
+## Follow-up: real editor schema integration (branch only)
+
+The harness now registers the shared `src/server/pi-editor-tools.ts` adapter
+for read/save, with a synthetic Supabase-shaped transport in local workerd.
+A separate PGlite test applies the **actual editor foundation migration** and
+the proposed additive `20261231001000_pi_editor_receipts.sql`, exercises
+the exact same adapter and RPC, and independently imports the repaired
+synthetic module in Node. Receipt ownership, expected revisions, duplicate
+operation replay, direct receipt write denial, protected paths and cross-user
+denial are tested. The receipt budget is bounded at 10,000 per project;
+retention and safe namespace lifecycle still need production design.
+
+The branch's execution verifier now queries a separate service-write-only
+trusted execution table, not the browser-writable journal. No trusted
+execution issuer is implemented: runtime claims fail closed. Browser reports
+remain available in the journal, but cannot unlock server verification.
+A hash of browser-provided fields is not proof of execution.
+
+Local result: three suites passed (real-schema PGlite, local workerd Pi,
+and legacy synthetic SQL fixture). Dry-run bundle 4319.79 KiB / gzip
+749.47 KiB. Synthetic workerd repair loop 1862 ms, restart recovery 1197 ms.
+These are machine-local wall-clock measurements, not production CPU or AI
+latency. The full application suite and authenticated live flows have not run.
+
+**Do not deploy or apply the new migration yet.** No live inference bridge,
+authenticated application route, Blood execution adapter, trusted runtime
+issuer or end-to-end durable project creation is connected. The current
+production orchestration remains in place; this is an incremental branch
+integration, not a replacement. Next gate: connect the existing metered
+native-tool inference API and authenticated run controller, then evaluate
+trusted execution and durability under real free quotas.
