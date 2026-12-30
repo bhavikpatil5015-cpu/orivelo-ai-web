@@ -5,6 +5,7 @@ import {
   BrowserActivityCard,
   BrowserLivePanel,
 } from "./browser/browser-activity-card";
+import { AgentApprovalCard } from "./agent-approval-card";
 import {
   Paperclip,
   Copy,
@@ -119,7 +120,12 @@ const CodeBlock = memo(function CodeBlock({
 
   const limit = streaming ? STREAM_HIGHLIGHT_LIMIT : STATIC_HIGHLIGHT_LIMIT;
   const highlighted = useMemo(() => {
-    if (language === "orivelo-browser" || !rawCode || rawCode.length > limit) {
+    if (
+      language === "orivelo-browser" ||
+      language === "orivelo-approval" ||
+      !rawCode ||
+      rawCode.length > limit
+    ) {
       return null;
     }
     return tokenizeCode(rawCode);
@@ -141,6 +147,12 @@ const CodeBlock = memo(function CodeBlock({
   if (language === "orivelo-browser" && rawCode.trim()) {
     return (
       <BrowserActivityCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
+    );
+  }
+
+  if (language === "orivelo-approval" && rawCode.trim()) {
+    return (
+      <AgentApprovalCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
   }
 
@@ -588,6 +600,27 @@ const StreamingMessage = memo(function StreamingMessage({
               )}
             </div>
           )
+        )}
+        {progress?.plan && progress.plan.length > 0 && (
+          <div
+            className="run-log"
+            role="status"
+            style={{ display: "grid", gap: 4, fontSize: 12 }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <strong>Agent plan</strong>
+              {progress.lifecycle && <span className="pill">{progress.lifecycle.replace(/_/g, " ")}</span>}
+            </div>
+            {progress.plan.map((s) => (
+              <div key={s.id} className="muted">
+                [{s.status}] {s.title}
+                {typeof s.durationMs === "number" ? ` · ${s.durationMs}ms` : ""}
+              </div>
+            ))}
+            {progress.replanReason && (
+              <div className="muted">Replan reason: {progress.replanReason}</div>
+            )}
+          </div>
         )}
         {hasContent && progress?.content && (
           <div className="markdown stream-markdown" dir="auto">

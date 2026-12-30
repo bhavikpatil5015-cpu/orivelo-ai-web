@@ -24,6 +24,7 @@ export function verify(
   options?: {
     allowSearchMentions?: boolean;
     allowBrowserMentions?: boolean;
+    verifiedTools?: string[];
   },
 ) {
   const reject = () =>
@@ -31,10 +32,13 @@ export function verify(
       502,
       "Could not validate the generated response. Retry with a narrower request.",
     );
+  const hasVerifiedExternalTool = Boolean(
+    options?.verifiedTools?.some((t) => t.startsWith("mcp.") || t.startsWith("plugin.")),
+  );
   const forbidden = (s: string) =>
     unsupportedInfraOnly.test(s) ||
     unsupportedTestRunOnly.test(s) ||
-    unsupportedFileEdits.test(s) ||
+    (!hasVerifiedExternalTool && unsupportedFileEdits.test(s)) ||
     (!options?.allowBrowserMentions && unsupportedBrowser.test(s)) ||
     (!options?.allowSearchMentions && unsupportedWithSearch.test(s));
 

@@ -8,9 +8,12 @@ import {
   Problem,
   privateHeaders,
 } from "@/server/security";
+import { MAX_DOCUMENT_BYTES } from "@/lib/file-intelligence";
+import { parseAttachment } from "@/server/file-parser";
 import { readFile } from "@/server/files";
 import { validateText } from "@/server/file-policy";
 import { privileged } from "@/server/privileged";
+import { saveGeneratedArtifact } from "@/server/tool-governance-store";
 export const POST = route(async (req) => {
   const { client, id } = await identity(req);
   const rl = await checkDistributedRateLimit("upload", id, 15, 60);
@@ -25,11 +28,35 @@ export const POST = route(async (req) => {
       },
     );
   }
-  const data = await bytes(req, 65536);
+  const params = new URL(req.url).searchParams;
   let name = "";
   try {
     name = decodeURIComponent(req.headers.get("x-filename") ?? "");
   } catch {}
+  if (params.get("parse") === "1") {
+    const data = await bytes(req, MAX_DOCUMENT_BYTES);
+    const parsed = await parseAttachment(name, data);
+    const artifact = parsed.text.trim()
+      ? await saveGeneratedArtifact(id, {
+          name: `${parsed.name}.extracted.txt`,
+          mimeType: "text/plain; charset=utf-8",
+          contentText: parsed.text.slice(0, 260_000),
+        }).catch(() => null)
+      : null;
+    return {
+      ok: true,
+      name: parsed.name,
+      kind: parsed.kind,
+      mimeType: parsed.mimeType,
+      bytes: parsed.bytes,
+      truncated: parsed.truncated,
+      metadata: parsed.metadata,
+      text: parsed.text,
+      ...(parsed.imageDataUrl ? { imageDataUrl: parsed.imageDataUrl } : {}),
+      ...(artifact ? { artifactId: artifact.id } : {}),
+    };
+  }
+  const data = await bytes(req, 65536);
   validateText(name, data);
   return privileged(client, id, { action: "upload", name, data });
 });

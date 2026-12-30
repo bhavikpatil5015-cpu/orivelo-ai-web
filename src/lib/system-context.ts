@@ -25,6 +25,11 @@ export interface VerifiedToolStatus {
   tavilyConfigured: boolean;
   browserEnabled: boolean;
   supabaseConfigured?: boolean;
+  mcpToolCount?: number;
+  pluginToolCount?: number;
+  memoryCount?: number;
+  staticAnalysisAvailable?: boolean;
+  documentGenerationAvailable?: boolean;
 }
 
 export interface OriveloSystemContext {
@@ -104,7 +109,7 @@ export function buildOriveloSystemPrompt(ctx: OriveloSystemContext): string {
 
   const lines = [
     `Orivelo AI (${ctx.mode}, Qwen 3.8 27B). Now: ${temporal.weekday}, ${temporal.date}, ${temporal.time} (${temporal.timezone}, ${temporal.isoDate}).`,
-    `Tools: web_search=${t.tavilyConfigured ? "available" : "unavailable"}, browser=${t.browserEnabled ? "enabled" : "disabled"}, db=${t.supabaseConfigured === false ? "offline" : "supabase"}.`,
+    `Tools: web_search=${t.tavilyConfigured ? "available" : "unavailable"}, browser=${t.browserEnabled ? "enabled" : "disabled"}, db=${t.supabaseConfigured === false ? "offline" : "supabase"}${t.mcpToolCount ? `, mcp_tools=${t.mcpToolCount}` : ""}${t.pluginToolCount ? `, plugin_tools=${t.pluginToolCount}` : ""}${t.memoryCount ? `, memory_items=${t.memoryCount}` : ""}${t.staticAnalysisAvailable ? ", static_code_analysis=available" : ""}${t.documentGenerationAvailable ? ", doc_generate=available" : ""}.`,
     `No IDE, code editor, terminal, sandbox, shell, automations, or code execution. Provide coding assistance, generation, analysis, and debugging directly in chat as text only. Never claim you ran code, executed tests, ran commands, edited files, browsed, scheduled automations, or deployed unless verified by actual tool evidence.`,
     `Understand the user's intended meaning, conversational context, informal expressions, spelling mistakes and mixed-language inputs. Respond naturally in the user's language, script and conversational style unless explicitly requested otherwise.${prefLang}`,
     `Be accurate, natural, and direct (no robotic filler, generic disclaimers, or unrequested tutorials). Never misread clock times like "1 bje" as dates (e.g. Dec 1); if AM/PM or task details are missing, ask one concise question. Never fabricate facts, dates, citations, or URLs; say plainly if unsure or if a capability is unavailable.`,

@@ -4,6 +4,13 @@ import {
   nextReconnectDelayMs,
   type RuntimeSSEEvent,
 } from "./sse.ts";
+import {
+  classifyFileKind,
+  isSafeAttachmentFilename,
+  MAX_DOCUMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_TEXT_FILE_BYTES,
+} from "./file-intelligence.ts";
 import type { BrowserStreamState } from "./browser";
 import type { Job } from "../server/agent";
 
@@ -42,6 +49,11 @@ export type Progress = {
   sessionId?: string;
   seq?: number;
   browser?: BrowserStreamState;
+  lifecycle?: string;
+  plan?: RuntimeSSEEvent["plan"];
+  toolCall?: RuntimeSSEEvent["toolCall"];
+  pendingApproval?: RuntimeSSEEvent["pendingApproval"];
+  replanReason?: string;
 };
 
 export interface GenerateOptions {
@@ -154,6 +166,11 @@ export async function generateText(
       stage = "Starting";
     let site: string | undefined, image: string | undefined;
     let browser: BrowserStreamState | undefined;
+    let lifecycle: string | undefined;
+    let plan: RuntimeSSEEvent["plan"];
+    let toolCall: RuntimeSSEEvent["toolCall"];
+    let pendingApproval: RuntimeSSEEvent["pendingApproval"];
+    let replanReason: string | undefined;
     const steps: string[] = [];
     const makeStreamError = (message: string, retryable = true) =>
       Object.assign(new Error(message), {
@@ -179,6 +196,11 @@ export async function generateText(
         if (event.error) throw makeStreamError(event.error, false);
         if (event.reset) content = "";
         if (event.browser) browser = event.browser;
+        if (event.lifecycle) lifecycle = event.lifecycle;
+        if (event.plan) plan = event.plan;
+        if (event.toolCall) toolCall = event.toolCall;
+        if (event.pendingApproval) pendingApproval = event.pendingApproval;
+        if (event.replanReason) replanReason = event.replanReason;
         if (event.stage) {
           stage = event.stage;
           if (steps.at(-1) !== stage) steps.push(stage);
@@ -193,13 +215,18 @@ export async function generateText(
           if (content) return content;
           throw makeStreamError("AI returned an empty response. Please retry.");
         }
-        if (event.stage || event.delta || event.reset || event.browser) {
+        if (event.stage || event.delta || event.reset || event.browser || event.lifecycle || event.toolCall || event.pendingApproval) {
           report({
             stage,
             content,
             site,
             image,
             browser,
+            lifecycle,
+            plan,
+            toolCall,
+            pendingApproval,
+            replanReason,
             steps: steps.slice(-12),
             sessionId: event.sessionId ?? requestId,
             seq: event.seq,
@@ -246,11 +273,24 @@ export function upload(
 ) {
   return new Promise<string>((resolve, reject) => {
     signal.throwIfAborted();
-    if (file.size > 65536 || !file.size || !/\.(txt|csv|md)$/i.test(file.name))
-      throw Error("Choose TXT, MD or CSV files up to 64 KiB.");
+    if (!file.size || !isSafeAttachmentFilename(file.name)) {
+      throw Error("Unsupported or unsafe attachment file type.");
+    }
+    const kind = classifyFileKind(file.name);
+    const maxBytes =
+      kind === "image"
+        ? MAX_IMAGE_BYTES
+        : kind === "pdf" || kind === "docx" || kind === "xlsx"
+          ? MAX_DOCUMENT_BYTES
+          : MAX_TEXT_FILE_BYTES;
+    if (file.size > maxBytes) {
+      throw Error(`"${file.name}" exceeds the ${Math.round(maxBytes / 1024)} KiB limit.`);
+    }
+    const isLegacySmallText =
+      file.size <= 65536 && /^[\p{L}\p{N}_ -]{1,100}\.(txt|csv|md)$/iu.test(file.name);
     const req = new XMLHttpRequest();
-    req.open("POST", "/api/files");
-    req.timeout = 30000;
+    req.open("POST", isLegacySmallText ? "/api/files" : "/api/files?parse=1");
+    req.timeout = 45000;
     req.setRequestHeader("x-forge-user", user);
     req.setRequestHeader("x-filename", encodeURIComponent(file.name));
     const abort = () => req.abort();
@@ -272,7 +312,8 @@ export function upload(
       }
       try {
         const data = JSON.parse(req.responseText);
-        if (req.status === 200 && data.id) resolve(data.id);
+        const resolvedId = data.id ?? data.artifactId;
+        if (req.status === 200 && resolvedId) resolve(resolvedId);
         else reject(Error(data.error || "Upload rejected."));
       } catch {
         reject(Error("Upload interrupted."));

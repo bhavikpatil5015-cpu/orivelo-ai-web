@@ -1,12 +1,19 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { ArrowUp, Paperclip, Plus, Square, X } from "lucide-react";
 import type { Chat } from "./use-conversations";
+import {
+  ALL_SUPPORTED_EXTS,
+  classifyFileKind,
+  isSafeAttachmentFilename,
+  MAX_DOCUMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_TEXT_FILE_BYTES,
+} from "@/lib/file-intelligence";
 import { MAX_PROMPT_CHARS, type Mode } from "@/lib/workspace";
 import { ModelPickerButton } from "./model-picker";
 
 const MAX_FILES = 3;
-const MAX_FILE_BYTES = 65536;
-const FILE_NAME_RE = /^([\p{L}\p{N}_ -]{1,100})\.(txt|csv|md)$/iu;
+const ACCEPT_ATTR = ALL_SUPPORTED_EXTS.map((e) => `.${e}`).join(",");
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -85,12 +92,19 @@ export function Composer({
         rejectedReason = `You can attach up to ${MAX_FILES} files per message.`;
         break;
       }
-      if (!file.size || file.size > MAX_FILE_BYTES) {
-        rejectedReason = `"${file.name}" must be nonempty and at most 64 KiB.`;
+      if (!isSafeAttachmentFilename(file.name)) {
+        rejectedReason = `"${file.name}" is not a supported document, code, or image file.`;
         continue;
       }
-      if (!FILE_NAME_RE.test(file.name)) {
-        rejectedReason = `"${file.name}" must be a TXT, MD, or CSV file with a simple filename.`;
+      const kind = classifyFileKind(file.name);
+      const maxBytes =
+        kind === "image"
+          ? MAX_IMAGE_BYTES
+          : kind === "pdf" || kind === "docx" || kind === "xlsx"
+            ? MAX_DOCUMENT_BYTES
+            : MAX_TEXT_FILE_BYTES;
+      if (!file.size || file.size > maxBytes) {
+        rejectedReason = `"${file.name}" must be nonempty and at most ${Math.round(maxBytes / 1024)} KiB.`;
         continue;
       }
       const duplicate = accepted.some(
@@ -142,7 +156,7 @@ export function Composer({
             <input
               ref={fileRef}
               type="file"
-              accept=".txt,.md,.csv,text/plain,text/markdown,text/csv"
+              accept={ACCEPT_ATTR}
               multiple
               hidden
               onChange={(e) => {
@@ -154,7 +168,7 @@ export function Composer({
               type="button"
               className="cmp-icon-btn"
               aria-label="Attach files"
-              title="Attach TXT, MD, or CSV (max 3 files, 64 KiB each)"
+              title="Attach PDF, DOCX, XLSX, CSV, JSON, MD, code, or images (max 3 files)"
               disabled={files.length >= MAX_FILES}
               onClick={() => fileRef.current?.click()}
             >

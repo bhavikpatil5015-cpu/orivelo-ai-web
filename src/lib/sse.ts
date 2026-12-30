@@ -47,6 +47,34 @@ export interface RuntimeSSEEvent {
   capabilities?: string[];
   roles?: string[];
   turns?: number;
+  lifecycle?: string;
+  replanReason?: string;
+  evidenceCount?: number;
+  plan?: Array<{
+    id: string;
+    title: string;
+    toolName?: string;
+    status: string;
+    durationMs?: number;
+    verificationNote?: string;
+  }>;
+  toolCall?: {
+    callId: string;
+    toolName: string;
+    source: string;
+    status: string;
+    durationMs?: number;
+    summary?: string;
+  };
+  pendingApproval?: {
+    approvalId: string;
+    toolName: string;
+    source: string;
+    riskLevel: string;
+    reason: string;
+    argsPreview: Record<string, unknown>;
+    expiresAt: string;
+  };
 }
 
 /**

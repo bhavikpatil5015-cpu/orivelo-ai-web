@@ -1,4 +1,5 @@
 import { bloodValidateText } from "@/lib/blood/runtime";
+import { formatMemoriesForPrompt } from "@/lib/memory";
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { checkResearchAccess } from "@/server/research";
 import { verify } from "@/server/verification";
@@ -16,10 +17,17 @@ import {
   complete,
   context,
   sanitizeErrorMessage,
+  type ToolDefinition,
   type Turn,
 } from "@/server/intelligence";
 import { job, orchestrate } from "@/server/agent";
+import { runAutonomousAgentLoop, shouldUseAgentToolLoop } from "@/server/agent-loop";
+import { registerBuiltinTools } from "@/server/builtin-tools";
 import { documentText } from "@/server/files";
+import { registerUserMcpTools } from "@/server/mcp-store";
+import { searchUserMemories } from "@/server/memory-store";
+import { registerUserPluginTools } from "@/server/plugin-store";
+import { UniversalToolEngine } from "@/server/tool-engine";
 import {
   reserve,
   finish,
@@ -143,18 +151,68 @@ export const POST = route(async (req) => {
     { catalog: catalogModels, signal: req.signal },
   );
   const routeDecision = routePlanInitial.decision;
-  const toolStatus: VerifiedToolStatus = {
-    tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
-    browserEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
-    supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
+  // Load user-specific dynamic memory & external tool registries in parallel.
+  const toolEngine = new UniversalToolEngine();
+  const [relevantMemories, mcpReg, pluginReg] = await Promise.all([
+    runPrefs.shareContext !== false
+      ? searchUserMemories(id, input.prompt, { maxItems: 6, maxChars: 1400 }).catch(() => [])
+      : Promise.resolve([]),
+    registerUserMcpTools(id, toolEngine).catch(() => ({
+      serverCount: 0,
+      toolCount: 0,
+      permissions: {},
+    })),
+    registerUserPluginTools(id, toolEngine).catch(() => ({
+      pluginCount: 0,
+      toolCount: 0,
+      permissions: {},
+    })),
+  ]);
+  const memoryBlock = relevantMemories.length
+    ? formatMemoriesForPrompt(relevantMemories)
+    : "";
+  const key = input.request;
+  const tavilyConfigured = Boolean(process.env.TAVILY_API_KEY?.trim());
+  const browserEnabled = process.env.ORIVELO_BROWSER_FREE === "1";
+  registerBuiltinTools(toolEngine, {
+    tavilyConfigured,
+    browserEnabled,
+    searchQuotaCheck: () => checkSearchQuota(id),
+    searchQuotaRecord: () => recordSearchUsage(id, key),
+  });
+  const mergedPermissions = {
+    ...mcpReg.permissions,
+    ...pluginReg.permissions,
   };
+  const hasExternalTools = mcpReg.toolCount + pluginReg.toolCount > 0;
+  const toolStatus: VerifiedToolStatus = {
+    tavilyConfigured,
+    browserEnabled,
+    supabaseConfigured: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
+    mcpToolCount: mcpReg.toolCount,
+    pluginToolCount: pluginReg.toolCount,
+    memoryCount: relevantMemories.length,
+    staticAnalysisAvailable: true,
+    documentGenerationAvailable: true,
+  };
+  const useAgentToolLoop =
+    Boolean(workersAiReady) &&
+    shouldUseAgentToolLoop({
+      kind: input.kind,
+      prompt: input.prompt,
+      structured: input.structured,
+      hasExternalTools,
+      hasFiles: input.files.length > 0,
+    });
   const pipeline = orchestrate(input, history, {
     classification: routeDecision.classification,
     toolStatus,
     preferredLanguage: runPrefs.language,
     userId: id,
   });
-  checkResearchAccess(pipeline.web);
+  if (!useAgentToolLoop) {
+    checkResearchAccess(pipeline.web);
+  }
 
   if (!pipeline.web && !workersAiReady) {
     throw new Problem(503, "Workers AI binding (AI) unavailable.", {
@@ -163,7 +221,6 @@ export const POST = route(async (req) => {
   }
 
   const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
-  const key = input.request;
 
   await reserve(id, key, input.kind);
 
@@ -240,9 +297,103 @@ export const POST = route(async (req) => {
               ),
             ),
           );
+          const docsWithMemory = memoryBlock ? [memoryBlock, ...docs] : docs;
+          let verifiedToolNames: string[] = [];
+          if (useAgentToolLoop) {
+            const loopOutcome = await runAutonomousAgentLoop({
+              taskId: key,
+              userId: id,
+              conversationId: input.conversation,
+              goal: input.prompt,
+              engine: toolEngine,
+              permissions: mergedPermissions,
+              maxRounds: 2,
+              signal,
+              onEvent: (ev) => send({ event: "agent_lifecycle", ...ev }),
+              planner: async ({ goal, availableTools, workingMemory, previousResults, replanReason }) => {
+                const toolDefs: ToolDefinition[] = availableTools.slice(0, 16).map((t) => ({
+                  type: "function",
+                  function: {
+                    name: t.name,
+                    description: t.description.slice(0, 300),
+                    parameters: t.inputSchema,
+                  },
+                }));
+                const plannerMsgs: Turn[] = [
+                  {
+                    role: "system",
+                    content:
+                      "You are Orivelo Agent tool selector. Decide which authorized tools to call to fulfill the user goal, or return no tool calls if you already have sufficient verified evidence.",
+                  },
+                  {
+                    role: "user",
+                    content: JSON.stringify({
+                      goal,
+                      ...(replanReason ? { replanReason } : {}),
+                      completedSteps: workingMemory.completedStepIds,
+                      previousResults: previousResults.map((r) => ({
+                        tool: r.toolName,
+                        status: r.status,
+                        summary: r.evidence.summary,
+                      })),
+                    }),
+                  },
+                ];
+                const planResp = await complete(
+                  plannerMsgs,
+                  signal,
+                  () => {},
+                  false,
+                  id,
+                  DEFAULT_WORKERS_AI_MODEL,
+                  { tools: toolDefs, toolChoice: "auto", actionTurn: true, allowContinuation: false },
+                );
+                const calls = (planResp.toolCalls ?? []).slice(0, 4).map((tc, idx) => {
+                  let parsedArgs: Record<string, unknown> = {};
+                  try {
+                    const obj = JSON.parse(tc.function.arguments || "{}");
+                    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+                      parsedArgs = obj as Record<string, unknown>;
+                    }
+                  } catch {
+                    parsedArgs = {};
+                  }
+                  return {
+                    callId: tc.id || `call_${idx + 1}`,
+                    toolName: tc.function.name,
+                    args: parsedArgs,
+                  };
+                });
+                return {
+                  calls,
+                  done: calls.length === 0,
+                  plan: calls.map((c) => ({ id: c.callId, title: c.toolName, toolName: c.toolName })),
+                };
+              },
+            });
+            verifiedToolNames = loopOutcome.evidence
+              .filter((e) => e.status === "ok" && e.verified)
+              .map((e) => e.toolName);
+            if (loopOutcome.status === "awaiting_approval" && loopOutcome.pendingApprovals.length > 0) {
+              const ap = loopOutcome.pendingApprovals[0]!;
+              send({
+                event: "approval_required",
+                lifecycle: "awaiting_approval",
+                stage: `Waiting for approval (${ap.toolName})`,
+                pendingApproval: ap,
+                delta: `\`\`\`orivelo-approval\n${JSON.stringify(ap)}\n\`\`\`\n`,
+              });
+              await finish(id, key, "done");
+              send({ event: "task_completed", done: true });
+              return;
+            }
+            if (loopOutcome.evidenceDigest) {
+              docsWithMemory.push(loopOutcome.evidenceDigest);
+            }
+          }
           const result = await pipeline.run(
             JSON.stringify([id, input.conversation]),
-            docs,
+            docsWithMemory,
             [runPrefs.language, runPrefs.instructions, projectLabel]
               .filter(Boolean)
               .join(". "),
@@ -401,10 +552,13 @@ export const POST = route(async (req) => {
                   answer.text,
                   input.structured && last,
                   last ? proposal : undefined,
-                  verifiedResearch
+                  verifiedResearch || verifiedToolNames.length > 0
                     ? {
-                        allowSearchMentions: true,
-                        allowBrowserMentions: pipeline.useAutonomousBrowserFlow,
+                        allowSearchMentions:
+                          Boolean(verifiedResearch) || verifiedToolNames.includes("web.search"),
+                        allowBrowserMentions:
+                          pipeline.useAutonomousBrowserFlow || verifiedToolNames.includes("browser.task"),
+                        verifiedTools: verifiedToolNames,
                       }
                     : undefined,
                 );

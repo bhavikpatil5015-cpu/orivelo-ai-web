@@ -1,0 +1,144 @@
+"use client";
+
+import { useState } from "react";
+import { Check, ShieldAlert, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { api } from "@/lib/cloud";
+import type { ToolPendingApproval } from "@/lib/tools";
+
+export function AgentApprovalCard({
+  rawJson,
+  userId,
+}: {
+  rawJson: string;
+  userId?: string;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [renderedAt] = useState(() => Date.now());
+  const [outcome, setOutcome] = useState<{
+    status: "ok" | "denied" | "error";
+    text: string;
+  } | null>(null);
+
+  let approval: ToolPendingApproval | null = null;
+  try {
+    const parsed = JSON.parse(rawJson) as ToolPendingApproval;
+    if (parsed && typeof parsed.approvalId === "string" && typeof parsed.toolName === "string") {
+      approval = parsed;
+    }
+  } catch {
+    approval = null;
+  }
+
+  if (!approval) {
+    return (
+      <div className="card task-panel" style={{ fontSize: 12.5 }}>
+        Invalid approval request payload.
+      </div>
+    );
+  }
+
+  const expired =
+    Number.isFinite(Date.parse(approval.expiresAt)) &&
+    Date.parse(approval.expiresAt) <= renderedAt;
+
+  async function decide(decision: "approve" | "deny") {
+    if (!approval || !userId || busy || outcome) return;
+    setBusy(true);
+    try {
+      const res = await api(userId, "agent/approve", "POST", {
+        approvalId: approval.approvalId,
+        decision,
+      });
+      if (decision === "deny") {
+        setOutcome({ status: "denied", text: `Denied ${approval.toolName}. No action ran.` });
+      } else if (res?.ok) {
+        setOutcome({
+          status: "ok",
+          text: res.summary || `Executed ${approval.toolName} (${res.durationMs ?? 0}ms).`,
+        });
+      } else {
+        setOutcome({
+          status: "error",
+          text: res?.error || `Execution ended with status: ${res?.status ?? "error"}.`,
+        });
+      }
+    } catch (err) {
+      setOutcome({
+        status: "error",
+        text: err instanceof Error ? err.message : "Approval request failed.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div
+      className="card task-panel"
+      role="region"
+      aria-label={`Tool approval request for ${approval.toolName}`}
+      style={{ display: "grid", gap: 10, margin: "8px 0" }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+          <ShieldAlert size={14} aria-hidden="true" />
+          Approval required · <code>{approval.toolName}</code>
+        </strong>
+        <span className="pill">{approval.riskLevel} risk</span>
+      </div>
+      <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
+        {approval.reason}
+      </p>
+      {approval.argsPreview && Object.keys(approval.argsPreview).length > 0 && (
+        <pre
+          className="code-block"
+          dir="ltr"
+          style={{
+            margin: 0,
+            padding: 8,
+            fontSize: 11.5,
+            border: "1px solid var(--color-rule)",
+            borderRadius: "var(--r-md)",
+          }}
+        >
+          {JSON.stringify(approval.argsPreview, null, 2)}
+        </pre>
+      )}
+      {outcome ? (
+        <p
+          role="status"
+          style={{
+            margin: 0,
+            fontSize: 12.5,
+            color: outcome.status === "error" ? "var(--danger)" : "inherit",
+          }}
+        >
+          {outcome.text}
+        </p>
+      ) : expired ? (
+        <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+          This single-use approval request has expired. Re-run the task to request a new one.
+        </p>
+      ) : (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <Button
+            size="sm"
+            disabled={busy || !userId}
+            onClick={() => void decide("approve")}
+          >
+            <Check size={13} /> {busy ? "Working…" : "Approve & Run Once"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || !userId}
+            onClick={() => void decide("deny")}
+          >
+            <X size={13} /> Deny
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}

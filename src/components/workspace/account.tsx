@@ -15,10 +15,12 @@ import {
   Lock,
   LogOut,
   Palette,
+  Plug,
   RefreshCw,
   Search,
   Shield,
   Sliders,
+  Sparkles,
   Trash2,
   User,
   WifiOff,
@@ -33,6 +35,8 @@ import { ProfileSection } from "./settings/profile-section";
 import { DiagnosticsSection } from "./settings/diagnostics-section";
 import { UsageSection } from "./settings/usage-section";
 import { DataControlsSection } from "./settings/data-controls-section";
+import { IntegrationsSection } from "./settings/integrations-section";
+import { MemorySection } from "./settings/memory-section";
 import type { OriveloState, Update } from "@/lib/workspace";
 
 const LANGUAGE_SUGGESTIONS = [
@@ -155,6 +159,8 @@ type Category =
   | "general"
   | "appearance"
   | "intelligence"
+  | "integrations"
+  | "memory"
   | "usage"
   | "diagnostics"
   | "data-controls"
@@ -167,6 +173,8 @@ const categories: { id: Category; label: string; icon: typeof User }[] = [
   { id: "general", label: "General", icon: Sliders },
   { id: "appearance", label: "Appearance", icon: Palette },
   { id: "intelligence", label: "Intelligence", icon: BrainCircuit },
+  { id: "integrations", label: "Integrations", icon: Plug },
+  { id: "memory", label: "Memory", icon: Sparkles },
   { id: "usage", label: "Usage", icon: Activity },
   { id: "diagnostics", label: "Diagnostics", icon: Activity },
   { id: "data-controls", label: "Data Controls", icon: Trash2 },
@@ -675,6 +683,10 @@ export function Settings({
             }
           />
         )}
+
+        {category === "integrations" && <IntegrationsSection user={user} />}
+
+        {category === "memory" && <MemorySection user={user} />}
 
         {category === "privacy" && (
           <>

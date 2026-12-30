@@ -1,4 +1,11 @@
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
+import {
+  classifyFileKind,
+  isSafeAttachmentFilename,
+  MAX_DOCUMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_TEXT_FILE_BYTES,
+} from "@/lib/file-intelligence";
 import { makeId } from "@/lib/workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { generateText, upload, type Progress } from "@/lib/orivelo-service";
@@ -224,6 +231,11 @@ export function useConversations(
             currentMeta.stage !== nextMeta.stage ||
             currentMeta.site !== nextMeta.site ||
             currentMeta.image !== nextMeta.image ||
+            currentMeta.lifecycle !== nextMeta.lifecycle ||
+            currentMeta.toolCall?.callId !== nextMeta.toolCall?.callId ||
+            currentMeta.toolCall?.status !== nextMeta.toolCall?.status ||
+            currentMeta.pendingApproval?.approvalId !== nextMeta.pendingApproval?.approvalId ||
+            (currentMeta.plan?.length ?? 0) !== (nextMeta.plan?.length ?? 0) ||
             currentMeta.browser?.step !== nextMeta.browser?.step ||
             currentMeta.browser?.status !== nextMeta.browser?.status ||
             (currentMeta.steps?.length ?? 0) !== (nextMeta.steps?.length ?? 0);
@@ -392,15 +404,20 @@ export function useConversations(
         `Use at most ${MAX_PROMPT_CHARS.toLocaleString()} characters and three attachments.`,
       );
     if (
-      draft.files.some(
-        (file) =>
-          !file.size ||
-          file.size > 65536 ||
-          !/^([\p{L}\p{N}_ -]{1,100})\.(txt|csv|md)$/iu.test(file.name),
-      )
+      draft.files.some((file) => {
+        if (!file.size || !isSafeAttachmentFilename(file.name)) return true;
+        const kind = classifyFileKind(file.name);
+        const cap =
+          kind === "image"
+            ? MAX_IMAGE_BYTES
+            : kind === "pdf" || kind === "docx" || kind === "xlsx"
+              ? MAX_DOCUMENT_BYTES
+              : MAX_TEXT_FILE_BYTES;
+        return file.size > cap;
+      })
     )
       return flash(
-        "Choose nonempty TXT, MD or CSV files with simple names up to 64 KiB.",
+        "Choose supported PDF, DOCX, XLSX, CSV, JSON, MD, code, or image files within size limits.",
       );
     lastSubmissionRef.current = { key: submissionSig, at: nowMs };
     const lastMessage = current?.messages.at(-1);
