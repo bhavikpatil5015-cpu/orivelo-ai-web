@@ -467,3 +467,48 @@ export async function idbDeleteAgentRunCheckpoint(
     }
   });
 }
+
+export async function idbListAgentRunCheckpoints(
+  userId: string,
+): Promise<Array<{ conversationId: string; checkpoint: AgentRunCheckpoint }>> {
+  const prefix = `${userId}::`;
+  const db = await openDb();
+  if (!db) {
+    const out: Array<{ conversationId: string; checkpoint: AgentRunCheckpoint }> = [];
+    for (const [k, found] of memoryAgentRuns.entries()) {
+      if (!k.startsWith(prefix)) continue;
+      const copy: Partial<StoredAgentRun> = { ...found };
+      const conversationId = found.conversationId;
+      delete copy._key;
+      delete copy.conversationId;
+      out.push({ conversationId, checkpoint: copy as AgentRunCheckpoint });
+    }
+    return out.sort((a, b) =>
+      b.checkpoint.recordedAt.localeCompare(a.checkpoint.recordedAt),
+    );
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AGENT_RUNS, "readonly");
+      const req = tx.objectStore(STORE_AGENT_RUNS).getAll();
+      req.onsuccess = () => {
+        const list = ((req.result ?? []) as StoredAgentRun[])
+          .filter((r) => r.userId === userId)
+          .map((found) => {
+            const conversationId = found.conversationId;
+            const copy: Partial<StoredAgentRun> = { ...found };
+            delete copy._key;
+            delete copy.conversationId;
+            return { conversationId, checkpoint: copy as AgentRunCheckpoint };
+          })
+          .sort((a, b) =>
+            b.checkpoint.recordedAt.localeCompare(a.checkpoint.recordedAt),
+          );
+        resolve(list);
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}

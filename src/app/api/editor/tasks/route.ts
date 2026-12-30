@@ -48,11 +48,27 @@ const finishSchema = z.object({
   lastError: z.string().max(1000).nullable().optional(),
 });
 
+const recordEvidenceSchema = z.object({
+  action: z.literal("record_evidence"),
+  projectId: z.string().uuid(),
+  runId: z.string().max(120).optional(),
+  tool: z.enum(["run_file", "run_tests"]),
+  entryPath: z.string().max(240).optional(),
+  executionMode: z.enum(["executed", "static-preflight-only", "unsupported"]),
+  compilerExecuted: z.boolean(),
+  ok: z.boolean(),
+  exitCode: z.int().min(0).max(255).optional(),
+  passed: z.int().min(0).max(1000).default(0),
+  failed: z.int().min(0).max(1000).default(0),
+  error: z.string().max(500).optional(),
+});
+
 const postSchema = z.discriminatedUnion("action", [
   createSchema,
   checkpointSchema,
   recoverSchema,
   finishSchema,
+  recordEvidenceSchema,
 ]);
 
 import { uuidSchema } from "@/server/editor";
@@ -130,6 +146,72 @@ export const POST = route(async (req) => {
       workerId: payload.workerId ?? `recover-${crypto.randomUUID().slice(0, 8)}`,
       limit: payload.limit ?? 10,
     });
+  }
+
+  if (payload.action === "record_evidence") {
+    const { data: proj } = await client
+      .from("editor_projects")
+      .select("id")
+      .eq("user_id", id)
+      .eq("id", payload.projectId)
+      .maybeSingle();
+    if (!proj) throw new Problem(404, "Project not found.");
+
+    // Independently read EXACT current file revisions from PostgreSQL via RLS — never trust client revisions.
+    const { data: currentFiles, error: filesErr } = await client
+      .from("editor_files")
+      .select("path,revision")
+      .eq("user_id", id)
+      .eq("project_id", payload.projectId)
+      .eq("kind", "file");
+    if (filesErr) throw new Problem(503, "Could not snapshot project revisions.");
+    const fileRevisions: Record<string, number> = {};
+    for (const row of currentFiles ?? []) {
+      fileRevisions[String(row.path)] = Number(row.revision ?? 1);
+    }
+
+    const evidencePayload: Record<string, unknown> = {
+      runId: payload.runId ?? null,
+      tool: payload.tool,
+      entryPath: payload.entryPath ?? null,
+      executionMode: payload.executionMode,
+      compilerExecuted: payload.compilerExecuted,
+      runtimeSource: "browser-sandbox",
+      ok: payload.ok,
+      exitCode: payload.exitCode ?? (payload.ok ? 0 : 1),
+      passed: payload.passed,
+      failed: payload.failed,
+      fileRevisions,
+      ...(payload.error ? { error: payload.error } : {}),
+    };
+    const created = await createDurableTask({
+      userId: id,
+      projectId: payload.projectId,
+      kind: "regression_run",
+      maxAttempts: 1,
+      leaseOwner: `evidence-${id.slice(0, 8)}`,
+      payload: evidencePayload,
+    });
+    if (!created.available || !created.task) {
+      return { available: false, evidenceId: null, fileRevisions };
+    }
+    const status =
+      payload.ok && payload.executionMode === "executed" && payload.compilerExecuted
+        ? "completed"
+        : "failed";
+    await finishDurableTask({
+      userId: id,
+      taskId: created.task.id,
+      fencingToken: created.task.fencingToken,
+      status,
+      lastError: payload.error ?? null,
+    });
+    return {
+      available: true,
+      evidenceId: created.task.id,
+      fileRevisions,
+      status,
+    };
   }
 
   const ok = await finishDurableTask({

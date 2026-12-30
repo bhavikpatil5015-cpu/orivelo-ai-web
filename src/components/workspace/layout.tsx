@@ -252,6 +252,55 @@ export function Workspace({
         summary,
         ...extra,
       });
+      const recordExecutionEvidence = async (params: {
+        projectId: string;
+        tool: "run_file" | "run_tests";
+        entryPath?: string;
+        executionMode: "executed" | "static-preflight-only" | "unsupported";
+        compilerExecuted: boolean;
+        ok: boolean;
+        exitCode?: number;
+        passed: number;
+        failed: number;
+        error?: string;
+      }): Promise<{ evidenceId?: string; fileRevisions?: Record<string, number> }> => {
+        const proj = editor.getProjectById(params.projectId);
+        if (!proj || proj.localOnly) return {};
+        try {
+          const evRes = await fetch("/api/editor/tasks", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-forge-user": userId,
+            },
+            body: JSON.stringify({
+              action: "record_evidence",
+              projectId: params.projectId,
+              tool: params.tool,
+              entryPath: params.entryPath,
+              executionMode: params.executionMode,
+              compilerExecuted: params.compilerExecuted,
+              ok: params.ok,
+              exitCode: params.exitCode,
+              passed: params.passed,
+              failed: params.failed,
+              error: params.error?.slice(0, 480),
+            }),
+          });
+          if (!evRes.ok) return {};
+          const evData = (await evRes.json()) as {
+            available?: boolean;
+            evidenceId?: string | null;
+            fileRevisions?: Record<string, number>;
+          };
+          return {
+            ...(evData.available && evData.evidenceId ? { evidenceId: evData.evidenceId } : {}),
+            ...(evData.fileRevisions ? { fileRevisions: evData.fileRevisions } : {}),
+          };
+        } catch {
+          return {};
+        }
+      };
 
       switch (call.tool) {
         case "create_project": {
@@ -927,6 +976,18 @@ export function Workspace({
               summary: modeLabel,
             })}`,
           );
+          const evBinding = await recordExecutionEvidence({
+            projectId,
+            tool: "run_file",
+            entryPath: call.path,
+            executionMode: res.executionMode,
+            compilerExecuted: res.compilerExecuted,
+            ok: res.ok,
+            exitCode: res.exitCode,
+            passed: res.ok && res.executionMode === "executed" ? 1 : 0,
+            failed: !res.ok && res.executionMode === "executed" ? 1 : 0,
+            error: res.stderr.length > 0 ? res.stderr.join("\n") : undefined,
+          });
           return {
             ok: res.ok,
             result: makeResult(res.ok, modeLabel, {
@@ -934,6 +995,7 @@ export function Workspace({
               path: call.path,
               executionMode: res.executionMode,
               compilerExecuted: res.compilerExecuted,
+              ...evBinding,
               ...(res.stderr.length > 0 ? { error: res.stderr.join("\n").slice(0, 350) } : {}),
             }),
             markdown: parts.join(""),
@@ -993,6 +1055,17 @@ export function Workspace({
               : `${bloodRes.filter((r) => r.passed).length} static clean, ${bloodRes.filter((r) => !r.passed).length} issue(s) (compiler not executed)`;
           const execMode: EditorToolExecutionResult["executionMode"] =
             jsRes.length > 0 ? "executed" : "static-preflight-only";
+          const evBinding = await recordExecutionEvidence({
+            projectId,
+            tool: "run_tests",
+            executionMode: execMode,
+            compilerExecuted: jsRes.length > 0,
+            ok: report.ok,
+            exitCode: report.ok ? 0 : 1,
+            passed: jsPass,
+            failed: jsFail,
+            error: report.totalFailed > 0 ? details.join("; ") : undefined,
+          });
           return {
             ok: report.ok,
             result: makeResult(report.ok, summary, {
@@ -1001,6 +1074,7 @@ export function Workspace({
               compilerExecuted: jsRes.length > 0,
               testsPassed: jsPass,
               testsFailed: jsFail,
+              ...evBinding,
               ...(report.totalFailed > 0
                 ? { error: details.join("; ").slice(0, 350) }
                 : {}),
@@ -1015,7 +1089,7 @@ export function Workspace({
         }
       }
     },
-    [editor, dispatchLayout, isMobileEditor],
+    [editor, dispatchLayout, isMobileEditor, userId],
   );
 
   const executeEditorToolEvent = useCallback(
@@ -1303,12 +1377,41 @@ export function Workspace({
     [runEditorTool],
   );
 
+  const getProjectFilesForRecovery = useCallback(
+    (projectId: string) => editor.getProjectFilesSnapshot(projectId),
+    [editor],
+  );
+
+  const selectProjectForRecovery = useCallback(
+    (projectId: string) => {
+      if (!editor.getProjectById(projectId)) return false;
+      liveProjectIdRef.current = projectId;
+      dispatchLayout({ type: "SET_PROJECT", projectId });
+      dispatchLayout({ type: "SET_OPEN", open: true, manual: true });
+      return true;
+    },
+    [editor, dispatchLayout],
+  );
+
   const editorHooks = useMemo(
     () =>
       isCoding
-        ? { getEditorContext, executeEditorCommand, executeEditorToolEvent }
+        ? {
+            getEditorContext,
+            executeEditorCommand,
+            executeEditorToolEvent,
+            getProjectFilesSnapshot: getProjectFilesForRecovery,
+            selectProjectForRecovery,
+          }
         : undefined,
-    [isCoding, getEditorContext, executeEditorCommand, executeEditorToolEvent],
+    [
+      isCoding,
+      getEditorContext,
+      executeEditorCommand,
+      executeEditorToolEvent,
+      getProjectFilesForRecovery,
+      selectProjectForRecovery,
+    ],
   );
 
   const chat = useConversations(

@@ -103,17 +103,81 @@ function ChatWorkspace({
     </div>
   );
 
+  const activeRecoverable =
+    codingWorkspace && !busy
+      ? (chat.recoverableRuns.find((r) => r.conversationId === current?.id) ??
+        chat.recoverableRuns[0])
+      : undefined;
+
+  const recoveryBanner = activeRecoverable ? (
+    <div
+      className="ed-notice-bar"
+      role="status"
+      aria-label="Interrupted coding task recovery"
+      style={{
+        display: "flex",
+        flexWrap: "wrap",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+        marginBottom: 8,
+      }}
+    >
+      <span style={{ fontSize: 12 }}>
+        <strong>
+          {activeRecoverable.checkpoint.state.terminalStatus === "awaiting_approval"
+            ? "Awaiting approval"
+            : activeRecoverable.checkpoint.state.terminalStatus === "blocked"
+              ? "Blocked task"
+              : "Interrupted task"}
+        </strong>
+        {": "}
+        {activeRecoverable.checkpoint.completedStepIds.length} verified step
+        {activeRecoverable.checkpoint.completedStepIds.length === 1 ? "" : "s"} saved
+        {activeRecoverable.lockedByOtherTab ? " · active in another tab" : ""}
+      </span>
+      <span style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="btn btn-sm btn-accent"
+          disabled={Boolean(activeRecoverable.lockedByOtherTab)}
+          onClick={() => void chat.resumeRun(activeRecoverable.conversationId)}
+        >
+          Resume
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm btn-outline"
+          disabled={Boolean(activeRecoverable.lockedByOtherTab)}
+          onClick={() => void chat.retryRun(activeRecoverable.conversationId)}
+        >
+          Retry
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm btn-ghost"
+          onClick={() => void chat.cancelRecoverableRun(activeRecoverable.conversationId)}
+        >
+          Cancel
+        </button>
+      </span>
+    </div>
+  ) : null;
+
   const composer = (
-    <Composer
-      view={view}
-      chat={chat}
-      onModeChange={codingWorkspace ? undefined : onModeChange}
-      inputRef={composerInput}
-      editorFileRefs={editorFileRefs}
-      editorSelection={editorSelection}
-      onRemoveEditorRef={onRemoveEditorRef}
-      onRemoveEditorSelection={onRemoveEditorSelection}
-    />
+    <>
+      {recoveryBanner}
+      <Composer
+        view={view}
+        chat={chat}
+        onModeChange={codingWorkspace ? undefined : onModeChange}
+        inputRef={composerInput}
+        editorFileRefs={editorFileRefs}
+        editorSelection={editorSelection}
+        onRemoveEditorRef={onRemoveEditorRef}
+        onRemoveEditorSelection={onRemoveEditorSelection}
+      />
+    </>
   );
 
   if (isEmpty) {

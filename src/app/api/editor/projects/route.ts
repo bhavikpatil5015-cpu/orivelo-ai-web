@@ -69,40 +69,61 @@ export const POST = route(async (req) => {
   ).slice(0, 128);
   const cacheKey = idempotencyKey ? `${id}::${idempotencyKey}` : "";
 
-  if (cacheKey) {
-    const existingId = lookupCachedProjectId(cacheKey);
-    if (existingId) {
-      const { data: existingProj } = await client
-        .from("editor_projects")
-        .select("id,user_id,name,description,default_branch,revision,created_at,updated_at")
-        .eq("user_id", id)
-        .eq("id", existingId)
-        .maybeSingle();
-      if (existingProj) {
-        const { data: existingFiles } = await client
-          .from("editor_files")
-          .select("id,project_id,path,kind,language,content,byte_size,content_hash,revision,updated_at")
-          .eq("user_id", id)
-          .eq("project_id", existingId)
-          .order("path", { ascending: true });
-        return {
-          project: serializeProject(existingProj as Record<string, unknown>),
-          files: (existingFiles ?? []).map((f) => ({
-            id: String(f.id),
-            projectId: String(f.project_id),
-            path: String(f.path),
-            kind: f.kind === "folder" ? "folder" : "file",
-            language: String(f.language ?? "plaintext"),
-            content: String(f.content ?? ""),
-            byteSize: Number(f.byte_size ?? 0),
-            contentHash: String(f.content_hash ?? ""),
-            revision: Number(f.revision ?? 1),
-            updatedAt: String(f.updated_at),
-            loaded: true,
-          })),
-          deduplicated: true,
-        };
+  const loadExistingProjectWithFiles = async (projectId: string) => {
+    const { data: existingProj } = await client
+      .from("editor_projects")
+      .select("id,user_id,name,description,default_branch,revision,created_at,updated_at")
+      .eq("user_id", id)
+      .eq("id", projectId)
+      .maybeSingle();
+    if (!existingProj) return null;
+    const { data: existingFiles } = await client
+      .from("editor_files")
+      .select("id,project_id,path,kind,language,content,byte_size,content_hash,revision,updated_at")
+      .eq("user_id", id)
+      .eq("project_id", projectId)
+      .order("path", { ascending: true });
+    return {
+      project: serializeProject(existingProj as Record<string, unknown>),
+      files: (existingFiles ?? []).map((f) => ({
+        id: String(f.id),
+        projectId: String(f.project_id),
+        path: String(f.path),
+        kind: f.kind === "folder" ? "folder" : "file",
+        language: String(f.language ?? "plaintext"),
+        content: String(f.content ?? ""),
+        byteSize: Number(f.byte_size ?? 0),
+        contentHash: String(f.content_hash ?? ""),
+        revision: Number(f.revision ?? 1),
+        updatedAt: String(f.updated_at),
+        loaded: true,
+      })),
+      deduplicated: true,
+    };
+  };
+
+  if (idempotencyKey) {
+    // 1. Durable cross-Worker lookup in PostgreSQL `editor_projects.metadata->>'idempotencyKey'`.
+    const { data: durableHit } = await client
+      .from("editor_projects")
+      .select("id")
+      .eq("user_id", id)
+      .filter("metadata->>idempotencyKey", "eq", idempotencyKey)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (durableHit?.id) {
+      const existing = await loadExistingProjectWithFiles(String(durableHit.id));
+      if (existing) {
+        storeCachedProjectId(cacheKey, String(durableHit.id));
+        return existing;
       }
+    }
+    // 2. Fast-path in-isolate cache (only supplementary hint; DB is source of truth).
+    const cachedId = lookupCachedProjectId(cacheKey);
+    if (cachedId) {
+      const existing = await loadExistingProjectWithFiles(cachedId);
+      if (existing) return existing;
     }
   }
 
@@ -123,10 +144,30 @@ export const POST = route(async (req) => {
       user_id: id,
       name: input.name,
       description: input.description,
+      metadata: idempotencyKey ? { idempotencyKey } : {},
     })
     .select("id,user_id,name,description,default_branch,revision,created_at,updated_at")
     .single();
-  if (error) mapEditorDbError(error);
+  if (error) {
+    // Concurrent insert race hit unique index on (user_id, metadata->>'idempotencyKey').
+    if (idempotencyKey && String((error as { code?: string }).code ?? "") === "23505") {
+      const { data: winner } = await client
+        .from("editor_projects")
+        .select("id")
+        .eq("user_id", id)
+        .filter("metadata->>idempotencyKey", "eq", idempotencyKey)
+        .limit(1)
+        .maybeSingle();
+      if (winner?.id) {
+        const existing = await loadExistingProjectWithFiles(String(winner.id));
+        if (existing) {
+          storeCachedProjectId(cacheKey, String(winner.id));
+          return existing;
+        }
+      }
+    }
+    mapEditorDbError(error);
+  }
 
   const project = serializeProject(data as Record<string, unknown>);
   if (cacheKey) storeCachedProjectId(cacheKey, project.id);

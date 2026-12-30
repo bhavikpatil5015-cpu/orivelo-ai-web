@@ -9,17 +9,28 @@ import {
   stripToolBlocksForDisplay,
 } from "../src/lib/editor/tool-loop.ts";
 import {
+  acquireAgentRunLock,
   buildEvidenceSummary,
+  canResumeCheckpoint,
   createAgentRunState,
   createRunCheckpoint,
   detectManualEditConflicts,
+  detectProseEvidenceContradiction,
   finalizeAgentRun,
+  isAgentRunLockedByOtherTab,
   recordToolEvidence,
+  releaseAgentRunLock,
   restoreRunCheckpoint,
   sanitizeLogText,
   transitionAgentPhase,
   validateToolCallForRun,
 } from "../src/lib/editor/agent-controller.ts";
+import { computeCheckpointSha256 } from "../src/lib/editor/crypto-integrity.ts";
+import {
+  idbDeleteAgentRunCheckpoint,
+  idbListAgentRunCheckpoints,
+  idbPutAgentRunCheckpoint,
+} from "../src/lib/editor/indexeddb.ts";
 import { runSelfHealingWorkflow } from "../src/lib/editor/self-healing.ts";
 import {
   executeProjectEntry,
@@ -143,7 +154,7 @@ test("Failure 2 & 3: edit_file rejects missing content, strips run_file/run_test
   assert.ok(Array.isArray(extracted.malformedErrors) && extracted.malformedErrors.length === 1);
 });
 
-test("Failure 3 & 6: system prompt & verify() handle verified tool runs honestly", () => {
+test("Failure 3 & 6: system prompt, verify() & zero-trust DB-bound verifyClaimedTestRuns", async () => {
   const prompt = buildOriveloSystemPrompt({
     mode: "agent",
     prompt: "Fix the failing unit test and verify",
@@ -166,32 +177,74 @@ test("Failure 3 & 6: system prompt & verify() handle verified tool runs honestly
     }),
   );
 
-  // verifyClaimedTestRuns rejects static-only Blood or failed runs
-  assert.equal(
-    verifyClaimedTestRuns({
-      step: 1,
-      toolResults: [
-        {
-          id: "t1",
-          tool: "run_tests",
-          ok: true,
-          summary: "Static clean",
-          executionMode: "static-preflight-only",
-          compilerExecuted: false,
+  const userId = "00000000-0000-4000-8000-0000000000aa";
+  const projectId = "11111111-1111-4111-8111-1111111111aa";
+  const otherProjId = "22222222-2222-4222-8222-2222222222bb";
+  const evidenceId = "33333333-3333-4333-8333-3333333333cc";
+
+  const makeMockDb = ({ taskRow, fileRows }) => ({
+    from(table) {
+      let filters = [];
+      const chain = {
+        select() { return chain; },
+        eq(col, val) { filters.push([col, val]); return chain; },
+        async maybeSingle() {
+          if (table !== "task_journal" || !taskRow) return { data: null, error: null };
+          const ok = filters.every(([k, v]) => taskRow[k] === v);
+          return { data: ok ? taskRow : null, error: null };
         },
-      ],
-    }),
-    false,
-  );
+        then(resolve) {
+          if (table === "editor_files") {
+            const rows = (fileRows ?? []).filter((r) =>
+              filters.every(([k, v]) => r[k] === v),
+            );
+            resolve({ data: rows, error: null });
+          } else {
+            resolve({ data: [], error: null });
+          }
+        },
+      };
+      return chain;
+    },
+  });
+
+  const payload = {
+    runId: "run-z1",
+    tool: "run_tests",
+    executionMode: "executed",
+    compilerExecuted: true,
+    ok: true,
+    fileRevisions: { "math.js": 2, "math.test.js": 1 },
+  };
+  const sha = await computeCheckpointSha256(0, [], false, payload);
+  const validTaskRow = {
+    id: evidenceId,
+    user_id: userId,
+    project_id: projectId,
+    kind: "regression_run",
+    status: "completed",
+    step_index: 0,
+    completed_step_ids: [],
+    has_mutations: false,
+    checkpoint_sha256: sha,
+    checkpoint_json: payload,
+  };
+  const currentFiles = [
+    { user_id: userId, project_id: projectId, kind: "file", path: "math.js", revision: 2 },
+    { user_id: userId, project_id: projectId, kind: "file", path: "math.test.js", revision: 1 },
+  ];
+
+  // 1. Client-only forged claim (NO evidenceId) -> REJECTED!
   assert.equal(
-    verifyClaimedTestRuns({
+    await verifyClaimedTestRuns(makeMockDb({ taskRow: validTaskRow, fileRows: currentFiles }), userId, {
       step: 1,
       toolResults: [
         {
-          id: "t2",
+          id: "t-forged",
           tool: "run_tests",
           ok: true,
           summary: "2 passed, 0 failed",
+          projectId,
           executionMode: "executed",
           compilerExecuted: true,
           testsPassed: 2,
@@ -199,31 +252,118 @@ test("Failure 3 & 6: system prompt & verify() handle verified tool runs honestly
         },
       ],
     }),
-    true,
+    false,
   );
+
+  // 2. Stale evidence (file edited after test ran: rev 2 -> rev 3) -> REJECTED!
+  const staleFiles = [
+    { user_id: userId, project_id: projectId, kind: "file", path: "math.js", revision: 3 },
+    { user_id: userId, project_id: projectId, kind: "file", path: "math.test.js", revision: 1 },
+  ];
   assert.equal(
-    verifyClaimedTestRuns({
+    await verifyClaimedTestRuns(makeMockDb({ taskRow: validTaskRow, fileRows: staleFiles }), userId, {
+      runId: "run-z1",
+      projectId,
       step: 1,
       toolResults: [
         {
-          id: "t3",
+          id: "t-stale",
           tool: "run_tests",
           ok: true,
-          summary: "1 passed",
+          summary: "2 passed",
+          projectId,
+          evidenceId,
           executionMode: "executed",
           compilerExecuted: true,
-        },
-        {
-          id: "t4",
-          tool: "run_file",
-          ok: false,
-          summary: "Failed",
-          executionMode: "executed",
-          compilerExecuted: true,
-          error: "ReferenceError",
         },
       ],
-    }),
+    }, projectId),
+    false,
+  );
+
+  // 3. Cross-project claim -> REJECTED!
+  assert.equal(
+    await verifyClaimedTestRuns(makeMockDb({ taskRow: validTaskRow, fileRows: currentFiles }), userId, {
+      runId: "run-z1",
+      projectId: otherProjId,
+      step: 1,
+      toolResults: [
+        {
+          id: "t-cross",
+          tool: "run_tests",
+          ok: true,
+          summary: "2 passed",
+          projectId,
+          evidenceId,
+          executionMode: "executed",
+          compilerExecuted: true,
+        },
+      ],
+    }, otherProjId),
+    false,
+  );
+
+  // 4. Genuine SHA-256 verified DB evidence matching exact current file revisions -> CONFIRMED!
+  assert.equal(
+    await verifyClaimedTestRuns(makeMockDb({ taskRow: validTaskRow, fileRows: currentFiles }), userId, {
+      runId: "run-z1",
+      projectId,
+      step: 1,
+      toolResults: [
+        {
+          id: "t-real",
+          tool: "run_tests",
+          ok: true,
+          summary: "2 passed, 0 failed",
+          projectId,
+          evidenceId,
+          executionMode: "executed",
+          compilerExecuted: true,
+        },
+      ],
+    }, projectId),
+    true,
+  );
+
+  // 5. Tampered SHA-256 evidence -> REJECTED!
+  const tamperedRow = { ...validTaskRow, checkpoint_json: { ...payload, ok: false } };
+  assert.equal(
+    await verifyClaimedTestRuns(makeMockDb({ taskRow: tamperedRow, fileRows: currentFiles }), userId, {
+      runId: "run-z1",
+      projectId,
+      step: 1,
+      toolResults: [
+        {
+          id: "t-tampered",
+          tool: "run_tests",
+          ok: true,
+          summary: "2 passed",
+          projectId,
+          evidenceId,
+          executionMode: "executed",
+          compilerExecuted: true,
+        },
+      ],
+    }, projectId),
+    false,
+  );
+
+  // 6. Static-only Blood run -> REJECTED!
+  assert.equal(
+    await verifyClaimedTestRuns(makeMockDb({ taskRow: validTaskRow, fileRows: currentFiles }), userId, {
+      step: 1,
+      toolResults: [
+        {
+          id: "t-static",
+          tool: "run_tests",
+          ok: true,
+          summary: "Static clean",
+          projectId,
+          executionMode: "static-preflight-only",
+          compilerExecuted: false,
+        },
+      ],
+    }, projectId),
     false,
   );
 });
@@ -457,4 +597,70 @@ test("Acceptance B/C/E: blind debugging self-healing + Blood honest static-only 
   });
   assert.equal(bloodRun.executionMode, "static-preflight-only");
   assert.equal(bloodRun.compilerExecuted, false);
+});
+
+test("Recovery & Security: cancelled never auto-resumes, prose contradiction caught, durable project idempotency & IDB isolation", async () => {
+  const userA = "user-rec-a";
+  const userB = "user-rec-b";
+  let st = createAgentRunState({
+    runId: "run-rec-1",
+    userId: userA,
+    conversationId: "conv-rec-1",
+    promptId: "prompt-rec-1",
+    projectId: "proj-rec-1",
+    prompt: "Repair bug",
+  });
+  st = recordToolEvidence(st, {
+    id: "f1",
+    idempotencyKey: "k-fail-1",
+    step: 1,
+    phase: "execute",
+    tool: "edit_file",
+    status: "failed",
+    projectId: "proj-rec-1",
+    files: ["app.js"],
+    persistence: "none",
+    error: "patch_mismatch",
+  });
+
+  // Prose contradicting verified evidence MUST be caught!
+  const contradiction = detectProseEvidenceContradiction(
+    "I successfully fixed the bug and all tests passed!",
+    st,
+  );
+  assert.ok(contradiction && /Unverified claim corrected/i.test(contradiction));
+
+  // Cancelled checkpoint MUST never be marked resumable
+  const cancelledCp = await createRunCheckpoint(finalizeAgentRun(st, "cancelled", "User cancelled"));
+  assert.equal(canResumeCheckpoint(cancelledCp, userA).resumable, false);
+  assert.match(canResumeCheckpoint(cancelledCp, userA).reason ?? "", /never automatically resumed/i);
+
+  // Wrong user MUST never resume another user's checkpoint
+  const blockedCp = await createRunCheckpoint(finalizeAgentRun(st, "blocked", "Provider timeout"));
+  assert.equal(canResumeCheckpoint(blockedCp, userA).resumable, true);
+  assert.equal(canResumeCheckpoint(blockedCp, userB).resumable, false);
+
+  // Per-user isolation in idbListAgentRunCheckpoints
+  await idbPutAgentRunCheckpoint("conv-rec-1", blockedCp);
+  const aList = await idbListAgentRunCheckpoints(userA);
+  const bList = await idbListAgentRunCheckpoints(userB);
+  assert.ok(aList.some((x) => x.conversationId === "conv-rec-1"));
+  assert.equal(bList.length, 0);
+  await idbDeleteAgentRunCheckpoint(userA, "conv-rec-1");
+
+  // Cross-tab lock helper (no-op true in Node without localStorage, safe to invoke)
+  assert.equal(acquireAgentRunLock(userA, "conv-rec-1", "tab-1"), true);
+  assert.equal(isAgentRunLockedByOtherTab(userA, "conv-rec-1", "tab-1"), false);
+  releaseAgentRunLock(userA, "conv-rec-1", "tab-1");
+
+  // Durable cross-Worker idempotency uses PostgreSQL metadata->>'idempotencyKey' + 23505 recovery
+  const projectsRoute = fs.readFileSync("src/app/api/editor/projects/route.ts", "utf8");
+  assert.match(projectsRoute, /metadata->>idempotencyKey/);
+  assert.match(projectsRoute, /23505/);
+
+  // Workspace recovery UI wires Resume, Retry, and Cancel
+  const chatWs = fs.readFileSync("src/components/workspace/chat-workspace.tsx", "utf8");
+  assert.match(chatWs, /resumeRun/);
+  assert.match(chatWs, /retryRun/);
+  assert.match(chatWs, /cancelRecoverableRun/);
 });

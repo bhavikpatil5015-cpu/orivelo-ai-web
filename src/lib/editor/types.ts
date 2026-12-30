@@ -139,6 +139,8 @@ export interface EditorToolExecutionResult {
   files?: Array<{ path: string; kind: EditorEntryKind; language: EditorLanguage; revision: number; dirty?: boolean }>;
   matches?: EditorSearchMatch[];
   checkpointId?: string;
+  evidenceId?: string;
+  fileRevisions?: Record<string, number>;
   requiresApproval?: boolean;
   executionMode?: "executed" | "static-preflight-only" | "unsupported";
   compilerExecuted?: boolean;

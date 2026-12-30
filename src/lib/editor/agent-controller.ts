@@ -86,6 +86,8 @@ export interface ToolCallEvidenceEntry {
 export interface AgentRunState {
   runId: string;
   userId: string;
+  conversationId?: string;
+  promptId?: string;
   projectId: string | null;
   createdProjectId: string | null;
   allowProjectCreation: boolean;
@@ -166,6 +168,8 @@ export function promptAllowsNewProject(prompt: string, hasActiveProject: boolean
 export function createAgentRunState(input: {
   runId: string;
   userId: string;
+  conversationId?: string;
+  promptId?: string;
   projectId?: string | null;
   prompt: string;
   maxSteps?: number;
@@ -179,6 +183,8 @@ export function createAgentRunState(input: {
   return {
     runId: input.runId,
     userId: input.userId,
+    conversationId: input.conversationId,
+    promptId: input.promptId,
     projectId,
     createdProjectId: null,
     allowProjectCreation:
@@ -684,6 +690,8 @@ function checkpointPayload(state: AgentRunState): Record<string, unknown> {
   return {
     runId: state.runId,
     userId: state.userId,
+    conversationId: state.conversationId ?? null,
+    promptId: state.promptId ?? null,
     projectId: state.projectId,
     phase: state.phase,
     terminalStatus: state.terminalStatus,
@@ -692,6 +700,151 @@ function checkpointPayload(state: AgentRunState): Record<string, unknown> {
     pendingEvents: state.pendingEvents,
     baseRevisions: state.baseRevisions,
   };
+}
+
+/**
+ * Detects when model prose contradicts verified execution/mutation evidence
+ * (e.g. claiming tests passed or fixes succeeded despite failures/unverified/static-only runs).
+ */
+export function detectProseEvidenceContradiction(
+  prose: string,
+  state: AgentRunState,
+): string | null {
+  if (!prose.trim() || state.evidence.length === 0) return null;
+  const hasFailures = state.evidence.some(
+    (e) => e.status === "failed" || e.status === "blocked" || e.status === "skipped",
+  );
+  const hasUnverifiedOrStatic = state.evidence.some(
+    (e) =>
+      e.status === "unverified" ||
+      e.testResults?.executionMode === "static-preflight-only" ||
+      e.testResults?.executionMode === "unsupported",
+  );
+  const hasPendingApproval = state.evidence.some(
+    (e) => e.status === "awaiting_approval",
+  );
+  const hasExecutedPassingTest = state.evidence.some(
+    (e) =>
+      e.status === "verified" &&
+      e.testResults?.executionMode === "executed" &&
+      e.testResults.compilerExecuted &&
+      e.testResults.failed === 0,
+  );
+
+  const claimsAllTestsPassed =
+    /\b(?:all\s+)?(?:tests?|checks?)\s+(?:have\s+)?(?:all\s+)?passed\b|\btests?\s+succeeded\b/i.test(prose);
+  const claimsRepairedOrComplete =
+    /\b(?:successfully\s+(?:fixed|repaired|updated|created|saved|completed)|everything\s+is\s+(?:fixed|working|ready)|all\s+changes\s+(?:were|are)\s+(?:applied|saved))\b/i.test(prose);
+
+  if (claimsAllTestsPassed && (!hasExecutedPassingTest || hasFailures)) {
+    return "Note: Unverified claim corrected — no clean executed test run confirmed all tests passed.";
+  }
+  if (claimsRepairedOrComplete && (hasFailures || hasPendingApproval || hasUnverifiedOrStatic)) {
+    return "Note: Unverified claim corrected — review the verified status summary above for failed, pending, or unverified operations.";
+  }
+  return null;
+}
+
+/**
+ * Determines whether a restored checkpoint may safely be resumed.
+ * Explicitly cancelled and completed runs MUST NEVER auto-resume.
+ */
+export function canResumeCheckpoint(
+  checkpoint: AgentRunCheckpoint,
+  expectedUserId: string,
+): { resumable: boolean; reason?: string } {
+  if (!checkpoint?.state || checkpoint.userId !== expectedUserId) {
+    return { resumable: false, reason: "Checkpoint does not belong to the authenticated user." };
+  }
+  if (checkpoint.state.terminalStatus === "cancelled") {
+    return { resumable: false, reason: "Cancelled tasks are never automatically resumed." };
+  }
+  if (checkpoint.state.terminalStatus === "completed") {
+    return { resumable: false, reason: "Task is already completed." };
+  }
+  return { resumable: true };
+}
+
+const RUN_LOCK_TTL_MS = 90_000;
+
+export function agentRunLockKey(userId: string, conversationId: string): string {
+  return `orivelo:${userId}:agent-lock:${conversationId}`;
+}
+
+/**
+ * Cross-tab lease guard backed by localStorage so concurrent browser tabs never
+ * execute or resume the exact same checkpoint simultaneously.
+ */
+export function acquireAgentRunLock(
+  userId: string,
+  conversationId: string,
+  tabId: string,
+  nowMs = Date.now(),
+): boolean {
+  if (typeof localStorage === "undefined") return true;
+  const key = agentRunLockKey(userId, conversationId);
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { tabId?: string; expiresAt?: number };
+      if (
+        parsed.tabId &&
+        parsed.tabId !== tabId &&
+        typeof parsed.expiresAt === "number" &&
+        parsed.expiresAt > nowMs
+      ) {
+        return false;
+      }
+    }
+    localStorage.setItem(
+      key,
+      JSON.stringify({ tabId, expiresAt: nowMs + RUN_LOCK_TTL_MS }),
+    );
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function releaseAgentRunLock(
+  userId: string,
+  conversationId: string,
+  tabId: string,
+): void {
+  if (typeof localStorage === "undefined") return;
+  const key = agentRunLockKey(userId, conversationId);
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { tabId?: string };
+    if (!parsed.tabId || parsed.tabId === tabId) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export function isAgentRunLockedByOtherTab(
+  userId: string,
+  conversationId: string,
+  tabId: string,
+  nowMs = Date.now(),
+): boolean {
+  if (typeof localStorage === "undefined") return false;
+  try {
+    const raw = localStorage.getItem(agentRunLockKey(userId, conversationId));
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { tabId?: string; expiresAt?: number };
+    return Boolean(
+      parsed.tabId &&
+      parsed.tabId !== tabId &&
+      typeof parsed.expiresAt === "number" &&
+      parsed.expiresAt > nowMs,
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function createRunCheckpoint(

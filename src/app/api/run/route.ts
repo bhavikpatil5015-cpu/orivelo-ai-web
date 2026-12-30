@@ -561,9 +561,13 @@ export const POST = route(async (req) => {
                 client,
                 id,
                 input.toolContinuation,
+                edCtxForRoute?.projectId,
               );
-              const allowVerifiedTestClaims = verifyClaimedTestRuns(
+              const allowVerifiedTestClaims = await verifyClaimedTestRuns(
+                client,
+                id,
                 input.toolContinuation,
+                edCtxForRoute?.projectId,
               );
               let validated: string;
               try {

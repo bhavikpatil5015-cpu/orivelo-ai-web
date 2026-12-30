@@ -66,6 +66,8 @@ export const editorToolResultSchema = z.object({
     .max(40)
     .optional(),
   checkpointId: z.string().max(120).optional(),
+  evidenceId: z.string().uuid().optional(),
+  fileRevisions: z.record(z.string().max(240), z.int().min(1)).optional(),
   requiresApproval: z.boolean().optional(),
   executionMode: z.enum(["executed", "static-preflight-only", "unsupported"]).optional(),
   compilerExecuted: z.boolean().optional(),
@@ -76,6 +78,7 @@ export const editorToolResultSchema = z.object({
 
 export const editorToolContinuationSchema = z.object({
   runId: z.string().max(120).optional(),
+  projectId: z.string().uuid().optional(),
   phase: z.string().max(40).optional(),
   step: z.int().min(1).max(MAX_TOOL_LOOP_STEPS),
   toolResults: z.array(editorToolResultSchema).min(1).max(24),
@@ -363,6 +366,8 @@ export function formatToolResultsForContinuation(
       ...(typeof r.revision === "number" ? { revision: r.revision } : {}),
       ...(r.syncMode ? { syncMode: r.syncMode } : {}),
       ...(r.checkpointId ? { checkpointId: r.checkpointId } : {}),
+      ...(r.evidenceId ? { evidenceId: r.evidenceId } : {}),
+      ...(r.fileRevisions ? { fileRevisions: r.fileRevisions } : {}),
       ...(r.requiresApproval ? { requiresApproval: true } : {}),
       ...(r.executionMode ? { executionMode: r.executionMode } : {}),
       ...(typeof r.compilerExecuted === "boolean" ? { compilerExecuted: r.compilerExecuted } : {}),

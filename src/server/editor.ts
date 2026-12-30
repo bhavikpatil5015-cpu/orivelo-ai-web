@@ -18,6 +18,7 @@ import {
   MUTATING_EDITOR_TOOLS,
   type EditorToolContinuationPayload,
 } from "../lib/editor/tool-loop.ts";
+import { verifyCheckpointSha256 } from "../lib/editor/crypto-integrity.ts";
 import { Problem } from "./security.ts";
 
 export const uuidSchema = z.string().uuid();
@@ -224,6 +225,7 @@ export async function verifyClaimedEditorMutations(
   client: SupabaseClient,
   userId: string,
   continuation?: EditorToolContinuationPayload,
+  expectedProjectId?: string,
 ): Promise<boolean> {
   if (!continuation?.toolResults?.length) return false;
   // Partial failures or pending approvals must NEVER unlock broad "files edited" claims.
@@ -250,6 +252,8 @@ export async function verifyClaimedEditorMutations(
       const pidParsed = uuidSchema.safeParse(item.projectId ?? "");
       if (!pidParsed.success) return false;
       const projectId = pidParsed.data;
+      if (expectedProjectId && projectId !== expectedProjectId) return false;
+      if (continuation.projectId && projectId !== continuation.projectId) return false;
 
       if (item.tool === "create_project") {
         const { data, error } = await client
@@ -293,7 +297,14 @@ export async function verifyClaimedEditorMutations(
         if (
           validPaths.length === 1 &&
           typeof item.revision === "number" &&
-          actualRev < item.revision
+          actualRev !== item.revision
+        ) {
+          return false;
+        }
+        if (
+          item.fileRevisions &&
+          typeof item.fileRevisions[vp] === "number" &&
+          actualRev !== item.fileRevisions[vp]
         ) {
           return false;
         }
@@ -307,26 +318,113 @@ export async function verifyClaimedEditorMutations(
 }
 
 /**
- * Returns true only when continuation reports real executed JS/TS test/file runs
- * with compilerExecuted=true, ok=true, and zero failing run_tests/run_file calls.
+ * Zero-trust execution evidence verification.
+ * NEVER trusts client-supplied `ok`, `executionMode`, `compilerExecuted`, or test counts alone.
+ * Every claimed executed `run_tests` / `run_file` MUST be backed by a persisted, SHA-256
+ * verified `task_journal` row owned by `(userId, projectId)` whose recorded file revisions
+ * EXACTLY match the current PostgreSQL `editor_files` revisions. Fails closed on any error.
  */
-export function verifyClaimedTestRuns(
+export async function verifyClaimedTestRuns(
+  client: SupabaseClient,
+  userId: string,
   continuation?: EditorToolContinuationPayload,
-): boolean {
+  expectedProjectId?: string,
+): Promise<boolean> {
   if (!continuation?.toolResults?.length) return false;
   const runEntries = continuation.toolResults.filter(
     (r) => r.tool === "run_tests" || r.tool === "run_file",
   );
   if (runEntries.length === 0) return false;
-  if (
-    runEntries.some(
-      (r) =>
-        !r.ok ||
-        r.executionMode !== "executed" ||
-        r.compilerExecuted !== true,
-    )
-  ) {
+
+  // Reject immediately if ANY run failed, was static-only, unsupported, or lacks an evidenceId/projectId.
+  for (const r of runEntries) {
+    if (
+      !r.ok ||
+      r.executionMode !== "executed" ||
+      r.compilerExecuted !== true ||
+      !r.evidenceId ||
+      !uuidSchema.safeParse(r.evidenceId).success ||
+      !r.projectId ||
+      !uuidSchema.safeParse(r.projectId).success
+    ) {
+      return false;
+    }
+    if (expectedProjectId && r.projectId !== expectedProjectId) return false;
+    if (continuation.projectId && r.projectId !== continuation.projectId) return false;
+  }
+
+  try {
+    for (const r of runEntries) {
+      const projectId = r.projectId!;
+      const evidenceId = r.evidenceId!;
+      const { data: row, error } = await client
+        .from("task_journal")
+        .select(
+          "id,user_id,project_id,kind,status,step_index,completed_step_ids,has_mutations,checkpoint_sha256,checkpoint_json",
+        )
+        .eq("user_id", userId)
+        .eq("project_id", projectId)
+        .eq("id", evidenceId)
+        .eq("kind", "regression_run")
+        .eq("status", "completed")
+        .maybeSingle();
+      if (error || !row) return false;
+
+      const payload = (row.checkpoint_json ?? {}) as Record<string, unknown>;
+      const integrityOk = await verifyCheckpointSha256(
+        String(row.checkpoint_sha256 ?? ""),
+        Number(row.step_index ?? 0),
+        Array.isArray(row.completed_step_ids) ? (row.completed_step_ids as string[]) : [],
+        Boolean(row.has_mutations),
+        payload,
+      );
+      if (!integrityOk) return false;
+      if (
+        payload.ok !== true ||
+        payload.executionMode !== "executed" ||
+        payload.compilerExecuted !== true
+      ) {
+        return false;
+      }
+      if (
+        continuation.runId &&
+        typeof payload.runId === "string" &&
+        payload.runId !== continuation.runId
+      ) {
+        return false;
+      }
+      // Bind evidence strictly to EXACT current file revisions in PostgreSQL so stale
+      // or unrelated past test runs can NEVER validate newly edited files.
+      const recordedRevs =
+        payload.fileRevisions && typeof payload.fileRevisions === "object"
+          ? (payload.fileRevisions as Record<string, unknown>)
+          : null;
+      if (!recordedRevs || Object.keys(recordedRevs).length === 0) return false;
+
+      const revPaths = Object.keys(recordedRevs).filter((p) => validateEditorPath(p).ok);
+      if (revPaths.length === 0) return false;
+      const { data: currentFiles, error: filesErr } = await client
+        .from("editor_files")
+        .select("path,revision")
+        .eq("user_id", userId)
+        .eq("project_id", projectId)
+        .eq("kind", "file");
+      if (filesErr || !currentFiles) return false;
+
+      const currentByPath = new Map(
+        currentFiles.map((f) => [String(f.path), Number(f.revision ?? 0)]),
+      );
+      if (currentByPath.size !== revPaths.length) return false;
+      for (const p of revPaths) {
+        const expectedRev = Number(recordedRevs[p]);
+        const actualRev = currentByPath.get(p);
+        if (!Number.isInteger(expectedRev) || actualRev !== expectedRev) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch {
     return false;
   }
-  return true;
 }

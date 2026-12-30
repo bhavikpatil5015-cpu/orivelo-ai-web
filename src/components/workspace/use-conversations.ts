@@ -27,21 +27,31 @@ import {
   stripToolBlocksForDisplay,
 } from "@/lib/editor/tool-loop";
 import {
+  acquireAgentRunLock,
   buildEvidenceSummary,
+  canResumeCheckpoint,
   computeOperationIdempotencyKey,
   createAgentRunState,
   createRunCheckpoint,
+  detectManualEditConflicts,
+  detectProseEvidenceContradiction,
   evidenceFromToolResult,
   finalizeAgentRun,
+  isAgentRunLockedByOtherTab,
   recordToolEvidence,
+  releaseAgentRunLock,
+  restoreRunCheckpoint,
   transitionAgentPhase,
   validateToolCallForRun,
+  type AgentRunCheckpoint,
   type AgentRunState,
 } from "@/lib/editor/agent-controller";
 import {
   idbDeleteAgentRunCheckpoint,
+  idbListAgentRunCheckpoints,
   idbPutAgentRunCheckpoint,
 } from "@/lib/editor/indexeddb";
+import type { EditorFileEntry } from "@/lib/editor/types";
 import type { EditorEvent } from "@/lib/editor/events";
 import type {
   EditorChatContext,
@@ -76,10 +86,24 @@ export function useConversations(
       result: EditorToolExecutionResult;
       cardMarkdown: string;
     }>;
+    getProjectFilesSnapshot?: (projectId: string) => EditorFileEntry[];
+    selectProjectForRecovery?: (projectId: string) => boolean;
   },
   codingWorkspace = false,
 ) {
   const [streams, setStreams] = useState<Record<string, ChatProgress>>({});
+  const [recoverableRuns, setRecoverableRuns] = useState<
+    Array<{ conversationId: string; checkpoint: AgentRunCheckpoint; lockedByOtherTab?: boolean }>
+  >([]);
+  const tabIdRef = useRef<string>("tab-init");
+  useEffect(() => {
+    if (tabIdRef.current === "tab-init") {
+      tabIdRef.current =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `tab-${Date.now().toString(36)}`;
+    }
+  }, []);
   const selectedModel = DEFAULT_WORKERS_AI_MODEL;
   const [pending] = useState(() => new Pending());
   const buffersRef = useRef<Map<string, AdaptiveStreamBuffer>>(new Map());
@@ -144,6 +168,44 @@ export function useConversations(
     pending.cancelMissing(ids);
   }, [conversations, pending]);
 
+  // Automatically detect recoverable interrupted checkpoints after refresh/reopen.
+  // Explicitly cancelled and completed tasks are NEVER surfaced as auto-resumable.
+  const refreshRecoverableRuns = useCallback(async () => {
+    if (!codingWorkspace || !userId) {
+      setRecoverableRuns([]);
+      return;
+    }
+    const list = await idbListAgentRunCheckpoints(userId);
+    const valid: Array<{
+      conversationId: string;
+      checkpoint: AgentRunCheckpoint;
+      lockedByOtherTab?: boolean;
+    }> = [];
+    for (const item of list) {
+      const check = canResumeCheckpoint(item.checkpoint, userId);
+      if (!check.resumable) continue;
+      const verified = await restoreRunCheckpoint(item.checkpoint);
+      if (!verified.ok) continue;
+      valid.push({
+        conversationId: item.conversationId,
+        checkpoint: { ...item.checkpoint, state: verified.state },
+        lockedByOtherTab: isAgentRunLockedByOtherTab(
+          userId,
+          item.conversationId,
+          tabIdRef.current,
+        ),
+      });
+    }
+    if (mounted.current) setRecoverableRuns(valid);
+  }, [codingWorkspace, userId]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      void refreshRecoverableRuns();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [refreshRecoverableRuns]);
+
   function edit(change: Partial<Draft>) {
     setDrafts((previous) => {
       const prev = previous.get(key) ?? { text: "", files: [] };
@@ -173,7 +235,12 @@ export function useConversations(
       files: File[] = [],
       saved?: Promise<void>,
       resolvedMode?: Mode,
+      resumeFromState?: AgentRunState,
     ) {
+      if (codingWorkspace && !acquireAgentRunLock(userId, id, tabIdRef.current)) {
+        flash("This task is already running in another browser tab.");
+        return;
+      }
       setBusy((s) => new Set(s).add(id));
       let delivered = false;
       activeRunRef.current.set(id, { promptId: prompt.id, original });
@@ -425,24 +492,47 @@ export function useConversations(
           }
         };
 
-        const runId = crypto.randomUUID();
-        const initialEdCtx = editorHooks?.getEditorContext?.(prompt.content);
+        const runId = resumeFromState?.runId ?? crypto.randomUUID();
+        const initialEdCtx = editorHooks?.getEditorContext?.(
+          prompt.content,
+          resumeFromState?.projectId ?? undefined,
+        );
         const toolSession: {
           projectId: string | null;
           createdProjectId: string | null;
           idempotencyKey: string;
         } = {
-          projectId: initialEdCtx?.projectId ?? null,
-          createdProjectId: null,
+          projectId: resumeFromState?.projectId ?? initialEdCtx?.projectId ?? null,
+          createdProjectId: resumeFromState?.createdProjectId ?? null,
           idempotencyKey: `${runId}:create_project`,
         };
-        let runState = createAgentRunState({
-          runId,
-          userId,
-          projectId: toolSession.projectId,
-          prompt: prompt.content,
-          maxSteps: MAX_TOOL_LOOP_STEPS,
-        });
+        const initialFilesSnap =
+          toolSession.projectId && editorHooks?.getProjectFilesSnapshot
+            ? editorHooks.getProjectFilesSnapshot(toolSession.projectId)
+            : [];
+        const baseRevisions: Record<string, { revision: number; contentHash: string }> =
+          resumeFromState?.baseRevisions
+            ? { ...resumeFromState.baseRevisions }
+            : Object.fromEntries(
+                initialFilesSnap
+                  .filter((f) => f.kind === "file")
+                  .map((f) => [f.path, { revision: f.revision, contentHash: f.contentHash }]),
+              );
+        let runState = resumeFromState
+          ? transitionAgentPhase(
+              { ...resumeFromState, terminalStatus: null, terminalReason: null },
+              "observe",
+            )
+          : createAgentRunState({
+              runId,
+              userId,
+              conversationId: id,
+              promptId: prompt.id,
+              projectId: toolSession.projectId,
+              prompt: prompt.content,
+              maxSteps: MAX_TOOL_LOOP_STEPS,
+              baseRevisions,
+            });
         const initialActive = activeRunRef.current.get(id);
         if (initialActive) initialActive.runState = runState;
         const serializedEditorContext = buildSerializedEditorContext(initialEdCtx);
@@ -455,6 +545,35 @@ export function useConversations(
           const clean = stripToolBlocksForDisplay(status.content, { keepResultCards: true });
           report({ ...status, content: clean });
         };
+
+        const resumeContinuation = resumeFromState
+          ? {
+              runId,
+              ...(toolSession.projectId ? { projectId: toolSession.projectId } : {}),
+              phase: "observe",
+              step: Math.max(1, Math.min(MAX_TOOL_LOOP_STEPS, resumeFromState.step || 1)),
+              toolResults: formatToolResultsForContinuation(
+                resumeFromState.evidence.slice(-12).map((ev) => ({
+                  id: ev.id,
+                  tool: ev.tool,
+                  ok: ev.status === "verified",
+                  summary: ev.output ?? `${ev.tool}: ${ev.status}`,
+                  ...(ev.projectId ? { projectId: ev.projectId } : {}),
+                  ...(ev.files.length === 1 ? { path: ev.files[0] } : {}),
+                  ...(ev.files.length > 1 ? { paths: ev.files } : {}),
+                  ...(typeof ev.newRevision === "number" ? { revision: ev.newRevision } : {}),
+                  ...(ev.persistence === "cloud" || ev.persistence === "local"
+                    ? { syncMode: ev.persistence }
+                    : {}),
+                  ...(ev.error ? { error: ev.error } : {}),
+                })),
+              ),
+              priorToolCalls: resumeFromState.seenSignatures.slice(-48),
+              validationErrors: [
+                "Resuming from interrupted checkpoint. Do NOT repeat completed operations — continue only remaining work and verify results.",
+              ],
+            }
+          : undefined;
 
         let generated = await generateText(
           userId,
@@ -470,10 +589,13 @@ export function useConversations(
             ...(serializedEditorContext
               ? { clientContext: { editorContext: serializedEditorContext } }
               : {}),
+            ...(resumeContinuation && resumeContinuation.toolResults.length > 0
+              ? { toolContinuation: resumeContinuation }
+              : {}),
           },
           signal,
           reportVisible,
-          { sessionId: runId },
+          { sessionId: crypto.randomUUID() },
         );
 
         if (signal.aborted) return;
@@ -774,6 +896,7 @@ export function useConversations(
                     : {}),
                   toolContinuation: {
                     runId,
+                    ...(toolSession.projectId ? { projectId: toolSession.projectId } : {}),
                     phase: runState.phase,
                     step,
                     toolResults: formatToolResultsForContinuation(stepResults),
@@ -817,18 +940,26 @@ export function useConversations(
               hasFailures ? "blocked" : "completed",
             );
           }
-          if (runState.evidence.length > 0) {
+          if (runState.evidence.length > 0 && runState.terminalStatus !== "completed") {
             await idbPutAgentRunCheckpoint(id, await createRunCheckpoint(runState));
+          } else if (runState.terminalStatus === "completed") {
+            await idbDeleteAgentRunCheckpoint(userId, id);
           } else {
             await idbDeleteAgentRunCheckpoint(userId, id);
           }
+          void refreshRecoverableRuns();
 
           // Authoritative evidence-derived summary is placed FIRST when tools ran so
           // model prose can never misrepresent failed/unverified operations as success.
           const evidenceSummary =
             runState.evidence.length > 0 ? buildEvidenceSummary(runState) : "";
+          const contradictionNote = detectProseEvidenceContradiction(
+            lastProse,
+            runState,
+          );
           const finalParts = [
             ...(evidenceSummary ? [evidenceSummary] : []),
+            ...(contradictionNote ? [`> **${contradictionNote}**`] : []),
             ...(lastProse ? [lastProse] : []),
             ...verifiedCards,
             ...overflowNotes.map((n) => `*${n}*`),
@@ -900,6 +1031,7 @@ export function useConversations(
         }
         streamMetaRef.current.delete(id);
         activeRunRef.current.delete(id);
+        if (codingWorkspace) releaseAgentRunLock(userId, id, tabIdRef.current);
         pending.finish(id, signal);
         if (mounted.current) {
           setStreams((old) => {
@@ -923,7 +1055,7 @@ export function useConversations(
         }
       }
     },
-    [current?.mode, mode, update, flash, pending, userId, selectedModel, editorHooks, codingWorkspace],
+    [current?.mode, mode, update, flash, pending, userId, selectedModel, editorHooks, codingWorkspace, refreshRecoverableRuns],
   );
 
   const submitting = useRef(false);
@@ -1104,7 +1236,9 @@ export function useConversations(
     if (meta?.runState) {
       void createRunCheckpoint(
         finalizeAgentRun(meta.runState, "cancelled", "Stopped by user."),
-      ).then((cp) => idbPutAgentRunCheckpoint(id, cp));
+      ).then((cp) => idbPutAgentRunCheckpoint(id, cp)).then(() => {
+        setRecoverableRuns((prev) => prev.filter((r) => r.conversationId !== id));
+      });
     }
     const stoppedContent = [cancelledSummary, cleanRendered, ...savedCards]
       .filter(Boolean)
@@ -1124,6 +1258,141 @@ export function useConversations(
     }
   }, [current, pending, update, userId, codingWorkspace]);
 
+  const resumeRun = useCallback(
+    async (conversationId: string) => {
+      const entry = recoverableRuns.find((r) => r.conversationId === conversationId);
+      if (!entry) return;
+      if (isAgentRunLockedByOtherTab(userId, conversationId, tabIdRef.current)) {
+        flash("This task is active in another tab. Wait for it to finish before resuming.");
+        return;
+      }
+      const restored = await restoreRunCheckpoint(entry.checkpoint);
+      if (!restored.ok) {
+        flash(`Cannot resume: ${restored.reason}`);
+        await idbDeleteAgentRunCheckpoint(userId, conversationId);
+        void refreshRecoverableRuns();
+        return;
+      }
+      const check = canResumeCheckpoint(entry.checkpoint, userId);
+      if (!check.resumable) {
+        flash(check.reason ?? "Task cannot be resumed.");
+        void refreshRecoverableRuns();
+        return;
+      }
+      const targetConv = conversations.find((c) => c.id === conversationId);
+      if (!targetConv) {
+        flash("Original conversation was not found.");
+        return;
+      }
+      const targetPrompt =
+        targetConv.messages.find(
+          (m) => m.id === restored.state.promptId && m.role === "user",
+        ) ?? targetConv.messages.findLast((m) => m.role === "user");
+      if (!targetPrompt) {
+        flash("Original prompt is unavailable to resume.");
+        return;
+      }
+      if (restored.state.projectId) {
+        const switched = editorHooks?.selectProjectForRecovery?.(
+          restored.state.projectId,
+        );
+        if (switched === false) {
+          flash("Original project is inaccessible or was deleted.");
+          return;
+        }
+        const liveFiles =
+          editorHooks?.getProjectFilesSnapshot?.(restored.state.projectId) ?? [];
+        const targetPaths = Array.from(
+          new Set(restored.state.evidence.flatMap((e) => e.files)),
+        );
+        const manualConflicts = detectManualEditConflicts(
+          restored.state,
+          liveFiles,
+          targetPaths,
+        );
+        if (manualConflicts.length > 0) {
+          flash(
+            `Manual edits detected (${manualConflicts[0]}). Review before overwriting.`,
+          );
+          return;
+        }
+      }
+      select(conversationId);
+      const signal = pending.begin(conversationId);
+      if (!signal) return;
+      void generate(
+        conversationId,
+        targetPrompt,
+        signal,
+        undefined,
+        [],
+        undefined,
+        targetConv.mode,
+        restored.state,
+      );
+    },
+    [
+      recoverableRuns,
+      userId,
+      flash,
+      refreshRecoverableRuns,
+      conversations,
+      editorHooks,
+      select,
+      pending,
+      generate,
+    ],
+  );
+
+  const retryRun = useCallback(
+    async (conversationId: string) => {
+      const targetConv = conversations.find((c) => c.id === conversationId);
+      if (!targetConv) return;
+      const lastPrompt = targetConv.messages.findLast((m) => m.role === "user");
+      if (!lastPrompt) return;
+      await idbDeleteAgentRunCheckpoint(userId, conversationId);
+      void refreshRecoverableRuns();
+      select(conversationId);
+      const signal = pending.begin(conversationId);
+      if (!signal) return;
+      void generate(
+        conversationId,
+        lastPrompt,
+        signal,
+        undefined,
+        [],
+        undefined,
+        targetConv.mode,
+      );
+    },
+    [conversations, userId, refreshRecoverableRuns, select, pending, generate],
+  );
+
+  const cancelRecoverableRun = useCallback(
+    async (conversationId: string) => {
+      const entry = recoverableRuns.find((r) => r.conversationId === conversationId);
+      if (entry) {
+        const cancelled = finalizeAgentRun(
+          entry.checkpoint.state,
+          "cancelled",
+          "Cancelled by user.",
+        );
+        await idbPutAgentRunCheckpoint(
+          conversationId,
+          await createRunCheckpoint(cancelled),
+        );
+      } else {
+        await idbDeleteAgentRunCheckpoint(userId, conversationId);
+      }
+      releaseAgentRunLock(userId, conversationId, tabIdRef.current);
+      setRecoverableRuns((prev) =>
+        prev.filter((r) => r.conversationId !== conversationId),
+      );
+      flash("Task cancelled. It will not resume automatically.");
+    },
+    [recoverableRuns, userId, flash],
+  );
+
   const clearDrafts = useCallback(() => setDrafts(new Map()), []);
 
   return {
@@ -1137,6 +1406,10 @@ export function useConversations(
     clearDrafts,
     handleSend,
     regenerate,
+    recoverableRuns,
+    resumeRun,
+    retryRun,
+    cancelRecoverableRun,
     busy: !!current && busy.has(current.id),
     notice,
     flash,
