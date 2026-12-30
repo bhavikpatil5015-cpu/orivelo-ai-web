@@ -36,6 +36,7 @@ export const createProjectSchema = z.object({
   template: z
     .enum(["empty", "typescript", "python", "web", "sql-notes"])
     .optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
 });
 
 export const updateProjectSchema = z.object({
@@ -225,6 +226,14 @@ export async function verifyClaimedEditorMutations(
   continuation?: EditorToolContinuationPayload,
 ): Promise<boolean> {
   if (!continuation?.toolResults?.length) return false;
+  // Partial failures or pending approvals must NEVER unlock broad "files edited" claims.
+  const anyMutatingFailedOrPending = continuation.toolResults.some(
+    (r) =>
+      MUTATING_EDITOR_TOOLS.has(r.tool) &&
+      (!r.ok || Boolean(r.requiresApproval)),
+  );
+  if (anyMutatingFailedOrPending) return false;
+
   const claimed = continuation.toolResults.filter(
     (r) =>
       r.ok &&
@@ -295,4 +304,29 @@ export async function verifyClaimedEditorMutations(
   } catch {
     return false;
   }
+}
+
+/**
+ * Returns true only when continuation reports real executed JS/TS test/file runs
+ * with compilerExecuted=true, ok=true, and zero failing run_tests/run_file calls.
+ */
+export function verifyClaimedTestRuns(
+  continuation?: EditorToolContinuationPayload,
+): boolean {
+  if (!continuation?.toolResults?.length) return false;
+  const runEntries = continuation.toolResults.filter(
+    (r) => r.tool === "run_tests" || r.tool === "run_file",
+  );
+  if (runEntries.length === 0) return false;
+  if (
+    runEntries.some(
+      (r) =>
+        !r.ok ||
+        r.executionMode !== "executed" ||
+        r.compilerExecuted !== true,
+    )
+  ) {
+    return false;
+  }
+  return true;
 }

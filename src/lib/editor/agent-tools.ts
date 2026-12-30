@@ -57,38 +57,46 @@ export const editorToolCallSchema = z.discriminatedUnion("tool", [
   }),
   z.object({
     tool: z.literal("create_file"),
+    projectId: z.string().uuid().optional(),
     path: safePathSchema,
     kind: z.enum(["file", "folder"]).default("file"),
     content: z.string().max(EDITOR_LIMITS.MAX_FILE_BYTES).default(""),
   }),
   z.object({
     tool: z.literal("read_file"),
+    projectId: z.string().uuid().optional(),
     path: safePathSchema,
   }),
   z.object({
     tool: z.literal("edit_file"),
+    projectId: z.string().uuid().optional(),
     path: safePathSchema,
     content: z.string().max(EDITOR_LIMITS.MAX_FILE_BYTES),
   }),
   z.object({
     tool: z.literal("save_file"),
+    projectId: z.string().uuid().optional(),
     path: safePathSchema.optional(),
   }),
   z.object({
     tool: z.literal("rename_file"),
+    projectId: z.string().uuid().optional(),
     oldPath: safePathSchema,
     newPath: safePathSchema,
   }),
   z.object({
     tool: z.literal("delete_file"),
+    projectId: z.string().uuid().optional(),
     path: safePathSchema,
   }),
   z.object({
     tool: z.literal("run_file"),
+    projectId: z.string().uuid().optional(),
     path: safePathSchema,
   }),
   z.object({
     tool: z.literal("run_tests"),
+    projectId: z.string().uuid().optional(),
   }),
 ]);
 

@@ -140,6 +140,10 @@ export interface EditorToolExecutionResult {
   matches?: EditorSearchMatch[];
   checkpointId?: string;
   requiresApproval?: boolean;
+  executionMode?: "executed" | "static-preflight-only" | "unsupported";
+  compilerExecuted?: boolean;
+  testsPassed?: number;
+  testsFailed?: number;
   error?: string;
 }
 

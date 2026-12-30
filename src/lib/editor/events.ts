@@ -81,14 +81,25 @@ const readFileEventSchema = z.object({
   status: z.enum(["suggested", "verified", "failed"]).optional(),
 });
 
-const editFileEventSchema = z.object({
-  type: z.literal("edit_file"),
-  projectId: z.string().uuid().optional(),
-  path: safePathSchema,
-  content: z.string().max(524_288).optional(),
-  summary: z.string().max(240).optional(),
-  status: z.enum(["suggested", "verified", "failed"]).optional(),
-});
+const editFileEventSchema = z
+  .object({
+    type: z.literal("edit_file"),
+    projectId: z.string().uuid().optional(),
+    path: safePathSchema,
+    content: z.string().max(524_288).optional(),
+    summary: z.string().max(240).optional(),
+    status: z.enum(["suggested", "verified", "failed"]).optional(),
+  })
+  .refine(
+    (v) =>
+      v.status === "verified" ||
+      v.status === "failed" ||
+      typeof v.content === "string",
+    {
+      message: "edit_file requires content string when executable",
+      path: ["content"],
+    },
+  );
 
 const saveFileEventSchema = z.object({
   type: z.literal("save_file"),
