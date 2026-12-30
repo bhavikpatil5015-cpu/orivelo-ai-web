@@ -187,6 +187,7 @@ export async function runCodingAgentStream(
   params: CodingAgentRunParams,
   signal: AbortSignal,
   report: (progress: Progress) => void,
+  options?: { onProjectResolved?: (projectId: string) => void },
 ): Promise<CodingAgentRunOutcome> {
   const response = await fetch("/api/editor/agent", {
     method: "POST",
@@ -209,6 +210,10 @@ export async function runCodingAgentStream(
       /* keep fallback message */
     }
     throw Object.assign(new Error(message), { status: response.status, code });
+  }
+  const resolvedProjectId = response.headers.get("X-Orivelo-Project-Id")?.trim();
+  if (resolvedProjectId) {
+    options?.onProjectResolved?.(resolvedProjectId);
   }
   const dedupe = createEventDeduplicator(0);
   let content = "";

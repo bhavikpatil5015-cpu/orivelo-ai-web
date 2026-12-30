@@ -53,6 +53,8 @@ async function createRealSchemaDb() {
     INSERT INTO auth.users VALUES ('${USER_A}'), ('${USER_B}');
   `);
   await db.exec(await readMigration("20261229140000_editor_foundation.sql"));
+  await db.exec(await readMigration("20261230_durable_task_journal.sql"));
+  await db.exec(await readMigration("20261231000000_editor_idempotency_and_evidence.sql"));
   await db.exec(await readMigration("20261231001000_pi_editor_receipts.sql"));
   await db.exec(`
     INSERT INTO public.editor_projects (id, user_id, name) VALUES
@@ -559,4 +561,55 @@ test("Blood WASM scratch optimization preserves bit-identical parity across ASCI
 
   disableBloodWasm("test_cleanup");
   assert.equal(getBloodRuntimeStatus().engine, "typescript-fallback");
+});
+
+test("Metered provider records partial usage on mid-stream failure and agent route enforces reserve/UUID/finish", async () => {
+  const recorded = [];
+  const provider = createMeteredPiProvider({
+    userId: USER_A,
+    taskId: "30000000-0000-4000-8000-000000000099",
+    freeOnly: true,
+    recordUsage: async (row) => {
+      recorded.push(row);
+      return { data: null, error: null };
+    },
+    runCompletion: async (_m, _t, _s, _d, opts) => {
+      opts?.onUsage?.({
+        input: 150,
+        output: 42,
+        estimatedInput: 150,
+        estimatedOutput: 42,
+        estimatedNeurons: 2,
+        partial: true,
+      });
+      throw new Error("stream_cut_mid_turn");
+    },
+  });
+  const models = createModels();
+  models.setProvider(provider.provider);
+  const h = await Harness.open(new MemoryStorage(), { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  const c = await h.root(BACKGROUND_CONTEXT, {
+    agent: { model: { provider: provider.defaultModel.provider, modelId: provider.defaultModel.id }, maxTurns: 2 },
+  });
+  const sub = await c.submit({ type: "input", content: "hi", requestId: "partial-1" }, BACKGROUND_CONTEXT);
+  const settled = await sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(settled.status, "unanswered");
+  assert.ok(recorded.length >= 1, "partial usage MUST be recorded even when stream fails");
+  assert.equal(recorded[0].input_tokens, 150);
+  assert.equal(recorded[0].output_tokens, 42);
+  assert.equal(recorded[0].provider, "cloudflare-workers-ai");
+
+  // Audit check: /api/editor/agent reserves agent_tasks, verifies session user, emits X-Orivelo-Project-Id, and releases slot
+  const agentRoute = await readFile(new URL("../src/app/api/editor/agent/route.ts", import.meta.url), "utf8");
+  assert.match(agentRoute, /runId:\s*z\.string\(\)\.uuid\(\)/);
+  assert.match(agentRoute, /await reserve\(id,\s*input\.runId,\s*"agent"\)/);
+  assert.match(agentRoute, /sessionData\.session\?\.user\?\.id !== id/);
+  assert.match(agentRoute, /X-Orivelo-Project-Id/);
+  assert.match(agentRoute, /await finishOnce\(/);
+
+  // Audit check: DO has synchronous concurrency lock, purge conflict guard & no persisted JWT
+  const doSrc = await readFile(new URL("../src/server/coding-agent-do.ts", import.meta.url), "utf8");
+  assert.match(doSrc, /this\.activeTurn \|\| this\.startingTurn/);
+  assert.match(doSrc, /Cannot purge namespace while a coding run is active/);
+  assert.doesNotMatch(doSrc, /sql\.exec\([^)]*accessToken/);
 });

@@ -257,6 +257,13 @@ export function createMeteredPiProvider(options: MeteredPiProviderOptions): {
       const partial = makePartialMessage(model);
       stream.push({ type: "start", partial });
 
+      let partialUsage: {
+        input: number | null;
+        output: number | null;
+        estimatedInput: number;
+        estimatedOutput: number;
+      } | null = null;
+      let usageRecorded = false;
       try {
         const catalogEntry = catalog.find((m) => m.id === model.id);
         if (freeOnly && (!catalogEntry || !isVerifiedFreeModel(catalogEntry))) {
@@ -298,6 +305,9 @@ export function createMeteredPiProvider(options: MeteredPiProviderOptions): {
             binding: options.binding,
             accountQuotaCheck: options.accountQuotaCheck,
             allowContinuation: true,
+            onUsage: (u) => {
+              partialUsage = u;
+            },
           },
         );
 
@@ -369,6 +379,7 @@ export function createMeteredPiProvider(options: MeteredPiProviderOptions): {
         partial.timestamp = Date.now();
 
         // Mandatory usage accounting — never skip or swallow silently in production.
+        usageRecorded = true;
         await persistUsage({
           user_id: options.userId,
           task_id: options.taskId,
@@ -395,6 +406,25 @@ export function createMeteredPiProvider(options: MeteredPiProviderOptions): {
         });
         stream.end(partial);
       } catch (err) {
+        if (partialUsage && !usageRecorded) {
+          const u = partialUsage as {
+            input: number | null;
+            output: number | null;
+            estimatedInput: number;
+            estimatedOutput: number;
+          };
+          usageRecorded = true;
+          await persistUsage({
+            user_id: options.userId,
+            task_id: options.taskId,
+            step,
+            input_tokens: typeof u.input === "number" ? u.input : u.estimatedInput,
+            output_tokens: typeof u.output === "number" ? u.output : u.estimatedOutput,
+            provider: "cloudflare-workers-ai",
+            model_id: model.id,
+          }).catch(() => {});
+          invalidateWorkersAiQuotaCache();
+        }
         const msg = err instanceof Error ? err.message : String(err ?? "Model request failed.");
         const aborted = Boolean(streamOpts?.signal?.aborted);
         partial.stopReason = aborted ? "aborted" : "error";

@@ -584,6 +584,13 @@ export function useConversations(
               },
               signal,
               reportVisible,
+              {
+                onProjectResolved: (resolvedPid) => {
+                  toolSession.projectId = resolvedPid;
+                  const entry = activeRunRef.current.get(id);
+                  if (entry) entry.doProjectId = resolvedPid;
+                },
+              },
             );
             if (signal.aborted) return;
             const unifiedText = [doOutcome.summary, doOutcome.text]

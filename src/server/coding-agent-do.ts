@@ -49,6 +49,10 @@ import type { WorkersAiBinding } from "./workers-ai.ts";
 export interface CodingAgentDOEnv {
   AI?: WorkersAiBinding;
   ORIVELO_BLOOD_WASM?: string;
+  SUPABASE_SECRET_KEY?: string;
+  NEXT_PUBLIC_SUPABASE_URL?: string;
+  ORIVELO_CF_AI_MAX_DAILY_NEURONS?: string;
+  ORIVELO_CF_AI_MAX_DAILY_REQUESTS?: string;
 }
 
 export interface DurableRunRecord {
@@ -129,6 +133,7 @@ function makeClosedStream(
 export class OriveloCodingAgentDO extends DurableObject<CodingAgentDOEnv> {
   private registry = createRegistry();
   private activeTurn: ActiveTurnRuntime | null = null;
+  private startingTurn = false;
   private sql: DurableObjectStorage["sql"];
   private proxyModels = buildProxyModels();
 
@@ -478,11 +483,29 @@ export class OriveloCodingAgentDO extends DurableObject<CodingAgentDOEnv> {
       }
     }
 
-    if (this.activeTurn) {
+    // Synchronous concurrency guard acquired BEFORE stream creation prevents races.
+    if (this.activeTurn || this.startingTurn) {
       return Response.json(
         { error: "Another coding run is currently active in this conversation." },
         { status: 409 },
       );
+    }
+    this.startingTurn = true;
+
+    // Ensure DO env vars used by metering/database helpers are visible inside process.env.
+    if (typeof process !== "undefined" && process.env) {
+      if (this.env.SUPABASE_SECRET_KEY && !process.env.SUPABASE_SECRET_KEY) {
+        process.env.SUPABASE_SECRET_KEY = this.env.SUPABASE_SECRET_KEY;
+      }
+      if (this.env.NEXT_PUBLIC_SUPABASE_URL && !process.env.NEXT_PUBLIC_SUPABASE_URL) {
+        process.env.NEXT_PUBLIC_SUPABASE_URL = this.env.NEXT_PUBLIC_SUPABASE_URL;
+      }
+      if (this.env.ORIVELO_CF_AI_MAX_DAILY_NEURONS && !process.env.ORIVELO_CF_AI_MAX_DAILY_NEURONS) {
+        process.env.ORIVELO_CF_AI_MAX_DAILY_NEURONS = this.env.ORIVELO_CF_AI_MAX_DAILY_NEURONS;
+      }
+      if (this.env.ORIVELO_CF_AI_MAX_DAILY_REQUESTS && !process.env.ORIVELO_CF_AI_MAX_DAILY_REQUESTS) {
+        process.env.ORIVELO_CF_AI_MAX_DAILY_REQUESTS = this.env.ORIVELO_CF_AI_MAX_DAILY_REQUESTS;
+      }
     }
 
     const client = createClient(payload.supabaseUrl, payload.supabaseKey, {
@@ -663,6 +686,7 @@ export class OriveloCodingAgentDO extends DurableObject<CodingAgentDOEnv> {
           } finally {
             req.signal.removeEventListener("abort", abortListener);
             this.activeTurn = null;
+            this.startingTurn = false;
             closed = true;
             try {
               controller.close();
@@ -692,10 +716,19 @@ export class OriveloCodingAgentDO extends DurableObject<CodingAgentDOEnv> {
     });
   }
 
-  async cancelRun(params: { runId: string; userId: string; conversationId: string }) {
+  async cancelRun(params: {
+    runId: string;
+    userId: string;
+    conversationId: string;
+    projectId?: string;
+  }) {
     const existing = this.getRun(params.runId);
     if (existing) {
-      if (existing.userId !== params.userId || existing.conversationId !== params.conversationId) {
+      if (
+        existing.userId !== params.userId ||
+        existing.conversationId !== params.conversationId ||
+        (params.projectId && existing.projectId !== params.projectId)
+      ) {
         throw new Error("run_scope_mismatch");
       }
       this.upsertRun({
@@ -710,7 +743,7 @@ export class OriveloCodingAgentDO extends DurableObject<CodingAgentDOEnv> {
         runId: params.runId,
         userId: params.userId,
         conversationId: params.conversationId,
-        projectId: "unknown",
+        projectId: params.projectId || "unknown",
         status: "cancelled",
         reason: "Cancelled by user.",
         cancelled: true,
@@ -733,6 +766,7 @@ export class OriveloCodingAgentDO extends DurableObject<CodingAgentDOEnv> {
         runId: string;
         userId: string;
         conversationId: string;
+        projectId?: string;
       };
       try {
         return Response.json(await this.cancelRun(body));
@@ -779,6 +813,12 @@ export class OriveloCodingAgentDO extends DurableObject<CodingAgentDOEnv> {
       });
     }
     if (req.method === "DELETE" && url.pathname === "/purge") {
+      if (this.activeTurn || this.startingTurn) {
+        return Response.json(
+          { error: "Cannot purge namespace while a coding run is active." },
+          { status: 409 },
+        );
+      }
       const userId = url.searchParams.get("userId") ?? "";
       const conversationId = url.searchParams.get("conversationId") ?? "";
       const foreign = this.sql

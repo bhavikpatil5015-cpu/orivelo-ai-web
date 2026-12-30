@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, feat/pi-step1-unified]
   workflow_dispatch:
 
 permissions:
@@ -74,4 +74,15 @@ jobs:
           ORIVELO_ENV: production
 
       - name: Wrangler dry-run bundle check
-        run: pnpm exec wrangler deploy --dry-run --outdir .open-next/dry-run
+        run: |
+          pnpm exec wrangler deploy --dry-run --outdir .open-next/dry-run
+          echo "=== MEASURED WORKER BUNDLE SIZES ==="
+          ls -lh .open-next/worker.js src/lib/blood/orivelo-core.wasm || true
+          ls -lh .open-next/dry-run/ || true
+          for f in .open-next/worker.js .open-next/dry-run/worker.js; do
+            if [ -f "$f" ]; then
+              raw=$(wc -c < "$f")
+              gz=$(gzip -c "$f" | wc -c)
+              echo "$f: raw=${raw} bytes, gzip=${gz} bytes"
+            fi
+          done

@@ -233,15 +233,22 @@ export function createPiEditorTools(
     });
     if (r.error || !r.data) {
       const msg = dbErrorMessage(r.error, "save rejected or revision conflict");
+      const category = /operation identity conflict/i.test(msg)
+        ? "operation_conflict"
+        : /editor_receipt_limit/i.test(msg)
+          ? "receipt_limit"
+          : /editor_revision_conflict|40001/i.test(msg)
+            ? "revision_conflict"
+            : "save_rejected";
       record({
         tool: "edit_file",
         ok: false,
         projectId: activeProjectId,
         files: [path],
-        error: msg,
-        summary: `Save failed for ${path}: ${msg}`,
+        error: `${category}: ${msg}`,
+        summary: `Save failed for ${path}: ${category}`,
       });
-      throw new Error("save rejected or revision conflict");
+      throw new Error(`save rejected (${category})`);
     }
     const data = r.data as {
       file_revision?: number;
