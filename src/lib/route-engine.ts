@@ -87,7 +87,6 @@ export interface PromptClassification {
   suggestedWorkflow: RouteWorkflowStage[];
   confidence: number;
   reason: string;
-  suggestStudio: boolean;
 }
 
 export interface ModelEligibilityResult {
@@ -294,7 +293,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: [],
       confidence: 1,
       reason: "Empty prompt defaults to Assistant.",
-      suggestStudio: false,
     };
   }
 
@@ -318,7 +316,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
         suggestedWorkflow: [],
         confidence: hasImages ? 0.99 : 0.85,
         reason: "Image or screenshot analysis requires verified multimodal support.",
-        suggestStudio: false,
       };
     }
   }
@@ -341,7 +338,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: [],
       confidence: 0.98,
       reason: "Simple greeting or conversational turn.",
-      suggestStudio: false,
     };
   }
 
@@ -371,7 +367,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: ["code_generation", "validation"],
       confidence: 0.9,
       reason: "Contextual follow-up continues active development task in Agent mode.",
-      suggestStudio: true,
     };
   }
 
@@ -396,7 +391,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       reason: web.browser
         ? "Web browsing or URL analysis routed to research pipeline."
         : "External factual or technical research detected.",
-      suggestStudio: false,
     };
   }
 
@@ -426,7 +420,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
         : ["debugging", "validation"],
       confidence: 0.92,
       reason: "Error, bug, or repair task routed to Agent debugging pipeline.",
-      suggestStudio: true,
     };
   }
 
@@ -448,7 +441,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: ["code_review", "validation"],
       confidence: 0.9,
       reason: "Codebase analysis or architecture review routed to Agent.",
-      suggestStudio: true,
     };
   }
 
@@ -478,7 +470,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: ["planning", "architecture", "code_generation", "code_review", "validation"],
       confidence: 0.93,
       reason: "Complex multi-step development task routed to sequential Agent workflow.",
-      suggestStudio: true,
     };
   }
 
@@ -502,7 +493,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
         : ["code_generation", "validation"],
       confidence: 0.91,
       reason: "Project modification request routed to Agent pipeline.",
-      suggestStudio: true,
     };
   }
 
@@ -524,7 +514,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: ["planning", "code_generation", "validation"],
       confidence: 0.91,
       reason: "Software or website development routed to Agent pipeline.",
-      suggestStudio: true,
     };
   }
 
@@ -547,7 +536,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
         suggestedWorkflow: [],
         confidence: 0.87,
         reason: "Conceptual coding question stays in Assistant without file operations.",
-        suggestStudio: false,
       };
     }
     return {
@@ -566,7 +554,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: [],
       confidence: 0.86,
       reason: "Standalone code generation or snippet request.",
-      suggestStudio: true,
     };
   }
 
@@ -588,7 +575,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: [],
       confidence: 0.92,
       reason: "Translation request routed to fast multilingual Assistant.",
-      suggestStudio: false,
     };
   }
 
@@ -610,7 +596,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: [],
       confidence: 0.88,
       reason: "Mathematical reasoning routed to reasoning-capable Assistant model.",
-      suggestStudio: false,
     };
   }
 
@@ -632,7 +617,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       suggestedWorkflow: [],
       confidence: 0.88,
       reason: "Writing or summarization task routed to Assistant.",
-      suggestStudio: false,
     };
   }
 
@@ -656,7 +640,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
       reason: hasFiles
         ? "Attached file analysis routed to structured Agent pipeline."
         : "Complex reasoning or planning routed to reasoning-capable model.",
-      suggestStudio: false,
     };
   }
 
@@ -677,7 +660,6 @@ export function classifyPrompt(signals: RouteContextSignals): PromptClassificati
     suggestedWorkflow: [],
     confidence: 0.78,
     reason: "General conversation routed to responsive free Assistant model.",
-    suggestStudio: false,
   };
 }
 

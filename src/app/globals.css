@@ -2176,12 +2176,6 @@ details.run-log[open] .run-log-chevron {
 /* ==========================================================================
    Responsive Breakpoints
    ========================================================================== */
-@media (min-width: 761px) {
-  .studio-body { grid-template-columns: auto minmax(0, 1fr); }
-  .studio-body.explorer-hidden { grid-template-columns: minmax(0, 1fr); }
-  .studio-explorer { width: 218px; resize: horizontal; min-width: 140px; max-width: 40vw; overflow: auto; }
-}
-
 @media (max-width: 1024px) {
   .console-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-layout { grid-template-columns: 1fr; }
@@ -2245,12 +2239,6 @@ details.run-log[open] .run-log-chevron {
   .preview-side { display: none; }
   .composer-hint { display: none; }
   .task-input-grid { grid-template-columns: 1fr; }
-  .studio-shell { overflow-y: auto; overflow-x: hidden; max-height: 100dvh; overscroll-behavior: contain; }
-  .studio-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(320px, 1fr); min-height: 440px; }
-  .studio-explorer { border-right: 0; border-bottom: 1px solid var(--color-rule); max-height: 190px; overflow: auto; -webkit-overflow-scrolling: touch; }
-  .studio-tree-item { min-height: 36px; }
-  .studio-topbar { padding: 6px 10px; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-  .studio-editor-bar { flex-wrap: wrap; overflow-wrap: anywhere; }
   .preview-canvas { padding: 4px; overflow-x: hidden; }
 }
 
@@ -2283,7 +2271,6 @@ details.run-log[open] .run-log-chevron {
 
 .chat-feed,
 .side-list,
-.studio-explorer,
 .settings-main,
 .model-picker-list {
   scrollbar-width: thin;
@@ -2357,7 +2344,7 @@ details.run-log[open] .run-log-chevron {
 }
 
 /* ==========================================================================
-   Phase 4.3 — Monochrome Syntax Highlighting, Agent Disclosure & Studio Mobile Drawer
+   Phase 4.3 — Monochrome Syntax Highlighting & Agent Disclosure
    ========================================================================== */
 .code-block {
   overflow-x: auto;
@@ -2394,40 +2381,6 @@ details.run-log[open] .run-log-chevron {
   display: grid;
   gap: 10px;
   margin-top: 8px;
-}
-
-.studio-explorer-backdrop {
-  display: none;
-}
-
-@media (max-width: 768px) {
-  .studio-body {
-    position: relative;
-    grid-template-columns: 1fr;
-    grid-template-rows: minmax(0, 1fr);
-  }
-  .studio-explorer-backdrop {
-    display: block;
-    position: absolute;
-    inset: 0;
-    z-index: 25;
-    background: rgba(0, 0, 0, 0.45);
-  }
-  .studio-explorer {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    z-index: 30;
-    width: min(280px, 82vw);
-    max-height: none;
-    height: 100%;
-    background: var(--color-sidebar);
-    border-right: 1px solid var(--color-rule);
-    border-bottom: 0;
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
-  }
 }
 
 /* ==========================================================================
@@ -2836,7 +2789,7 @@ details.run-log[open] .run-log-chevron {
 }
 
 /* ==========================================================================
-   Phase 4.5 — Clean Settings Sections, Mobile Back Nav & Studio Resizer
+   Phase 4.5 — Clean Settings Sections & Mobile Back Nav
    ========================================================================== */
 .settings-section {
   display: grid;
@@ -2878,25 +2831,6 @@ details.run-log[open] .run-log-chevron {
   }
   .settings-layout.is-mobile-detail .settings-mobile-back {
     display: inline-flex;
-  }
-}
-
-.studio-resizer {
-  display: none;
-}
-@media (min-width: 769px) {
-  .studio-body:not(.explorer-hidden) {
-    grid-template-columns: var(--studio-explorer-w, 232px) 5px minmax(0, 1fr);
-  }
-  .studio-resizer {
-    display: block;
-    width: 5px;
-    cursor: col-resize;
-    background: transparent;
-    transition: background-color 120ms ease;
-  }
-  .studio-resizer:hover {
-    background: var(--color-rule-strong);
   }
 }
 

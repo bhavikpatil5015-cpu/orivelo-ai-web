@@ -5,7 +5,6 @@ import path from "node:path";
 import test from "node:test";
 
 import {
-  analyzeBloodSource,
   bloodAnalyzeTokenStats,
   bloodBudgetPack,
   bloodClassifyTaskError,
@@ -19,7 +18,6 @@ import {
   bloodRedactScan,
   bloodValidateText,
   bloodVerifyCheckpoint,
-  buildBloodIntelligenceContext,
   countLinesBytesFallback,
   cycleCheckFallback,
   disableBloodWasm,
@@ -28,7 +26,6 @@ import {
   isBloodPrompt,
   lineAtBytesFallback,
   pagesFallback,
-  parseBloodCompilerOutput,
   registerBloodWasmModule,
   resetBloodRuntime,
   tokenStatsBytesFallback,
@@ -69,32 +66,6 @@ test("Blood knowledge injection is selective (zero bloat for non-Blood chats)", 
   assert.ok(bloodSys.includes("Blood Language Context"));
   assert.ok(bloodSys.includes("Parsed Blood compiler diagnostics"));
   assert.ok(bloodSys.includes("Replace `let mut name` with `let name`"));
-});
-
-test("Blood compiler diagnostics parser and static preflight linter", () => {
-  const errOut = [
-    "[load] rejected old_syntax: `let mut` was removed; write `let` instead (bench.blood) at bench.blood:5:9",
-    "[load] rejected syntax_error: Blood has no `use`: write a name's full path (main.blood) at main.blood:2:1",
-  ].join("\n");
-  const parsed = parseBloodCompilerOutput(errOut);
-  assert.equal(parsed.length, 2);
-  assert.equal(parsed[0].file, "bench.blood");
-  assert.equal(parsed[0].line, 5);
-  assert.ok(parsed[0].suggestedFix?.includes("let"));
-  assert.equal(parsed[1].code, "syntax_error");
-  assert.ok(parsed[1].suggestedFix?.includes("full module paths"));
-
-  const badSource = "use std.text;\npub fn broken() {\n  let mut x = 1\n";
-  const diags = analyzeBloodSource(badSource, "src/broken.blood");
-  const codes = new Set(diags.map((d) => d.code));
-  assert.ok(codes.has("missing_namespace"));
-  assert.ok(codes.has("no_use_statement"));
-  assert.ok(codes.has("old_syntax_let_mut"));
-  assert.ok(codes.has("unbalanced_braces"));
-
-  const ctx = buildBloodIntelligenceContext("Why does Blood reject let mut?");
-  assert.ok(ctx.includes("NO `let mut`"));
-  assert.ok(ctx.includes("NO `use`"));
 });
 
 test("Blood WASM runtime parity, integrity check, rollback & TS fallback", () => {

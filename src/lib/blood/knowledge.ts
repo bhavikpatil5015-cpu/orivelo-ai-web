@@ -2,11 +2,9 @@
  * Orivelo AI — Blood v0.0.26 Language Knowledge & Model-Agnostic Skill Context
  *
  * Compact, verified reference injected into Orivelo's system prompt ONLY when
- * a prompt or connected editor file involves Blood (`.blood`, `blood-lang`,
- * Blood compiler errors, or `package.blood`). Zero token cost for unrelated chats.
+ * a prompt involves Blood (`.blood`, `blood-lang`, Blood compiler errors, or
+ * `package.blood`). Zero token cost for unrelated chats.
  */
-
-import { parseBloodCompilerOutput } from "./diagnostics.ts";
 
 const BLOOD_PROMPT_RE =
   /\b(?:blood\s+(?:lang|language|compiler|code|wasm|test|check|build|lint|lsp|map|new|pkg)|\.blood\b|package\.blood|workspace\.blood|blood_alloc|blood_free|orivelo_core\.blood|\[load\]\s+rejected|let\s+mut.*blood|@overflow\(wrap\)|@export\(["'])\b/i;
@@ -14,19 +12,44 @@ const BLOOD_PROMPT_RE =
 const BLOOD_SYNTAX_ERROR_RE =
   /\[load\]\s+rejected|-->\s*[^\s]+\.blood:\d+:\d+|blood\s+test\s+--replay/i;
 
-export function isBloodPrompt(
-  prompt: string,
-  editorHints?: { activeFilePath?: string; selectedLanguage?: string; fileRefPaths?: string[] },
-): boolean {
-  if (editorHints?.selectedLanguage?.toLowerCase() === "blood") return true;
-  if (editorHints?.activeFilePath && /\.blood$/i.test(editorHints.activeFilePath)) return true;
-  if (editorHints?.fileRefPaths?.some((p) => /\.blood$/i.test(p))) return true;
+function suggestFix(message: string): string | undefined {
+  const lower = message.toLowerCase();
+  if (lower.includes("let mut")) return "Replace `let mut name` with `let name`.";
+  if (lower.includes("no `use`") || lower.includes("blood has no `use`")) {
+    return "Remove `use ...;` and write full module paths inline (e.g. `std.text.trim(s)`).";
+  }
+  if (lower.includes("copy struct")) return "Use `@derive(Copy)` instead of `copy struct`.";
+  return undefined;
+}
+
+function parseCompilerHints(output: string): Array<{ code: string; file?: string; line?: number; message: string; suggestedFix?: string }> {
+  const out: Array<{ code: string; file?: string; line?: number; message: string; suggestedFix?: string }> = [];
+  const rejectedRe = /\[([^\]]+)\]\s+rejected\s+([a-z0-9_]+):\s*(.+?)(?:\s+at\s+([^\s:]+):(\d+)(?::\d+)?)?$/i;
+  for (const raw of output.split(/\r?\n/)) {
+    const m = raw.trim().match(rejectedRe);
+    if (!m) continue;
+    const message = m[3]?.trim() ?? "";
+    out.push({
+      code: m[2]?.trim() || m[1]?.trim() || "blood_error",
+      file: m[4]?.trim() || undefined,
+      line: m[5] ? Number(m[5]) : undefined,
+      message,
+      suggestedFix: suggestFix(message),
+    });
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+export function isBloodPrompt(prompt: string): boolean {
   if (!prompt) return false;
   if (BLOOD_PROMPT_RE.test(prompt) || BLOOD_SYNTAX_ERROR_RE.test(prompt)) return true;
-  return /\bblood\b/i.test(prompt) &&
+  return (
+    /\bblood\b/i.test(prompt) &&
     /\b(?:fn|pub|priv|namespace|struct|enum|wasm|compiler|syntax|error|stdlib|std\.|test|build|code|program|write|fix|debug|explain)\b/i.test(
       prompt,
-    );
+    )
+  );
 }
 
 /**
@@ -46,10 +69,9 @@ export function buildBloodIntelligenceContext(prompt = ""): string {
     ].join("\n"),
   ];
 
-  const parsed = parseBloodCompilerOutput(prompt);
+  const parsed = parseCompilerHints(prompt);
   if (parsed.length > 0) {
     const hints = parsed
-      .slice(0, 5)
       .map((d) => {
         const loc = d.file ? `${d.file}${d.line ? `:${d.line}` : ""}` : "";
         return `- [${d.code}]${loc ? ` ${loc}` : ""}: ${d.message}${d.suggestedFix ? ` Fix: ${d.suggestedFix}` : ""}`;
