@@ -15,7 +15,13 @@
 
 import { bloodHasDependencyCycle } from "../blood/runtime.ts";
 import { utf8ByteLength, validateEditorPath } from "./paths.ts";
-import { buildRunnerDocument } from "./preview.ts";
+import {
+  PREVIEW_LIMITS,
+  assertPreviewFile,
+  buildRunnerDocument,
+  resolvePreviewPath,
+  type PreviewSourceLoader,
+} from "./preview.ts";
 import { transpileTypeScript } from "./ts-transpiler.ts";
 import type { EditorFileEntry } from "./types.ts";
 
@@ -550,4 +556,416 @@ export function buildMultiFileRunnerDocument(
     hasCycle: bundled.hasCycle,
     warnings: bundled.warnings,
   };
+}
+
+const APP_ALLOWED_HTML_TAGS = new Set(
+  ("a abbr address area article aside audio b bdi bdo blockquote br button canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr i img input ins kbd label legend li main map mark menu meter nav ol optgroup option output p picture pre progress q rp rt ruby s samp section select small source span strong sub summary sup table tbody td template textarea tfoot th thead time tr track u ul var video wbr").split(" "),
+);
+const APP_ALLOWED_SVG_TAGS = new Set(
+  ("svg g path circle ellipse rect line polyline polygon text tspan defs lineargradient radialgradient stop clippath mask pattern symbol use").split(" "),
+);
+const APP_BLOCKED_ATTR_RE = /^(?:on[a-z]+|srcdoc|formaction)$/i;
+const APP_SVG_NS = "http://www.w3.org/2000/svg";
+const APP_HTML_NS = "http://www.w3.org/1999/xhtml";
+
+function escapeInlineScript(code: string): string {
+  return code.replace(/<\/script/gi, "<\\/script").replace(/<!--/g, "<\\!--");
+}
+
+function escapeInlineStyle(css: string): string {
+  return css.replace(/<\//g, "<\\/");
+}
+
+function safeJsonEmbed(value: string): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+export interface AppPreviewResult {
+  srcDoc: string;
+  warnings: string[];
+  scriptsLoaded: string[];
+  stylesLoaded: string[];
+}
+
+/**
+ * Builds an isolated, opaque-origin interactive HTML/CSS/JS application preview.
+ *
+ * Security boundaries preserved:
+ * - Rendered inside `<iframe sandbox="allow-scripts">` (NO `allow-same-origin`, NO `allow-forms`, NO `allow-popups`)
+ * - Strict CSP: `default-src 'none'`, nonce-gated scripts only, `connect-src 'none'`, `frame-src 'none'`, `object-src 'none'`
+ * - External URLs, traversal paths, embedded iframes/objects, and inline `on*` handlers are stripped
+ * - Captures actual runtime errors, unhandled rejections, and console errors/warnings via `postMessage`
+ */
+export async function buildAppPreview(
+  runId: string,
+  projectId: string,
+  entryPath: string,
+  projectFiles: ReadonlyArray<EditorFileEntry>,
+  loadFile: PreviewSourceLoader,
+  documentContext: Document,
+): Promise<AppPreviewResult> {
+  if (!/^[a-f0-9-]{16,64}$/i.test(runId)) {
+    throw new Error("Invalid preview run identifier.");
+  }
+  if (!/\.html?$/i.test(entryPath) || !validateEditorPath(entryPath).ok) {
+    throw new Error("Select a project HTML file.");
+  }
+  const source = assertPreviewFile(await loadFile(entryPath), projectId, entryPath);
+  const template = documentContext.createElement("template");
+  template.innerHTML = source.content;
+
+  const warnings = new Set<string>();
+  const styles: string[] = [];
+  const stylesLoaded: string[] = [];
+  const scripts: Array<{ code: string; label: string; defer?: boolean }> = [];
+  const scriptsLoaded: string[] = [];
+  const loadedScriptCache = new Map<string, string>();
+  let cssBytes = 0;
+  let cssFiles = 0;
+  let scriptBytes = 0;
+  let nodes = 0;
+
+  const appendStyle = (css: string) => {
+    const bytes = utf8ByteLength(css);
+    if (cssBytes + bytes > PREVIEW_LIMITS.totalCssBytes) {
+      throw new Error("Linked and inline CSS exceed the preview size limit.");
+    }
+    cssBytes += bytes;
+    styles.push(escapeInlineStyle(css));
+  };
+
+  const ensureProjectJsFiles = async (): Promise<Array<{ path: string; content: string; kind: "file" }>> => {
+    const out: Array<{ path: string; content: string; kind: "file" }> = [];
+    for (const f of projectFiles) {
+      if (f.projectId !== projectId || f.kind !== "file" || !/\.(?:m?js|cjs|m?ts|cts)$/i.test(f.path)) continue;
+      if (loadedScriptCache.has(f.path)) {
+        out.push({ path: f.path, content: loadedScriptCache.get(f.path)!, kind: "file" });
+        continue;
+      }
+      const entry = f.loaded === true || f.dirty ? f : await loadFile(f.path);
+      if (entry && entry.projectId === projectId && (entry.loaded === true || entry.dirty)) {
+        loadedScriptCache.set(entry.path, entry.content);
+        out.push({ path: entry.path, content: entry.content, kind: "file" });
+      }
+      if (out.length >= MODULE_RUNTIME_LIMITS.maxModules) break;
+    }
+    return out;
+  };
+
+  const compileScript = async (
+    rawCode: string,
+    scriptPath: string,
+    isModule: boolean,
+  ): Promise<string | null> => {
+    const looksLikeModule =
+      isModule ||
+      /\.(?:m?ts|cts)$/i.test(scriptPath) ||
+      /(?:^|\n)\s*(?:import|export)\s+/m.test(rawCode);
+    if (!looksLikeModule) return rawCode;
+    const allJs = await ensureProjectJsFiles();
+    const entryDir = entryPath.includes("/") ? entryPath.slice(0, entryPath.lastIndexOf("/") + 1) : "";
+    const virtualPath = scriptPath.startsWith("__inline__")
+      ? `${entryDir}__inline__.js`
+      : scriptPath;
+    const filesForBundle = scriptPath.startsWith("__inline__")
+      ? [...allJs, { path: virtualPath, content: rawCode, kind: "file" as const }]
+      : allJs;
+    const bundled = bundleMultiFileModules(virtualPath, filesForBundle);
+    if (!bundled.ok) {
+      warnings.add(`Script "${scriptPath}": ${bundled.message}`);
+      return `throw new Error(${safeJsonEmbed(bundled.message)});`;
+    }
+    for (const w of bundled.warnings) warnings.add(w);
+    return bundled.bundleSource;
+  };
+
+  async function sanitizeNode(parent: ParentNode, depth: number) {
+    if (depth > PREVIEW_LIMITS.depth) {
+      throw new Error("HTML nesting is too deep for preview.");
+    }
+    for (const node of Array.from(parent.childNodes)) {
+      if (++nodes > PREVIEW_LIMITS.nodes) {
+        throw new Error("HTML contains too many nodes for preview.");
+      }
+      if (node.nodeType === 3) continue;
+      if (node.nodeType !== 1) {
+        node.parentNode?.removeChild(node);
+        continue;
+      }
+      const el = node as Element;
+      const tag = el.localName.toLowerCase();
+      const ns = el.namespaceURI;
+
+      if (ns === APP_SVG_NS) {
+        if (!APP_ALLOWED_SVG_TAGS.has(tag)) {
+          el.remove();
+          warnings.add("Unsupported SVG element was removed.");
+          continue;
+        }
+        for (const attr of Array.from(el.attributes)) {
+          const key = attr.name.toLowerCase();
+          if (APP_BLOCKED_ATTR_RE.test(key) || ((key === "href" || key === "xlink:href") && !/^#[a-z0-9_.:-]*$/i.test(attr.value))) {
+            el.removeAttribute(attr.name);
+          }
+        }
+        await sanitizeNode(el, depth + 1);
+        continue;
+      }
+
+      if (ns !== APP_HTML_NS) {
+        el.remove();
+        warnings.add("Unsupported embedded document element was removed.");
+        continue;
+      }
+
+      if (tag === "style") {
+        appendStyle(el.textContent ?? "");
+        el.remove();
+        continue;
+      }
+      if (tag === "link") {
+        const rel = (el.getAttribute("rel") ?? "").toLowerCase();
+        if (rel === "stylesheet") {
+          const path = resolvePreviewPath(entryPath, el.getAttribute("href") ?? "");
+          if (!path || !/\.css$/i.test(path)) {
+            warnings.add("External stylesheets and invalid paths are blocked in isolated preview.");
+          } else {
+            if (++cssFiles > PREVIEW_LIMITS.cssFiles) {
+              throw new Error("Too many linked stylesheets.");
+            }
+            const cssFile = await loadFile(path);
+            if (cssFile && cssFile.projectId === projectId && cssFile.path === path && cssFile.kind === "file" && (cssFile.loaded || cssFile.dirty)) {
+              appendStyle(cssFile.content);
+              stylesLoaded.push(path);
+            } else {
+              warnings.add(`Linked stylesheet "${path}" could not be loaded.`);
+            }
+          }
+        }
+        el.remove();
+        continue;
+      }
+      if (tag === "script") {
+        const rawSrc = el.getAttribute("src");
+        const scriptType = (el.getAttribute("type") ?? "").trim().toLowerCase();
+        const isModule = scriptType === "module";
+        const isSupportedType =
+          !scriptType ||
+          isModule ||
+          scriptType === "text/javascript" ||
+          scriptType === "application/javascript";
+        if (isSupportedType) {
+          if (rawSrc !== null) {
+            const path = resolvePreviewPath(entryPath, rawSrc);
+            if (!path || !/\.(?:m?js|cjs|m?ts|cts)$/i.test(path)) {
+              warnings.add(`External or invalid script "${rawSrc}" is blocked in isolated preview.`);
+            } else {
+              const jsFile = await loadFile(path);
+              if (!jsFile || jsFile.projectId !== projectId || jsFile.kind !== "file" || (!jsFile.loaded && !jsFile.dirty)) {
+                warnings.add(`Linked script "${path}" could not be loaded.`);
+              } else {
+                const bytes = utf8ByteLength(jsFile.content);
+                if (scriptBytes + bytes > MODULE_RUNTIME_LIMITS.maxTotalBytes) {
+                  throw new Error("Project scripts exceed the preview size limit.");
+                }
+                scriptBytes += bytes;
+                loadedScriptCache.set(path, jsFile.content);
+                const compiled = await compileScript(jsFile.content, path, isModule);
+                if (compiled !== null) {
+                  scripts.push({ code: compiled, label: path, defer: el.hasAttribute("defer") || isModule });
+                  scriptsLoaded.push(path);
+                }
+              }
+            }
+          } else {
+            const inline = el.textContent ?? "";
+            if (inline.trim()) {
+              const bytes = utf8ByteLength(inline);
+              if (scriptBytes + bytes > MODULE_RUNTIME_LIMITS.maxTotalBytes) {
+                throw new Error("Project scripts exceed the preview size limit.");
+              }
+              scriptBytes += bytes;
+              const compiled = await compileScript(inline, `__inline__${scripts.length + 1}.js`, isModule);
+              if (compiled !== null) {
+                scripts.push({ code: compiled, label: `inline:${scripts.length + 1}`, defer: isModule });
+                scriptsLoaded.push(`inline:${scripts.length + 1}`);
+              }
+            }
+          }
+        }
+        el.remove();
+        continue;
+      }
+
+      if (!APP_ALLOWED_HTML_TAGS.has(tag)) {
+        if (["meta", "title", "base", "head", "body", "html"].includes(tag)) {
+          el.remove();
+          continue;
+        }
+        warnings.add("Unsupported active or embedded elements were removed.");
+        el.remove();
+        continue;
+      }
+
+      for (const attr of Array.from(el.attributes)) {
+        const key = attr.name.toLowerCase();
+        if (APP_BLOCKED_ATTR_RE.test(key)) {
+          el.removeAttribute(attr.name);
+          warnings.add("Inline event handler attributes (on*) were stripped; use addEventListener.");
+          continue;
+        }
+        if (key === "href" && tag === "a") {
+          const val = attr.value.trim();
+          if (/^(?:javascript|data|vbscript):/i.test(val)) {
+            el.removeAttribute(attr.name);
+          } else if (!/^#[a-z0-9_.:-]*$/i.test(val)) {
+            el.setAttribute("href", "#");
+          }
+          continue;
+        }
+        if (key === "src" && tag === "img") {
+          if (!/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(attr.value) || attr.value.length > 128 * 1024) {
+            el.removeAttribute(attr.name);
+            warnings.add("External image URLs are blocked in isolated preview (use data: URIs or SVG).");
+          }
+          continue;
+        }
+        if ((key === "src" || key === "poster") && (tag === "video" || tag === "audio" || tag === "source")) {
+          el.removeAttribute(attr.name);
+          continue;
+        }
+      }
+      if (tag === "input" && el.getAttribute("type")?.toLowerCase() === "file") {
+        el.setAttribute("type", "text");
+      }
+      if (tag === "form") {
+        el.removeAttribute("action");
+      }
+      await sanitizeNode(el, depth + 1);
+    }
+  }
+
+  await sanitizeNode(template.content, 0);
+
+  const csp =
+    `default-src 'none'; script-src 'nonce-${runId}'; style-src 'unsafe-inline'; ` +
+    `img-src data:; font-src data:; media-src 'none'; connect-src 'none'; ` +
+    `frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+
+  const bridgeScript = `(() => {
+  const runId = ${safeJsonEmbed(runId)};
+  const send = (kind, text) => {
+    try { parent.postMessage({ type: "orivelo-local-run", runId, kind, text: String(text).slice(0, 1000) }, "*"); } catch {}
+  };
+  let count = 0;
+  const emit = (kind, text) => { if (count++ < 100) send(kind, text); };
+  addEventListener("error", (ev) => {
+    const loc = ev && ev.lineno ? " (line " + ev.lineno + ")" : "";
+    const msg = (ev && (ev.message || (ev.error && ev.error.message))) || "Runtime error";
+    emit("error", msg + loc);
+  });
+  addEventListener("unhandledrejection", (ev) => {
+    const r = ev ? ev.reason : "Unhandled promise rejection";
+    emit("error", r && r.message ? r.message : String(r));
+  });
+  const fmt = (v) => {
+    if (typeof v === "string") return v.slice(0, 400);
+    if (v === undefined) return "undefined";
+    if (v === null) return "null";
+    if (v instanceof Error) return v.message || String(v);
+    if (typeof v === "object") { try { return JSON.stringify(v).slice(0, 400); } catch { return "[object]"; } }
+    return String(v).slice(0, 400);
+  };
+  for (const level of ["error", "warn"]) {
+    const orig = console[level] ? console[level].bind(console) : null;
+    console[level] = (...args) => {
+      emit(level, args.slice(0, 8).map(fmt).join(" "));
+      if (orig) orig(...args);
+    };
+  }
+  const makeMemStorage = () => {
+    const m = Object.create(null);
+    return {
+      getItem: (k) => Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null,
+      setItem: (k, v) => { m[String(k)] = String(v); },
+      removeItem: (k) => { delete m[String(k)]; },
+      clear: () => { for (const k of Object.keys(m)) delete m[k]; },
+      key: (i) => Object.keys(m)[i] ?? null,
+      get length() { return Object.keys(m).length; },
+    };
+  };
+  for (const name of ["localStorage", "sessionStorage"]) {
+    try { void window[name]; } catch {
+      try {
+        Object.defineProperty(window, name, { value: makeMemStorage(), configurable: true });
+        if (name === "localStorage") emit("warn", "Using temporary in-memory storage inside isolated preview.");
+      } catch {}
+    }
+  }
+  document.addEventListener("submit", (ev) => { ev.preventDefault(); }, true);
+})();`;
+
+  const scriptTags = [
+    `<script nonce="${runId}">${escapeInlineScript(bridgeScript)}</script>`,
+    ...scripts.map(
+      (s) =>
+        `<script nonce="${runId}">${escapeInlineScript(s.code)}\n</script>`,
+    ),
+  ].join("\n");
+
+  const baseCss = "html{font-family:system-ui,-apple-system,sans-serif;color:#171717;background:#fff}body{margin:0}";
+  const head =
+    `<meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width, initial-scale=1">` +
+    `<meta name="referrer" content="no-referrer">` +
+    `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
+    `<style>${[baseCss, ...styles].join("\n")}</style>`;
+
+  return {
+    srcDoc: `<!doctype html><html><head>${head}</head><body>${template.innerHTML}\n${scriptTags}</body></html>`,
+    warnings: [...warnings],
+    scriptsLoaded,
+    stylesLoaded,
+  };
+}
+
+/**
+ * Clearly identifies unsupported frameworks/runtimes in a project so the UI never
+ * pretends a bundler, Python interpreter, or server runtime executed.
+ */
+export function detectUnsupportedRuntimeHints(
+  projectId: string,
+  files: ReadonlyArray<EditorFileEntry>,
+): string[] {
+  const hints: string[] = [];
+  const projFiles = files.filter((f) => f.projectId === projectId && f.kind === "file");
+  const hasJsx = projFiles.some((f) => /\.(?:tsx|jsx)$/i.test(f.path));
+  const hasPy = projFiles.some((f) => /\.py$/i.test(f.path));
+  const hasBlood = projFiles.some((f) => /\.blood$/i.test(f.path));
+  const pkgFile = projFiles.find((f) => f.path === "package.json" && f.loaded);
+  if (hasJsx) {
+    hints.push("JSX/TSX (React/Next/Vue) builds are not bundled in the browser preview. Use HTML/CSS/JS or run standalone TS modules.");
+  }
+  if (hasPy) {
+    hints.push("Python (.py) execution is not supported in the browser sandbox.");
+  }
+  if (hasBlood) {
+    hints.push("Blood (.blood) runs static preflight checks only (native compiler unavailable in browser).");
+  }
+  if (pkgFile) {
+    try {
+      const pkg = JSON.parse(pkgFile.content) as { dependencies?: Record<string, string> };
+      const deps = Object.keys(pkg.dependencies ?? {});
+      if (deps.length > 0 && !hasJsx) {
+        hints.push(`External npm dependencies (${deps.slice(0, 4).join(", ")}${deps.length > 4 ? ", …" : ""}) are not installed in the zero-network preview.`);
+      }
+    } catch {
+      /* ignore malformed package.json */
+    }
+  }
+  return hints;
 }

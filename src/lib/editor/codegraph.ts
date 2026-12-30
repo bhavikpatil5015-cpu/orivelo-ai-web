@@ -377,6 +377,13 @@ function parsePackageJson(content: string) {
 export class ProjectCodeGraph implements ProjectIntelligenceHook {
   private readonly projects = new Map<string, Map<string, FileIndexNode>>();
   private readonly reverseEdges = new Map<string, Map<string, Set<string>>>();
+  private readonly graphVersions = new Map<string, number>();
+  private readonly diagnosticsCache = new Map<string, { version: number; diagnostics: CodeGraphDiagnostic[] }>();
+
+  private bumpVersion(projectId: string): void {
+    const next = (this.graphVersions.get(projectId) ?? 0) + 1;
+    this.graphVersions.set(projectId, next);
+  }
 
   private getProjectNodes(projectId: string): Map<string, FileIndexNode> {
     let map = this.projects.get(projectId);
@@ -398,28 +405,44 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
 
   async indexProject(projectId: string, entries: ReadonlyArray<EditorFileEntry>): Promise<void> {
     const currentPaths = new Set<string>();
+    let changed = false;
     for (const entry of entries) {
       if (entry.kind !== "file") continue;
       currentPaths.add(entry.path);
       if (entry.loaded !== false || entry.content) {
-        await this.indexFile(projectId, entry.path, entry.content);
+        if (await this.indexFileInternal(projectId, entry.path, entry.content, true)) {
+          changed = true;
+        }
       }
     }
     const nodes = this.getProjectNodes(projectId);
     for (const existingPath of Array.from(nodes.keys())) {
       if (!currentPaths.has(existingPath)) {
-        await this.removeFile(projectId, existingPath);
+        nodes.delete(existingPath);
+        changed = true;
       }
     }
-    this.resolveAllEdges(projectId);
+    if (changed) {
+      this.bumpVersion(projectId);
+      this.resolveAllEdges(projectId);
+    }
   }
 
   async indexFile(projectId: string, path: string, content: string): Promise<void> {
+    await this.indexFileInternal(projectId, path, content, false);
+  }
+
+  private async indexFileInternal(
+    projectId: string,
+    path: string,
+    content: string,
+    deferResolve: boolean,
+  ): Promise<boolean> {
     const nodes = this.getProjectNodes(projectId);
     const hash = quickHash(content);
     const existing = nodes.get(path);
     if (existing && existing.contentHash === hash) {
-      return;
+      return false;
     }
 
     const language = detectLanguageFromPath(path);
@@ -504,19 +527,26 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
       content,
     });
 
-    this.resolveAllEdges(projectId);
+    if (!deferResolve) {
+      this.bumpVersion(projectId);
+      this.resolveAllEdges(projectId);
+    }
+    return true;
   }
 
   async removeFile(projectId: string, path: string): Promise<void> {
     const nodes = this.getProjectNodes(projectId);
-    nodes.delete(path);
-    this.resolveAllEdges(projectId);
+    if (nodes.delete(path)) {
+      this.bumpVersion(projectId);
+      this.resolveAllEdges(projectId);
+    }
   }
 
   async renamePath(projectId: string, oldPath: string, newPath: string): Promise<void> {
     const nodes = this.getProjectNodes(projectId);
     const prefix = `${oldPath}/`;
     const entries = Array.from(nodes.entries());
+    let changed = false;
     for (const [p, node] of entries) {
       if (p === oldPath || p.startsWith(prefix)) {
         const nextPath = p === oldPath ? newPath : `${newPath}${p.slice(oldPath.length)}`;
@@ -527,9 +557,13 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
           language: detectLanguageFromPath(nextPath),
           role: classifyFileRole(nextPath, node.content),
         });
+        changed = true;
       }
     }
-    this.resolveAllEdges(projectId);
+    if (changed) {
+      this.bumpVersion(projectId);
+      this.resolveAllEdges(projectId);
+    }
   }
 
   async findSymbols(
@@ -631,6 +665,11 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
   }
 
   analyzeDiagnostics(projectId: string): CodeGraphDiagnostic[] {
+    const version = this.graphVersions.get(projectId) ?? 0;
+    const cached = this.diagnosticsCache.get(projectId);
+    if (cached && cached.version === version) {
+      return cached.diagnostics;
+    }
     const nodes = this.getProjectNodes(projectId);
     const diagnostics: CodeGraphDiagnostic[] = [];
     const pkgNode =
@@ -741,7 +780,9 @@ export class ProjectCodeGraph implements ProjectIntelligenceHook {
       }
     }
 
-    return diagnostics.slice(0, 25);
+    const result = diagnostics.slice(0, 25);
+    this.diagnosticsCache.set(projectId, { version, diagnostics: result });
+    return result;
   }
 
   retrieveRelevantContext(

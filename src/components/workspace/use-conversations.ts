@@ -603,8 +603,8 @@ export function useConversations(
         // Bounded Agent-to-Code Editor orchestration loop (lifecycle, validation,
         // idempotency, evidence log, checkpoints, loop detection & honest summaries)
         if (runToolLoop && editorHooks?.executeEditorToolEvent) {
-          const seenSignatures = new Set<string>();
-          const priorToolCalls: string[] = [];
+          const seenSignatures = new Set<string>(resumeFromState?.seenSignatures ?? []);
+          const priorToolCalls: string[] = [...(resumeFromState?.seenSignatures ?? [])];
           const verifiedCards: string[] = [];
           let lastProse = stripToolBlocksForDisplay(generated, { keepResultCards: false });
           let sawMalformed = false;
@@ -636,6 +636,10 @@ export function useConversations(
             for (const ev of extracted.calls) {
               const check = validateToolCallForRun(runState, ev);
               const sig = computeToolCallSignature(ev);
+              if (!check.ok && check.code === "already_completed") {
+                // Skip already-completed idempotent mutation safely without flagging the run as blocked.
+                continue;
+              }
               if (!check.ok && check.code !== "requires_approval") {
                 const reason = check.reason ?? `Validation failed for ${ev.type}.`;
                 validationErrors.push(reason);
@@ -805,6 +809,10 @@ export function useConversations(
                   durationMs,
                 }),
               );
+              // Keep local duplicate-call set aligned with controller (allows re-running
+              // read/verify tools like run_tests/run_file after a verified mutation).
+              seenSignatures.clear();
+              for (const s of runState.seenSignatures) seenSignatures.add(s);
               const runEntry = activeRunRef.current.get(id);
               if (runEntry) runEntry.runState = runState;
               stepResults.push(execOut.result);
@@ -817,6 +825,13 @@ export function useConversations(
               }
               if (execOut.result.requiresApproval) {
                 awaitingApproval = true;
+              }
+              // Never overwrite a cancelled checkpoint if Stop was clicked mid-tool-call.
+              if (signal.aborted) {
+                runState = finalizeAgentRun(runState, "cancelled", "Stopped by user.");
+                await idbPutAgentRunCheckpoint(id, await createRunCheckpoint(runState));
+                setRecoverableRuns((prev) => prev.filter((r) => r.conversationId !== id));
+                return;
               }
               // Persist checkpoint after every tool call so refresh/interrupt never loses evidence
               await idbPutAgentRunCheckpoint(id, await createRunCheckpoint(runState));
@@ -837,6 +852,8 @@ export function useConversations(
                   .join("\n\n");
               } else {
                 runState = finalizeAgentRun(runState, "cancelled", "Stopped by user.");
+                await idbPutAgentRunCheckpoint(id, await createRunCheckpoint(runState));
+                setRecoverableRuns((prev) => prev.filter((r) => r.conversationId !== id));
               }
               break;
             }

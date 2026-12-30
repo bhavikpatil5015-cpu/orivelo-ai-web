@@ -265,12 +265,31 @@ export interface ToolValidationDecision {
     | "cross_project_blocked"
     | "duplicate_project_blocked"
     | "duplicate_call"
+    | "already_completed"
     | "missing_content"
     | "requires_approval"
     | "no_project"
     | "invalid_argument";
   reason?: string;
 }
+
+const READ_OR_VERIFY_TOOLS: ReadonlySet<string> = new Set([
+  "list_files",
+  "search_files",
+  "read_file",
+  "run_file",
+  "run_tests",
+]);
+
+const MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  "create_project",
+  "create_file",
+  "edit_file",
+  "rename_file",
+  "delete_file",
+  "save_file",
+  "propose_edits",
+]);
 
 /**
  * Deterministic scope, safety, idempotency, and argument validation BEFORE executing any tool.
@@ -365,7 +384,17 @@ export function validateToolCallForRun(
     };
   }
 
-  // 6. Loop detection via deterministic Blood FNV-1a signature
+  // 6. Idempotent replay check: never treat an already-completed operation as a failure.
+  const idempKey = computeOperationIdempotencyKey(state.runId, event);
+  if (state.completedIdempotencyKeys.includes(idempKey) && MUTATING_TOOLS.has(event.type)) {
+    return {
+      ok: false,
+      code: "already_completed",
+      reason: `Operation (${event.type}) already completed in this run; skipping duplicate execution.`,
+    };
+  }
+
+  // 7. Loop detection via deterministic Blood FNV-1a signature
   const sig = computeCallSignature(event);
   if (state.seenSignatures.includes(sig)) {
     return {
@@ -438,17 +467,34 @@ export function recordToolEvidence(
       ? sanitized.projectId
       : state.createdProjectId;
   const nextBaseRevisions = { ...state.baseRevisions };
-  if (
-    sanitized.status === "verified" &&
-    typeof sanitized.newRevision === "number" &&
-    sanitized.files.length === 1
-  ) {
-    const fp = sanitized.files[0]!;
-    nextBaseRevisions[fp] = {
-      revision: sanitized.newRevision,
-      contentHash: nextBaseRevisions[fp]?.contentHash ?? "",
-    };
+  if (sanitized.status === "verified" && MUTATING_TOOLS.has(sanitized.tool)) {
+    for (const fp of sanitized.files) {
+      if (!fp) continue;
+      if (sanitized.files.length === 1 && typeof sanitized.newRevision === "number") {
+        // Clear stale pre-edit contentHash so checkpoint resume never flags the AI's own edit
+        // as a manual user conflict (dirty flag or a later revision bump still catches manual edits).
+        nextBaseRevisions[fp] = {
+          revision: sanitized.newRevision,
+          contentHash: "",
+        };
+      } else if (nextBaseRevisions[fp]) {
+        // Multi-file mutations (e.g. propose_edits): drop stale baseline for touched files
+        // until the next run snapshot records their exact post-edit revision & hash.
+        delete nextBaseRevisions[fp];
+      }
+    }
   }
+  // After a verified mutation succeeds, allow read/verify tools (e.g. run_tests, run_file,
+  // read_file) to re-run against the updated files instead of being blocked as duplicates.
+  const nextSeenSignatures =
+    sanitized.status === "verified" &&
+    MUTATING_TOOLS.has(sanitized.tool) &&
+    sanitized.tool !== "create_project"
+      ? state.seenSignatures.filter((sig) => {
+          const toolName = sig.slice(0, sig.indexOf(":"));
+          return !READ_OR_VERIFY_TOOLS.has(toolName);
+        })
+      : state.seenSignatures;
   const consecutiveFailures =
     sanitized.status === "failed" || sanitized.status === "blocked"
       ? state.consecutiveFailures + 1
@@ -461,6 +507,7 @@ export function recordToolEvidence(
     projectId: nextProjectId,
     createdProjectId: nextCreatedProjectId,
     baseRevisions: nextBaseRevisions,
+    seenSignatures: nextSeenSignatures,
     completedIdempotencyKeys: nextCompleted,
     evidence: [...state.evidence, sanitized].slice(-120),
     consecutiveFailures,

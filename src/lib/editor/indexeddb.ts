@@ -143,16 +143,26 @@ export async function idbDeleteProject(
         memoryFiles.delete(k);
       }
     }
+    for (const [k, v] of memoryCheckpoints) {
+      if (v.userId === userId && v.projectId === projectId) {
+        memoryCheckpoints.delete(k);
+      }
+    }
     return;
   }
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction([STORE_PROJECTS, STORE_FILES], "readwrite");
+      const tx = db.transaction([STORE_PROJECTS, STORE_FILES, STORE_CHECKPOINTS], "readwrite");
       tx.objectStore(STORE_PROJECTS).delete(pk);
       const fs = tx.objectStore(STORE_FILES);
       const req = fs.index("by_user_project").getAllKeys([userId, projectId]);
       req.onsuccess = () => {
         for (const key of req.result ?? []) fs.delete(key);
+      };
+      const cs = tx.objectStore(STORE_CHECKPOINTS);
+      const cReq = cs.index("by_user_project").getAllKeys([userId, projectId]);
+      cReq.onsuccess = () => {
+        for (const key of cReq.result ?? []) cs.delete(key);
       };
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();

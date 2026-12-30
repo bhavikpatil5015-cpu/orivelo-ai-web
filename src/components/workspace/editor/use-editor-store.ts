@@ -301,6 +301,24 @@ export function useEditorStore(
           const merged: EditorFileEntry[] = (data.files ?? []).map((remote) => {
             const dirty = dirtyMap.get(remote.path);
             if (dirty) {
+              // Never silently stamp remote.revision onto stale local dirty content —
+              // preserve the user's base revision and flag conflict so remote edits aren't lost.
+              const hasRemoteDrift =
+                dirty.revision > 0 &&
+                dirty.revision !== remote.revision &&
+                dirty.contentHash !== remote.contentHash;
+              if (hasRemoteDrift) {
+                setSyncMode("conflict");
+                return {
+                  ...remote,
+                  content: dirty.content,
+                  byteSize: dirty.byteSize,
+                  revision: dirty.revision,
+                  dirty: true,
+                  loaded: true,
+                  syncStatus: "conflict",
+                };
+              }
               return { ...remote, content: dirty.content, byteSize: dirty.byteSize, dirty: true, loaded: true, syncStatus: "dirty" };
             }
             const cached = cachedContentMap.get(remote.path);
