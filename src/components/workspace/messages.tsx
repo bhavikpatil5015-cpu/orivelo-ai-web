@@ -7,7 +7,7 @@ import {
   BrowserLivePanel,
 } from "./browser/browser-activity-card";
 import { EditorEventCard } from "./editor/editor-event-card";
-import type { EditorEvent } from "@/lib/editor/events";
+import { parseEditorEvent, type EditorEvent } from "@/lib/editor/events";
 import {
   Paperclip,
   Copy,
@@ -63,6 +63,7 @@ function humanizeStage(stage?: string): string {
   if (/^context retrieved\b/i.test(raw)) return "Reviewing the conversation…";
   if (/^reading attachment/i.test(raw)) return "Reading attachments…";
   if (/^uploading\b/i.test(raw)) return raw;
+  if (/^(?:creating|editing|updating|reading|opening|saving|renaming|deleting|applying|preparing editor|reviewing|checking)\b/i.test(raw)) return raw;
   if (/search|tavily|browse|research/i.test(raw)) return "Searching the web…";
   if (/plan/i.test(raw)) return "Preparing plan…";
   if (/analysis|analyz/i.test(raw)) return "Analyzing request…";
@@ -164,7 +165,24 @@ const CodeBlock = memo(function CodeBlock({
     );
   }
 
-  if (language === "orivelo-editor" && rawCode.trim()) {
+  if (language === "orivelo-editor") {
+    if (!rawCode.trim()) {
+      return streaming ? (
+        <div className="ed-event-card ed-event-card-pending" role="status">
+          <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
+          <span>Preparing editor action…</span>
+        </div>
+      ) : null;
+    }
+    const parsedCheck = parseEditorEvent(rawCode.trim());
+    if (!parsedCheck) {
+      return streaming ? (
+        <div className="ed-event-card ed-event-card-pending" role="status">
+          <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
+          <span>Preparing editor action…</span>
+        </div>
+      ) : null;
+    }
     return (
       <EditorEventCard
         rawJson={rawCode.trim()}

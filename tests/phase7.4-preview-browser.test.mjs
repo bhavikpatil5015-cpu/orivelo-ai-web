@@ -48,7 +48,7 @@ test("Phase 7.4 real Chromium: inert HTML, linked CSS, isolated JS output, error
       await new Promise((ok,fail)=>{socket.addEventListener("open",ok,{once:true});socket.addEventListener("error",fail,{once:true});});
       let count=0;
       const pending=new Map();
-      socket.addEventListener("message",ev=>{const msg=JSON.parse(ev.data);if(msg.id&&pending.has(msg.id)){const [ok,fail]=pending.get(msg.id);pending.delete(msg.id);msg.error?fail(Error(msg.error.message)):ok(msg.result);}});
+      socket.addEventListener("message",ev=>{const msg=JSON.parse(ev.data);if(msg.id&&pending.has(msg.id)){const [ok,fail]=pending.get(msg.id);pending.delete(msg.id);if(msg.error)fail(Error(msg.error.message));else ok(msg.result);}});
       const cdp=(method,params={})=>new Promise((ok,fail)=>{const id=++count;pending.set(id,[ok,fail]);socket.send(JSON.stringify({id,method,params}));});
       const evaluate=async expression=>{const r=await cdp("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.text);return r.result.value;};
       await cdp("Page.enable");

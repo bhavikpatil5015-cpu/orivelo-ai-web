@@ -53,6 +53,16 @@ const listFilesEventSchema = z.object({
   status: z.enum(["suggested", "verified", "failed"]).optional(),
 });
 
+const searchFilesEventSchema = z.object({
+  type: z.literal("search_files"),
+  projectId: z.string().uuid().optional(),
+  query: z.string().trim().min(1).max(200),
+  caseSensitive: z.boolean().optional(),
+  limit: z.int().min(1).max(50).optional(),
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
 const createFileEventSchema = z.object({
   type: z.literal("create_file"),
   projectId: z.string().uuid().optional(),
@@ -151,6 +161,7 @@ export const editorEventSchema = z.discriminatedUnion("type", [
   createProjectEventSchema,
   openProjectEventSchema,
   listFilesEventSchema,
+  searchFilesEventSchema,
   createFileEventSchema,
   readFileEventSchema,
   editFileEventSchema,

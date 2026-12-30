@@ -12,6 +12,7 @@ import {
   ListTree,
   PanelRightOpen,
   Save,
+  Search,
   Trash2,
   AlertCircle,
 } from "lucide-react";
@@ -40,6 +41,8 @@ export const EditorEventCard = memo(function EditorEventCard({
     <FolderOpen size={14} aria-hidden="true" />
   ) : event.type === "list_files" ? (
     <ListTree size={14} aria-hidden="true" />
+  ) : event.type === "search_files" ? (
+    <Search size={14} aria-hidden="true" />
   ) : event.type === "create_file" ? (
     <FilePlus2 size={14} aria-hidden="true" />
   ) : event.type === "propose_edits" ? (
@@ -62,6 +65,10 @@ export const EditorEventCard = memo(function EditorEventCard({
         return `Open project: ${event.name ?? event.projectId ?? "selected"}`;
       case "list_files":
         return "Project files";
+      case "search_files":
+        return isVerified
+          ? `Searched: ${event.query}`
+          : `Search: ${event.query}`;
       case "create_file":
         return isVerified ? `Created ${event.path}` : `Create ${event.path}`;
       case "read_file":
@@ -97,6 +104,8 @@ export const EditorEventCard = memo(function EditorEventCard({
         return "Open Project";
       case "list_files":
         return "Show Files";
+      case "search_files":
+        return "Show Files";
       case "create_file":
         return isVerified ? "Open File" : "Create File";
       case "read_file":
@@ -124,6 +133,8 @@ export const EditorEventCard = memo(function EditorEventCard({
       : isVerified &&
           (event.type === "create_file" || event.type === "edit_file")
         ? { type: "open_file", projectId: event.projectId, path: event.path }
+        : isVerified && event.type === "search_files"
+          ? { type: "navigate_panel", panel: "files" }
         : isVerified && event.type === "rename_file"
           ? { type: "open_file", projectId: event.projectId, path: event.newPath }
           : isVerified && (event.type === "delete_file" || event.type === "propose_edits")

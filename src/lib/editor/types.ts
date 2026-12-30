@@ -105,6 +105,7 @@ export interface EditorRelevantFileRef {
 }
 
 export interface EditorChatContext {
+  codingWorkspace?: boolean;
   projectId?: string;
   projectName?: string;
   activeFilePath?: string;
@@ -114,6 +115,32 @@ export interface EditorChatContext {
   projectSummary?: string;
   diagnostics?: string[];
   relevantFiles?: EditorRelevantFileRef[];
+}
+
+export interface EditorSearchMatch {
+  path: string;
+  line: number;
+  preview: string;
+}
+
+export interface EditorToolExecutionResult {
+  id: string;
+  tool: string;
+  ok: boolean;
+  summary: string;
+  projectId?: string;
+  projectName?: string;
+  path?: string;
+  paths?: string[];
+  revision?: number;
+  syncMode?: "cloud" | "local";
+  content?: string;
+  truncated?: boolean;
+  files?: Array<{ path: string; kind: EditorEntryKind; language: EditorLanguage; revision: number; dirty?: boolean }>;
+  matches?: EditorSearchMatch[];
+  checkpointId?: string;
+  requiresApproval?: boolean;
+  error?: string;
 }
 
 export type EditorTaskIntent =

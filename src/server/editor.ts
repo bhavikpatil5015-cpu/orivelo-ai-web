@@ -14,6 +14,10 @@ import {
   utf8ByteLength,
   validateEditorPath,
 } from "../lib/editor/paths.ts";
+import {
+  MUTATING_EDITOR_TOOLS,
+  type EditorToolContinuationPayload,
+} from "../lib/editor/tool-loop.ts";
 import { Problem } from "./security.ts";
 
 export const uuidSchema = z.string().uuid();
@@ -205,4 +209,90 @@ export function serializeProject(row: Record<string, unknown>) {
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
+}
+
+/**
+ * Independently verifies client-reported mutating editor tool results against
+ * PostgreSQL using the caller's authenticated RLS Supabase client.
+ *
+ * Zero-trust guarantee: forged client `toolContinuation` payloads can NEVER
+ * unlock `allowVerifiedEditorClaims` in `verification.ts` unless every claimed
+ * cloud mutation actually exists in the caller's own project tables.
+ */
+export async function verifyClaimedEditorMutations(
+  client: SupabaseClient,
+  userId: string,
+  continuation?: EditorToolContinuationPayload,
+): Promise<boolean> {
+  if (!continuation?.toolResults?.length) return false;
+  const claimed = continuation.toolResults.filter(
+    (r) =>
+      r.ok &&
+      !r.requiresApproval &&
+      r.syncMode === "cloud" &&
+      MUTATING_EDITOR_TOOLS.has(r.tool) &&
+      r.tool !== "delete_file",
+  );
+  if (claimed.length === 0) return false;
+
+  try {
+    let confirmed = 0;
+    for (const item of claimed) {
+      const pidParsed = uuidSchema.safeParse(item.projectId ?? "");
+      if (!pidParsed.success) return false;
+      const projectId = pidParsed.data;
+
+      if (item.tool === "create_project") {
+        const { data, error } = await client
+          .from("editor_projects")
+          .select("id")
+          .eq("user_id", userId)
+          .eq("id", projectId)
+          .maybeSingle();
+        if (error || !data) return false;
+        confirmed += 1;
+        continue;
+      }
+
+      const paths = item.paths?.length
+        ? item.paths
+        : item.path
+          ? [item.path]
+          : [];
+      if (paths.length === 0) return false;
+      const validPaths: string[] = [];
+      for (const p of paths) {
+        const checked = validateEditorPath(p);
+        if (!checked.ok) return false;
+        validPaths.push(checked.path);
+      }
+
+      const { data, error } = await client
+        .from("editor_files")
+        .select("path,revision")
+        .eq("user_id", userId)
+        .eq("project_id", projectId)
+        .in("path", validPaths);
+      if (error || !data) return false;
+
+      const byPath = new Map(
+        data.map((row) => [String(row.path), Number(row.revision ?? 0)]),
+      );
+      for (const vp of validPaths) {
+        const actualRev = byPath.get(vp);
+        if (actualRev === undefined) return false;
+        if (
+          validPaths.length === 1 &&
+          typeof item.revision === "number" &&
+          actualRev < item.revision
+        ) {
+          return false;
+        }
+      }
+      confirmed += 1;
+    }
+    return confirmed > 0;
+  } catch {
+    return false;
+  }
 }

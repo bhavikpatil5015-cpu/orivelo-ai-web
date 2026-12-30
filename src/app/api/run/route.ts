@@ -53,6 +53,7 @@ import {
   recordUsageRecord,
 } from "@/server/workers-ai";
 import { type VerifiedToolStatus } from "@/lib/system-context";
+import { verifyClaimedEditorMutations } from "@/server/editor";
 
 export const POST = route(async (req) => {
   const { id, client } = await identity(req);
@@ -136,9 +137,11 @@ export const POST = route(async (req) => {
     // (24K est tokens = ~72 KB JSON). Gives English chats up to 48K chars
     // while preventing Indic/CJK/Arabic (3 bytes/char) from hitting HTTP 413.
     const edCtx = input.clientContext?.editorContext;
-    const editorBytesReserve = edCtx
-      ? new TextEncoder().encode(JSON.stringify(edCtx)).length
-      : 0;
+    const editorBytesReserve =
+      (edCtx ? new TextEncoder().encode(JSON.stringify(edCtx)).length : 0) +
+      (input.toolContinuation
+        ? new TextEncoder().encode(JSON.stringify(input.toolContinuation)).length
+        : 0);
     const attachmentBytesReserve = (input.files.length ? 30_000 : 0) + editorBytesReserve;
     const availableHistoryBytes = Math.max(
       0,
@@ -162,10 +165,13 @@ export const POST = route(async (req) => {
   let historyChars = 0;
   for (const turn of history) historyChars += turn.content.length + 24;
   const catalogModels = activeCatalog?.models ?? [];
+  const edCtxForRoute = input.clientContext?.editorContext;
   const routePlanInitial = await planServerRoute(
     {
       prompt: input.prompt,
       hasFiles: input.files.length > 0,
+      hasActiveProject: Boolean(edCtxForRoute?.projectId || edCtxForRoute?.codingWorkspace),
+      conversationMode: input.kind,
       conversationTurns: history.length,
       estimatedHistoryTokens: Math.ceil(historyChars / 3.5),
       structuredOutput: input.structured,
@@ -546,16 +552,26 @@ export const POST = route(async (req) => {
                 estimatedOutputTokens: answer.estimatedOutput ?? null,
               });
               signal.throwIfAborted();
+              // Zero-trust: NEVER trust client-reported ok=true to bypass verification.
+              // Confirm claimed cloud mutations directly against PostgreSQL via RLS.
+              const allowVerifiedEditorClaims = await verifyClaimedEditorMutations(
+                client,
+                id,
+                input.toolContinuation,
+              );
               let validated: string;
               try {
                 validated = verify(
                   answer.text,
                   input.structured && last,
                   last ? proposal : undefined,
-                  verifiedResearch
+                  verifiedResearch || allowVerifiedEditorClaims
                     ? {
-                        allowSearchMentions: true,
-                        allowBrowserMentions: pipeline.useAutonomousBrowserFlow,
+                        allowSearchMentions: Boolean(verifiedResearch),
+                        allowBrowserMentions: Boolean(
+                          verifiedResearch && pipeline.useAutonomousBrowserFlow,
+                        ),
+                        allowVerifiedEditorClaims,
                       }
                     : undefined,
                 );
@@ -595,7 +611,12 @@ export const POST = route(async (req) => {
           if (result) send({ delta: result });
           // Non-intrusive post-answer suggestion: only after primary answer completes,
           // at most one compact draft card, never activates without user consent.
-          if (!input.structured && input.files.length === 0) {
+          if (
+            !input.structured &&
+            input.files.length === 0 &&
+            !input.toolContinuation &&
+            !input.clientContext?.editorContext?.codingWorkspace
+          ) {
             const suggestion = evaluateAutomationSuggestion(input.prompt, {
               timezone: input.clientContext?.timezone ?? "UTC",
               disabled: Boolean(input.clientContext?.disableAutomationSuggestions),

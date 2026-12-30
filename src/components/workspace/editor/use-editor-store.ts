@@ -26,7 +26,11 @@ import {
 import { buildTemplateFiles, type ProjectTemplateId } from "@/lib/editor/templates";
 import { exportProjectToZip, importProjectFromZip } from "@/lib/editor/zip";
 import { ProjectCodeGraph } from "@/lib/editor/codegraph";
-import { prepareMultiFileProposal, validatePreparedChanges } from "@/lib/editor/patch-engine";
+import {
+  isSensitiveFilePath,
+  prepareMultiFileProposal,
+  validatePreparedChanges,
+} from "@/lib/editor/patch-engine";
 import { createBrowserIsolatedExecutor } from "@/lib/editor/browser-test-runner";
 import { buildRegressionPlan, runRegressionPlan } from "@/lib/editor/regression-runner";
 import type {
@@ -277,6 +281,17 @@ export function useEditorStore(
           const dirtyMap = new Map(
             localFiles.filter((f) => f.dirty).map((f) => [f.path, f]),
           );
+          // Also preserve any keystrokes typed while the network request was in flight.
+          for (const f of filesRef.current) {
+            if (f.projectId === projectId && f.dirty) {
+              dirtyMap.set(f.path, f);
+            }
+          }
+          for (const [k, f] of dirtyCacheRef.current.entries()) {
+            if (k.startsWith(`${projectId}::`) && f.dirty) {
+              dirtyMap.set(f.path, f);
+            }
+          }
           const cachedContentMap = new Map(
             localFiles.filter((f) => f.loaded).map((f) => [f.path, f]),
           );
@@ -778,29 +793,36 @@ export function useEditorStore(
     [userId, onFlash],
   );
 
-  const createEntry = useCallback(
+  const createEntryVerified = useCallback(
     async (
       projectId: string,
       rawPath: string,
       kind: "file" | "folder",
       content = "",
-    ): Promise<EditorFileEntry | null> => {
+    ): Promise<{
+      ok: boolean;
+      entry: EditorFileEntry | null;
+      mode?: "cloud" | "local";
+      error?: string;
+    }> => {
       const check = validateEditorPath(rawPath);
       if (!check.ok) {
         onFlash?.(check.reason);
-        return null;
+        return { ok: false, entry: null, error: check.reason };
       }
       if (
         filesRef.current.some(
           (f) => f.projectId === projectId && f.path.toLowerCase() === check.path.toLowerCase(),
         )
       ) {
-        onFlash?.(`"${check.path}" already exists.`);
-        return null;
+        const msg = `"${check.path}" already exists.`;
+        onFlash?.(msg);
+        return { ok: false, entry: null, error: msg };
       }
       if (filesRef.current.filter((f) => f.projectId === projectId).length >= EDITOR_LIMITS.MAX_FILES_PER_PROJECT) {
-        onFlash?.(`Maximum ${EDITOR_LIMITS.MAX_FILES_PER_PROJECT} files per project.`);
-        return null;
+        const msg = `Maximum ${EDITOR_LIMITS.MAX_FILES_PER_PROJECT} files per project.`;
+        onFlash?.(msg);
+        return { ok: false, entry: null, error: msg };
       }
 
       const now = new Date().toISOString();
@@ -821,8 +843,9 @@ export function useEditorStore(
         syncStatus: "dirty",
       };
       if (filesRef.current.some(f => f.projectId === projectId && f.path.toLowerCase() === entry.path.toLowerCase())) {
-        onFlash?.(`"${entry.path}" already exists.`);
-        return null;
+        const msg = `"${entry.path}" already exists.`;
+        onFlash?.(msg);
+        return { ok: false, entry: null, error: msg };
       }
       filesRef.current = [...filesRef.current, entry];
       setFiles((prev) => [...prev, entry]);
@@ -831,9 +854,29 @@ export function useEditorStore(
       }
       await idbPutFile(userId, entry);
       const saved = await persistFileNow(projectId, check.path);
-      return saved.ok && saved.file ? saved.file : entry;
+      if (saved.ok && saved.file) {
+        return { ok: true, entry: saved.file, mode: saved.mode };
+      }
+      return {
+        ok: false,
+        entry,
+        error: saved.error ?? `Could not verify save for "${check.path}".`,
+      };
     },
     [userId, onFlash, persistFileNow],
+  );
+
+  const createEntry = useCallback(
+    async (
+      projectId: string,
+      rawPath: string,
+      kind: "file" | "folder",
+      content = "",
+    ): Promise<EditorFileEntry | null> => {
+      const res = await createEntryVerified(projectId, rawPath, kind, content);
+      return res.entry;
+    },
+    [createEntryVerified],
   );
 
   const renamePath = useCallback(
@@ -1225,7 +1268,10 @@ export function useEditorStore(
       const project = projectsRef.current.find((p) => p.id === projectId);
       if (!project) return;
       const projectFiles = filesRef.current.filter(
-        (f) => f.projectId === projectId && f.kind === "file",
+        (f) =>
+          f.projectId === projectId &&
+          f.kind === "file" &&
+          !isSensitiveFilePath(f.path),
       );
       const hydrated: Array<{ path: string; content: string }> = [];
       for (const f of projectFiles) {
@@ -1455,15 +1501,13 @@ export function useEditorStore(
             (f) => f.projectId === projectId && f.path === entry.path,
           );
           if (!existing) {
-            const recreated = await createEntry(
+            const recreated = await createEntryVerified(
               projectId,
               entry.path,
               entry.kind,
               entry.content,
             );
-            if (!recreated) throw new Error(`Could not recreate ${entry.path}.`);
-            const saved = await persistFileNow(projectId, entry.path);
-            if (!saved.ok) throw new Error(saved.error ?? `Could not restore ${entry.path}.`);
+            if (!recreated.ok) throw new Error(recreated.error ?? `Could not recreate ${entry.path}.`);
             restoredPaths.push(entry.path);
           } else if (existing.kind === "file") {
             updateFileContent(projectId, entry.path, entry.content);
@@ -1487,7 +1531,7 @@ export function useEditorStore(
         };
       }
     },
-    [createEntry, deletePath, persistFileNow, renamePath, updateFileContent],
+    [createEntryVerified, deletePath, persistFileNow, renamePath, updateFileContent],
   );
 
   const applyMultiFileProposal = useCallback(
@@ -1636,16 +1680,15 @@ export function useEditorStore(
             });
             try { await idbPutCheckpoint(checkpointSnapshot()); }
             catch (error) { checkpointEntries.pop(); throw error; }
-            const created = await createEntry(
+            const created = await createEntryVerified(
               projectId,
               item.path,
               "file",
               item.proposedContent,
             );
-            if (!created) { checkpointEntries.pop(); throw new Error(`Failed to create ${item.path}`); }
-            const saved = await persistFileNow(projectId, item.path);
-            if (!saved.ok) {
-              throw new Error(saved.error ?? `Failed to save ${item.path}`);
+            if (!created.ok) {
+              if (!created.entry) checkpointEntries.pop();
+              throw new Error(created.error ?? `Failed to create ${item.path}`);
             }
             appliedPaths.push(item.path);
           } else if (item.operation === "modify") {
@@ -1880,7 +1923,7 @@ export function useEditorStore(
       }
     },
     [
-      createEntry,
+      createEntryVerified,
       deletePath,
       onFlash,
       persistFileNow,
@@ -1943,6 +1986,110 @@ export function useEditorStore(
     [onFlash],
   );
 
+  const getProjectFilesSnapshot = useCallback(
+    (projectId: string): EditorFileEntry[] =>
+      filesRef.current.filter((f) => f.projectId === projectId),
+    [],
+  );
+
+  const getProjectById = useCallback(
+    (projectId: string): EditorProject | null =>
+      projectsRef.current.find((p) => p.id === projectId) ?? null,
+    [],
+  );
+
+  const findProjectByName = useCallback(
+    (name: string): EditorProject | null => {
+      const clean = name.trim().toLowerCase();
+      if (!clean) return null;
+      return projectsRef.current.find((p) => p.name.toLowerCase() === clean) ?? null;
+    },
+    [],
+  );
+
+  const hydrateProjectFiles = useCallback(
+    async (projectId: string, maxFiles = 30): Promise<number> => {
+      const candidates = filesRef.current
+        .filter((f) => f.projectId === projectId && f.kind === "file" && !f.loaded && !f.dirty)
+        .slice(0, maxFiles);
+      let loadedCount = 0;
+      for (const item of candidates) {
+        const loaded = await ensureFileLoaded(projectId, item.path);
+        if (loaded) loadedCount += 1;
+      }
+      return loadedCount;
+    },
+    [ensureFileLoaded],
+  );
+
+  const searchProjectFiles = useCallback(
+    async (
+      projectId: string,
+      query: string,
+      options?: { caseSensitive?: boolean; limit?: number },
+    ): Promise<Array<{ path: string; line: number; preview: string }>> => {
+      const needleRaw = query.trim();
+      if (!needleRaw) return [];
+      const limit = Math.max(1, Math.min(50, options?.limit ?? 25));
+      const caseSensitive = Boolean(options?.caseSensitive);
+      const needle = caseSensitive ? needleRaw : needleRaw.toLowerCase();
+
+      // Hydrate unloaded files first (bounded) so search covers real latest content
+      await hydrateProjectFiles(projectId, 40);
+
+      const matches: Array<{ path: string; line: number; preview: string }> = [];
+      const projectFiles = filesRef.current.filter(
+        (f) =>
+          f.projectId === projectId &&
+          f.kind === "file" &&
+          !isSensitiveFilePath(f.path),
+      );
+      for (const f of projectFiles) {
+        if (matches.length >= limit) break;
+        const lines = f.content.split(/\r?\n/);
+        for (let idx = 0; idx < lines.length; idx++) {
+          const line = lines[idx] ?? "";
+          const hay = caseSensitive ? line : line.toLowerCase();
+          if (hay.includes(needle)) {
+            matches.push({
+              path: f.path,
+              line: idx + 1,
+              preview: line.trim().slice(0, 200),
+            });
+            if (matches.length >= limit) break;
+          }
+        }
+      }
+      return matches;
+    },
+    [hydrateProjectFiles],
+  );
+
+  const saveCheckpoint = useCallback(
+    async (
+      projectId: string,
+      summary: string,
+      entries: ReadonlyArray<EditorCheckpointEntry>,
+    ): Promise<EditorCheckpoint | null> => {
+      const cp: EditorCheckpoint = {
+        id: makeId(),
+        projectId,
+        userId,
+        summary,
+        entries: [...entries],
+        createdAt: new Date().toISOString(),
+      };
+      try {
+        await idbPutCheckpoint(cp);
+        setCheckpoints((prev) => [cp, ...prev.filter((c) => c.id !== cp.id)].slice(0, 20));
+        return cp;
+      } catch {
+        return null;
+      }
+    },
+    [userId],
+  );
+
   return {
     projects,
     files,
@@ -1958,6 +2105,12 @@ export function useEditorStore(
     loadProjects,
     syncLocalProjectToCloud,
     ensureFileLoaded,
+    hydrateProjectFiles,
+    getProjectFilesSnapshot,
+    getProjectById,
+    findProjectByName,
+    searchProjectFiles,
+    saveCheckpoint,
     retrieveProjectIntelligence,
     prepareProposal,
     applyMultiFileProposal,
@@ -1970,6 +2123,7 @@ export function useEditorStore(
     renameProject,
     deleteProject,
     createEntry,
+    createEntryVerified,
     renamePath,
     deletePath,
     duplicateEntry,

@@ -45,6 +45,13 @@ export const editorToolCallSchema = z.discriminatedUnion("tool", [
     projectId: z.string().uuid().optional(),
   }),
   z.object({
+    tool: z.literal("search_files"),
+    projectId: z.string().uuid().optional(),
+    query: z.string().trim().min(1).max(200),
+    caseSensitive: z.boolean().optional(),
+    limit: z.int().min(1).max(50).optional(),
+  }),
+  z.object({
     tool: z.literal("create_file"),
     path: safePathSchema,
     kind: z.enum(["file", "folder"]).default("file"),
@@ -191,6 +198,23 @@ export function parseEditorCommand(prompt: string): EditorToolCall | null {
     return { tool: "list_files" };
   }
 
+  // 3b. Search files
+  const searchMatch = firstLine.match(
+    /^(?:please\s+)?(?:search|find|grep)\s+(?:(?:in|across)\s+(?:the\s+|this\s+)?(?:project\s+)?files\s+for|files\s+for)\s+["'`]?([^"'`\n]+?)["'`]?(?:\s+in\s+(?:the\s+|this\s+)?project)?[.!]*$/i,
+  ) || firstLine.match(
+    /^(?:please\s+)?(?:search|find)\s+["'`]([^"'`\n]+?)["'`]\s+in\s+(?:the\s+|this\s+)?(?:project|files|codebase)[.!]*$/i,
+  );
+  if (searchMatch) {
+    const q = (searchMatch[1] ?? "").trim();
+    if (q) {
+      const parsed = editorToolCallSchema.safeParse({
+        tool: "search_files",
+        query: q,
+      });
+      if (parsed.success) return parsed.data;
+    }
+  }
+
   // 4. Save file / save changes
   const saveMatch = firstLine.match(
     /^(?:please\s+)?save\s+(?:the\s+)?(?:changes|all(?:\s+files)?|current\s+file|file\s+([^\s"'`]+)|([^\s"'`]+\.[a-z0-9]+))[.!]*$/i,
@@ -244,7 +268,7 @@ export function parseEditorCommand(prompt: string): EditorToolCall | null {
 
   // 7. Read / open file
   const readFileMatch = firstLine.match(
-    /^(?:please\s+)?(?:read|open|show|view|cat)\s+(?:the\s+)?(?:file\s+)?["'`]?([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)["'`]?[.!]*$/i,
+    /^(?:please\s+)?(?:read|open|show|view|cat)\s+(?:the\s+)?(?:file\s+)?["'`]?((?:[a-zA-Z0-9_.-]+\/)*(?:\.[a-zA-Z0-9_-]+|[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]+))["'`]?[.!]*$/i,
   );
   if (readFileMatch) {
     const p = (readFileMatch[1] ?? "").replace(/[.,;!?]+$/g, "");

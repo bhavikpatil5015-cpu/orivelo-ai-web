@@ -903,6 +903,15 @@
   border-color: color-mix(in oklab, var(--color-danger) 40%, var(--color-rule));
   background: var(--color-danger-soft);
 }
+.ed-event-card-pending {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 7px 11px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
 .ed-event-card-info {
   display: flex;
   align-items: center;

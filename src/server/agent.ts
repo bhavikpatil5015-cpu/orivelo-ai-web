@@ -16,11 +16,16 @@ import {
 } from "../lib/system-context.ts";
 import { Problem } from "./security.ts";
 import { MAX_PROMPT_CHARS } from "../lib/workspace.ts";
+import {
+  editorToolContinuationSchema,
+  serializeToolResultsContext,
+} from "../lib/editor/tool-loop.ts";
 import { z } from "zod";
 import type { Turn } from "./intelligence.ts";
 
 export const editorContextSchema = z
   .object({
+    codingWorkspace: z.boolean().optional(),
     projectId: z.string().max(100).optional(),
     projectName: z.string().max(120).optional(),
     activeFilePath: z.string().max(240).optional(),
@@ -76,6 +81,7 @@ export const job = z.object({
       editorContext: editorContextSchema,
     })
     .optional(),
+  toolContinuation: editorToolContinuationSchema.optional(),
 });
 export type Job = z.infer<typeof job>;
 
@@ -517,6 +523,9 @@ export async function execute(
     const isPlainTurn = plainAssistant && shared.length === 0;
     const ed = input.clientContext?.editorContext;
     const editorDocs: string[] = [];
+    if (input.toolContinuation) {
+      editorDocs.push(serializeToolResultsContext(input.toolContinuation));
+    }
     if (ed) {
       if (ed.selectedCode?.trim()) {
         editorDocs.push(
@@ -572,6 +581,7 @@ export async function execute(
       },
       editorContext: ed
         ? {
+            codingWorkspace: ed.codingWorkspace,
             projectId: ed.projectId,
             projectName: ed.projectName,
             activeFilePath: ed.activeFilePath,

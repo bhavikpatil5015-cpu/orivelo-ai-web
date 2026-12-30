@@ -2,8 +2,11 @@ import { z } from "zod";
 import { Problem } from "./security.ts";
 import { planSchema } from "../lib/planning.ts";
 
-const unsupportedBase =
-  /\b(?:i|we)(?:['’]ve| have)\s+(?:successfully\s+)?(?:ran|executed|deployed|installed|pushed|committed)\b|\b(?:i|we)\s+(?:successfully\s+)?(?:executed|deployed|installed|pushed|committed)\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+|it\b|changes?\b|code\b|updates?\b|app\b|site\b|website\b|branch\b|repo\b|package\b)|\b(?:i|we)\s+successfully\s+(?:ran|executed|deployed|installed|pushed|committed)\b|\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?(?:tested|edited|created|modified|updated|deleted|changed)\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+)?(?:files?|codebase|repo(?:sitory)?|src\/\S*|server|database|db|migration|production|website|site|app|endpoint|api|route|script|command|build|tests?|branch|commit|pr|pull\s+request|package|dependencies|env)\b|\b(?:i|we)\s+ran\s+(?:the\s+|your\s+|this\s+|all\s+)?(?:tests?|build|script|command|commands|migration|code|server|app|checks?|linter|lint|typecheck|pnpm|npm|node|python|git)\b|(?<!(?:if|once|when|after|until|whether|assuming|ensure)\s+(?:the\s+|your\s+|all\s+)?)\b(?:tests?|build|checks?)\s+(?:have\s+)?(?:all\s+)?passed\b|\b(?:your|the)\s+(?:files?|commands?)\s+(?:(?:has|have) been |were |was )?(?:modified|deployed|executed|updated)\b|मैंने.{0,50}(?:कोड|स्क्रिप्ट|कमांड|बिल्ड|टेस्ट|फाइल|फ़ाइल|सर्वर|डेटाबेस|डिप्लॉय).{0,30}(?:कर दिया|कर दी|चलाया|चला दी|बदला|बदल दी)|maine.{0,50}(?:code|script|command|build|test|file|server|db|deploy).{0,30}(?:kar diya|chalaya|badal)|<\/?(?:think|tool_call)>/iu;
+const unsupportedRuntimeOnly =
+  /\b(?:i|we)(?:['’]ve| have)\s+(?:successfully\s+)?(?:ran|executed|deployed|installed|pushed|committed)\b|\b(?:i|we)\s+(?:successfully\s+)?(?:executed|deployed|installed|pushed|committed)\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+|it\b|changes?\b|code\b|updates?\b|app\b|site\b|website\b|branch\b|repo\b|package\b)|\b(?:i|we)\s+successfully\s+(?:ran|executed|deployed|installed|pushed|committed)\b|\b(?:i|we)\b[^.!?\n]{0,60}\band\s+(?:successfully\s+)?(?:ran|executed|deployed|installed|pushed|committed|tested)\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+|it\b|changes?\b|code\b|updates?\b|app\b|site\b|website\b|branch\b|repo\b|package\b|tests?\b|build\b|script\b|commands?\b)|\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?tested\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+)?(?:files?|codebase|repo(?:sitory)?|src\/\S*|server|database|db|migration|production|website|site|app|endpoint|api|route|script|command|build|tests?|branch|commit|pr|pull\s+request|package|dependencies|env)\b|\b(?:i|we)\s+ran\s+(?:the\s+|your\s+|this\s+|all\s+)?(?:tests?|build|script|command|commands|migration|code|server|app|checks?|linter|lint|typecheck|pnpm|npm|node|python|git)\b|(?<!(?:if|once|when|after|until|whether|assuming|ensure)\s+(?:the\s+|your\s+|all\s+)?)\b(?:tests?|build|checks?)\s+(?:have\s+)?(?:all\s+)?passed\b|\b(?:your|the)\s+commands?\s+(?:(?:has|have) been |were |was )?(?:executed|deployed)\b|मैंने.{0,50}(?:कोड|स्क्रिप्ट|कमांड|बिल्ड|टेस्ट|सर्वर|डेटाबेस|डिप्लॉय).{0,30}(?:चलाया|चला दी|डिप्लॉय)|maine.{0,50}(?:code|script|command|build|test|server|db|deploy).{0,30}(?:chalaya|deploy)|<\/?(?:think|tool_call)>/iu;
+
+const unsupportedFileEdits =
+  /\b(?:i|we)(?:['’]ve| have)?\s+(?:successfully\s+)?(?:edited|created|modified|updated|deleted|changed)\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+)?(?:files?|codebase|repo(?:sitory)?|src\/\S*|server|database|db|migration|production|website|site|app|endpoint|api|route|script|command|build|tests?|branch|commit|pr|pull\s+request|package|dependencies|env)\b|\b(?:your|the)\s+files?\s+(?:(?:has|have) been |were |was )?(?:modified|deployed|executed|updated)\b|मैंने.{0,50}(?:कोड|स्क्रिप्ट|कमांड|बिल्ड|टेस्ट|फाइल|फ़ाइल|सर्वर|डेटाबेस|डिप्लॉय).{0,30}(?:कर दिया|कर दी|चलाया|चला दी|बदला|बदल दी)|maine.{0,50}(?:code|script|command|build|test|file|server|db|deploy).{0,30}(?:kar diya|chalaya|badal)/iu;
 
 const unsupportedBrowser =
   /\b(?:i|we)(?:['’]ve| have)\s+(?:successfully\s+)?browsed\b|\b(?:i|we)\s+(?:successfully\s+)?browsed\s+(?:the\s+|your\s+|this\s+|all\s+|my\s+|it\b|changes?\b|code\b|updates?\b|app\b|site\b|website\b|branch\b|repo\b|package\b)|\b(?:i|we)\s+successfully\s+browsed\b/iu;
@@ -15,7 +18,11 @@ export function verify(
   text: string,
   structured = false,
   plan?: z.infer<typeof planSchema>,
-  options?: { allowSearchMentions?: boolean; allowBrowserMentions?: boolean },
+  options?: {
+    allowSearchMentions?: boolean;
+    allowBrowserMentions?: boolean;
+    allowVerifiedEditorClaims?: boolean;
+  },
 ) {
   const reject = () =>
     new Problem(
@@ -23,7 +30,8 @@ export function verify(
       "Could not validate the generated response. Retry with a narrower request.",
     );
   const forbidden = (s: string) =>
-    unsupportedBase.test(s) ||
+    unsupportedRuntimeOnly.test(s) ||
+    (!options?.allowVerifiedEditorClaims && unsupportedFileEdits.test(s)) ||
     (!options?.allowBrowserMentions && unsupportedBrowser.test(s)) ||
     (!options?.allowSearchMentions && unsupportedWithSearch.test(s));
 

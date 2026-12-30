@@ -548,7 +548,13 @@ export function prepareMultiFileProposal(
           message: `Cannot create "${cleanPath}" because it already exists.`,
         });
       }
-      const proposedContent = change.proposedContent ?? "";
+      const rawCreateAlias = (change as unknown as { content?: unknown }).content;
+      const proposedContent =
+        typeof change.proposedContent === "string"
+          ? change.proposedContent
+          : typeof rawCreateAlias === "string"
+            ? rawCreateAlias
+            : "";
       if (utf8ByteLength(proposedContent) > EDITOR_LIMITS.MAX_FILE_BYTES) {
         conflicts.push({
           path: cleanPath,

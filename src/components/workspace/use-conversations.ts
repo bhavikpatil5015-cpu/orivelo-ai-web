@@ -18,7 +18,19 @@ import {
   type OriveloState,
 } from "@/lib/workspace";
 
-import type { EditorChatContext } from "@/lib/editor/types";
+import {
+  MAX_TOOL_LOOP_STEPS,
+  computeToolCallSignature,
+  describeOverflowEvent,
+  extractEditorToolBlocks,
+  formatToolResultsForContinuation,
+  stripToolBlocksForDisplay,
+} from "@/lib/editor/tool-loop";
+import type { EditorEvent } from "@/lib/editor/events";
+import type {
+  EditorChatContext,
+  EditorToolExecutionResult,
+} from "@/lib/editor/types";
 
 export type ChatProgress = Progress & { promptId?: string; replacingId?: string };
 
@@ -33,9 +45,17 @@ export function useConversations(
   userId: string,
   select: (id: string) => void,
   editorHooks?: {
-    getEditorContext?: (promptText?: string) => EditorChatContext | undefined;
+    getEditorContext?: (promptText?: string, pinnedProjectId?: string | null) => EditorChatContext | undefined;
     onPromptIntent?: (promptText: string) => void;
     executeEditorCommand?: (promptText: string) => Promise<string | null>;
+    executeEditorToolEvent?: (
+      event: EditorEvent,
+      session?: { projectId: string | null },
+    ) => Promise<{
+      ok: boolean;
+      result: EditorToolExecutionResult;
+      cardMarkdown: string;
+    }>;
   },
   codingWorkspace = false,
 ) {
@@ -45,7 +65,7 @@ export function useConversations(
   const buffersRef = useRef<Map<string, AdaptiveStreamBuffer>>(new Map());
   const streamMetaRef = useRef<Map<string, ChatProgress>>(new Map());
   const activeRunRef = useRef<
-    Map<string, { promptId: string; original?: Message }>
+    Map<string, { promptId: string; original?: Message; verifiedCards?: string[] }>
   >(new Map());
   const [busy, setBusy] = useState<Set<string>>(() => new Set());
   const [drafts, setDrafts] = useState(() => new Map<string, Draft>());
@@ -288,12 +308,15 @@ export function useConversations(
           );
         }
 
-        const runId = crypto.randomUUID();
-        const edCtx = editorHooks?.getEditorContext?.(prompt.content);
-        const serializedEditorContext =
+        const buildSerializedEditorContext = (edCtx: EditorChatContext | undefined) =>
           edCtx &&
-          (edCtx.projectId || edCtx.activeFilePath || edCtx.selection || edCtx.fileRefs?.length)
+          (edCtx.codingWorkspace ||
+            edCtx.projectId ||
+            edCtx.activeFilePath ||
+            edCtx.selection ||
+            edCtx.fileRefs?.length)
             ? {
+                ...(edCtx.codingWorkspace ? { codingWorkspace: true } : {}),
                 projectId: edCtx.projectId,
                 projectName: edCtx.projectName,
                 activeFilePath: edCtx.activeFilePath,
@@ -337,7 +360,60 @@ export function useConversations(
                   : {}),
               }
             : undefined;
-        const generated = await generateText(
+
+        const describeEditorToolStage = (
+          ev: EditorEvent,
+          idx: number,
+          total: number,
+        ): string => {
+          const suffix = total > 1 ? ` (${idx + 1}/${total})` : "";
+          switch (ev.type) {
+            case "create_project":
+              return `Creating project ${ev.name}${suffix}…`;
+            case "open_project":
+              return `Opening project ${ev.name ?? ""}${suffix}…`;
+            case "list_files":
+              return `Reviewing project files${suffix}…`;
+            case "search_files":
+              return `Searching project for "${ev.query.slice(0, 32)}"${suffix}…`;
+            case "create_file":
+              return `Creating ${ev.path}${suffix}…`;
+            case "read_file":
+              return `Reading ${ev.path}${suffix}…`;
+            case "edit_file":
+              return `Updating ${ev.path}${suffix}…`;
+            case "rename_file":
+              return `Renaming ${ev.oldPath}${suffix}…`;
+            case "delete_file":
+              return `Preparing deletion of ${ev.path}${suffix}…`;
+            case "save_file":
+              return `Saving ${ev.path ?? "changes"}${suffix}…`;
+            case "open_file":
+              return `Opening ${ev.path}${suffix}…`;
+            case "propose_edits":
+              return `Applying ${ev.changes.length} file change${ev.changes.length === 1 ? "" : "s"}${suffix}…`;
+            default:
+              return `Preparing editor action${suffix}…`;
+          }
+        };
+
+        const runId = crypto.randomUUID();
+        const initialEdCtx = editorHooks?.getEditorContext?.(prompt.content);
+        const toolSession: { projectId: string | null } = {
+          projectId: initialEdCtx?.projectId ?? null,
+        };
+        const serializedEditorContext = buildSerializedEditorContext(initialEdCtx);
+        const runToolLoop = Boolean(codingWorkspace && editorHooks?.executeEditorToolEvent);
+        const reportVisible = (status: Progress) => {
+          if (!runToolLoop || !status.content) {
+            report(status);
+            return;
+          }
+          const clean = stripToolBlocksForDisplay(status.content, { keepResultCards: true });
+          report({ ...status, content: clean });
+        };
+
+        let generated = await generateText(
           userId,
           {
             kind: resolvedMode ?? current?.mode ?? mode,
@@ -353,11 +429,149 @@ export function useConversations(
               : {}),
           },
           signal,
-          report,
+          reportVisible,
           { sessionId: runId },
         );
 
         if (signal.aborted) return;
+
+        // Bounded Agent-to-Code Editor tool execution & continuation loop
+        if (runToolLoop && editorHooks?.executeEditorToolEvent) {
+          const seenSignatures = new Set<string>();
+          const priorToolCalls: string[] = [];
+          const verifiedCards: string[] = [];
+          let lastProse = stripToolBlocksForDisplay(generated, { keepResultCards: false });
+          let sawMalformed = false;
+          let continuationInterruptedNote = "";
+          const overflowNotes: string[] = [];
+
+          for (let step = 1; step <= MAX_TOOL_LOOP_STEPS; step++) {
+            const extracted = extractEditorToolBlocks(generated);
+            if (extracted.hadMalformedBlock || extracted.hadIncompleteFence) {
+              sawMalformed = true;
+            }
+            if (extracted.overflowCount > 0) {
+              const preview = extracted.overflowCalls
+                .slice(0, 6)
+                .map(describeOverflowEvent)
+                .join(", ");
+              overflowNotes.push(
+                `${extracted.overflowCount} additional action(s) deferred to stay within the per-step safety limit (${preview}${extracted.overflowCount > 6 ? ", …" : ""}). Reply **continue** to run them next.`,
+              );
+            }
+            const freshCalls = extracted.calls.filter((ev) => {
+              const sig = computeToolCallSignature(ev);
+              if (seenSignatures.has(sig)) return false;
+              seenSignatures.add(sig);
+              priorToolCalls.push(sig);
+              return true;
+            });
+            if (freshCalls.length === 0) break;
+
+            const stepResults: EditorToolExecutionResult[] = [];
+            let awaitingApproval = false;
+            for (let i = 0; i < freshCalls.length; i++) {
+              if (signal.aborted) return;
+              const ev = freshCalls[i]!;
+              report({
+                stage: describeEditorToolStage(ev, i, freshCalls.length),
+                content: "",
+              });
+              const execOut = await editorHooks.executeEditorToolEvent(ev, toolSession);
+              stepResults.push(execOut.result);
+              if (execOut.cardMarkdown) {
+                verifiedCards.push(execOut.cardMarkdown);
+                const runEntry = activeRunRef.current.get(id);
+                if (runEntry) runEntry.verifiedCards = [...verifiedCards];
+              }
+              if (execOut.result.requiresApproval) {
+                awaitingApproval = true;
+              }
+            }
+
+            if (awaitingApproval || signal.aborted) {
+              if (awaitingApproval) {
+                lastProse = [
+                  lastProse,
+                  "Some changes require your review and approval in the **Diff Review** panel before they are applied.",
+                ]
+                  .filter(Boolean)
+                  .join("\n\n");
+              }
+              break;
+            }
+
+            if (step === MAX_TOOL_LOOP_STEPS) {
+              const completedSummary = stepResults
+                .filter((r) => r.ok)
+                .map((r) => r.path ?? r.projectName ?? r.tool)
+                .slice(0, 8)
+                .join(", ");
+              continuationInterruptedNote = completedSummary
+                ? `Completed step ${step}/${MAX_TOOL_LOOP_STEPS} (${completedSummary}) and reached the per-turn automatic limit. Reply **continue** if additional updates are still needed.`
+                : `Reached the maximum automatic tool steps (${MAX_TOOL_LOOP_STEPS}) for this turn. Reply **continue** if you want me to keep going.`;
+              break;
+            }
+
+            // Refresh editor context pinned to this turn's project session
+            const refreshedEdCtx = buildSerializedEditorContext(
+              editorHooks.getEditorContext?.(prompt.content, toolSession.projectId),
+            );
+            report({ stage: "Reviewing tool results…", content: "" });
+            try {
+              generated = await generateText(
+                userId,
+                {
+                  kind: resolvedMode ?? current?.mode ?? mode,
+                  prompt: prompt.content,
+                  conversation: id,
+                  promptId: prompt.id,
+                  files: fileIds,
+                  structured: false,
+                  automatic: false,
+                  model: selectedModel,
+                  ...(refreshedEdCtx
+                    ? { clientContext: { editorContext: refreshedEdCtx } }
+                    : {}),
+                  toolContinuation: {
+                    step,
+                    toolResults: formatToolResultsForContinuation(stepResults),
+                    priorToolCalls: priorToolCalls.slice(-48),
+                  },
+                },
+                signal,
+                reportVisible,
+                { sessionId: crypto.randomUUID() },
+              );
+              const nextClean = stripToolBlocksForDisplay(generated, {
+                keepResultCards: false,
+              });
+              if (nextClean) lastProse = nextClean;
+            } catch (contErr) {
+              if (signal.aborted) return;
+              const errMsg =
+                contErr instanceof Error
+                  ? contErr.message
+                  : "Follow-up summary was interrupted.";
+              continuationInterruptedNote = `Verified editor actions above were saved, but follow-up continuation stopped: ${errMsg}`;
+              break;
+            }
+          }
+
+          if (signal.aborted) return;
+          const finalParts = [
+            ...(lastProse ? [lastProse] : []),
+            ...verifiedCards,
+            ...overflowNotes.map((n) => `*${n}*`),
+            ...(continuationInterruptedNote ? [`*${continuationInterruptedNote}*`] : []),
+            ...(sawMalformed && verifiedCards.length === 0
+              ? ["*An incomplete or invalid editor action was skipped safely. Please retry or narrow your request.*"]
+              : []),
+          ];
+          generated =
+            finalParts.join("\n\n").trim() ||
+            "No valid editor changes were applied. Please clarify which files you want created or updated.";
+        }
         if (generated.trim()) {
           await waitForDrain(generated);
           if (signal.aborted) return;
@@ -384,9 +598,12 @@ export function useConversations(
               ? (error as { partialContent: string }).partialContent.trim()
               : "";
           const metaPartial = (streamMetaRef.current.get(id)?.content ?? "").trim();
-          const partial = [streamErrPartial, bufferedPartial, metaPartial].sort(
+          const rawPartial = [streamErrPartial, bufferedPartial, metaPartial].sort(
             (a, b) => b.length - a.length,
           )[0] ?? "";
+          const partial = codingWorkspace
+            ? stripToolBlocksForDisplay(rawPartial, { keepResultCards: true })
+            : rawPartial;
           const msg = error instanceof Error ? error.message : "Response failed.";
           flash((original ? "Original response preserved. " : "") + msg);
           if (!original) {
@@ -437,7 +654,7 @@ export function useConversations(
         }
       }
     },
-    [current?.mode, mode, update, flash, pending, userId, selectedModel, editorHooks],
+    [current?.mode, mode, update, flash, pending, userId, selectedModel, editorHooks, codingWorkspace],
   );
 
   const submitting = useRef(false);
@@ -608,11 +825,16 @@ export function useConversations(
         }),
       }).catch(() => {});
     }
-    if (rendered && meta && !meta.original) {
+    const cleanRendered = codingWorkspace
+      ? stripToolBlocksForDisplay(rendered, { keepResultCards: true })
+      : rendered;
+    const savedCards = meta?.verifiedCards?.length ? meta.verifiedCards : [];
+    const stoppedContent = [cleanRendered, ...savedCards].filter(Boolean).join("\n\n").trim();
+    if (stoppedContent && meta && !meta.original) {
       const partialAnswer: Message = {
         id: makeId(),
         role: "assistant",
-        content: rendered,
+        content: stoppedContent,
         createdAt: Date.now(),
         replyTo: meta.promptId,
       };
@@ -620,7 +842,7 @@ export function useConversations(
         immediate: true,
       });
     }
-  }, [current, pending, update, userId]);
+  }, [current, pending, update, userId, codingWorkspace]);
 
   const clearDrafts = useCallback(() => setDrafts(new Map()), []);
 
