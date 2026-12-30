@@ -44,21 +44,20 @@ export class BenchmarkAgent extends DurableObject {
     this.sql.exec("INSERT OR IGNORE INTO fixture_files VALUES (?, ?, 1)",path,initial);
     // Exercise the same scoped editor adapter as the real-schema PGlite test.
     // This local workerd fixture emulates only the two required Supabase calls.
-    const fixture=this;
     const client={
-      from(table){
+      from:(table)=>{
         if(table!=="editor_files")throw Error("unsupported table");
         const filters={};
-        const query={select(){return query},eq(key,value){filters[key]=value;return query},
-          async maybeSingle(){
+        const query={select:()=>query,eq:(key,value)=>{filters[key]=value;return query},
+          maybeSingle:async()=>{
             if(filters.user_id!=="fixture-user" || filters.project_id!=="fixture-project" || filters.kind!=="file")return {data:null,error:"scope"};
-            return {data:fixture.read(filters.path),error:null};
+            return {data:this.read(filters.path),error:null};
           }};
         return query;
       },
-      async rpc(name,args){
+      rpc:async(name,args)=>{
         if(name!=="editor_save_file_once" || args.p_project_id!=="fixture-project" || args.p_run_id!=="fixture-run")return {data:null,error:"scope"};
-        return {data:fixture.edit({path:args.p_path,content:args.p_content,revision:args.p_expected_revision,operationId:args.p_operation_id}),error:null};
+        return {data:this.edit({path:args.p_path,content:args.p_content,revision:args.p_expected_revision,operationId:args.p_operation_id}),error:null};
       }
     };
     registerEditorTools(this.registry,client,{userId:"fixture-user",projectId:"fixture-project",runId:"fixture-run"});
@@ -115,7 +114,7 @@ export class BenchmarkAgent extends DurableObject {
   }
 }
 // No general-purpose route; only synthetic names and operations.
-export default {async fetch(req,env){
+const worker = {async fetch(req,env){
   const {pathname}=new URL(req.url);
   const match=/^\/(a|b|c|d)\/(submit|wait|snapshot|model)$/.exec(pathname);
   if(!match)return new Response("not found",{status:404});
@@ -132,3 +131,4 @@ export default {async fetch(req,env){
   }
   return Response.json(await agent.wait(body.id));
 }};
+export default worker;
