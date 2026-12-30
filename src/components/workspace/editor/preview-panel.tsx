@@ -27,7 +27,7 @@ const message = (error: unknown) => error instanceof Error ? error.message : "Op
 export function PreviewPanel({ projectId, files, activeFilePath, loadingFiles, onLoadFile }: PreviewPanelProps) {
   const htmlFiles = previewFileOptions(projectId, files, "html");
   const jsFiles = previewFileOptions(projectId, files, "js");
-  const [mode, setMode] = useState<"preview" | "run">(() => activeFilePath?.endsWith(".js") && !htmlFiles.length ? "run" : "preview");
+  const [mode, setMode] = useState<"preview" | "run">(() => /\.(?:m?js|m?ts)$/i.test(activeFilePath ?? "") && !htmlFiles.length ? "run" : "preview");
   const [selectedHtml, setSelectedHtml] = useState(activeFilePath ?? "");
   const [selectedJs, setSelectedJs] = useState(activeFilePath ?? "");
   const htmlPath = htmlFiles.find(f => f.path === selectedHtml)?.path ?? htmlFiles.find(f => f.path === "index.html")?.path ?? htmlFiles[0]?.path ?? "";
@@ -119,11 +119,13 @@ export function PreviewPanel({ projectId, files, activeFilePath, loadingFiles, o
       const file = assertPreviewFile(loaded, projectId, jsPath);
       const id = crypto.randomUUID();
       let srcDoc: string;
-      const usesModules = /(?:^|\n)\s*(?:import|export)\s+/m.test(file.content);
+      const usesModules =
+        /\.(?:m?ts|cts)$/i.test(file.path) ||
+        /(?:^|\n)\s*(?:import|export)\s+/m.test(file.content);
       if (usesModules) {
         const projectJsFiles: Array<{ path: string; content: string; kind: "file" }> = [];
         for (const f of files) {
-          if (f.projectId !== projectId || f.kind !== "file" || !/\.(?:m?js|cjs)$/i.test(f.path)) continue;
+          if (f.projectId !== projectId || f.kind !== "file" || !/\.(?:m?js|cjs|m?ts|cts)$/i.test(f.path)) continue;
           const entry = f.loaded === true || f.dirty ? f : await onLoadFile(projectId, f.path);
           if (request.current !== token) return;
           if (entry && (entry.loaded === true || entry.dirty)) {
@@ -178,7 +180,7 @@ export function PreviewPanel({ projectId, files, activeFilePath, loadingFiles, o
             busy ? <button type="button" className="ed-chip-btn" onClick={() => stopRun("Stopped")}><Square size={13} aria-hidden="true" /> Stop</button> :
               <button type="button" className="ed-chip-btn is-accent" disabled={!jsPath || loadingFiles} onClick={() => void runSelected()}><Play size={13} aria-hidden="true" /> Run</button>}
         </div>
-        <p className="ed-preview-note">{mode === "preview" ? "Isolated HTML/CSS preview. Auto-updates from project edits. Scripts, forms and external resources are blocked." : "Isolated local JavaScript (supports multi-file relative ES module imports), without DOM, network, Node or external package imports. Stops after 5 seconds."}</p>
+        <p className="ed-preview-note">{mode === "preview" ? "Isolated HTML/CSS preview. Auto-updates from project edits. Scripts, forms and external resources are blocked." : "Isolated local JavaScript/TypeScript (multi-file relative ES modules), without DOM, network, Node or external package imports. Stops after 5 seconds."}</p>
       </div>
       {mode === "preview" ? <>
         {previewError ? <p className="ed-preview-message" role="alert">{previewError}</p> : !htmlPath ? <p className="ed-preview-message">Create an HTML file to preview your project.</p> :

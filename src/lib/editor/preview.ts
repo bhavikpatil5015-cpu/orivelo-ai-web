@@ -34,7 +34,7 @@ export function resolvePreviewPath(entry: string, href: string): string | null {
 }
 
 export function previewFileOptions(projectId: string, files: ReadonlyArray<EditorFileEntry>, extension: "html" | "js"): EditorFileEntry[] {
-  const pattern = extension === "html" ? /\.html?$/i : /\.js$/i;
+  const pattern = extension === "html" ? /\.html?$/i : /\.(?:m?js|m?ts)$/i;
   return files.filter((f) => f.projectId === projectId && f.kind === "file" && pattern.test(f.path) && validateEditorPath(f.path).ok);
 }
 

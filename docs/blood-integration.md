@@ -40,7 +40,7 @@
 
 ## 3. Safeguards, Telemetry & Instant Rollback
 
-- **Health Endpoint (`/api/health`):** Exposes privacy-safe runtime proof (`checks.bloodRuntime: "wasm" | "fallback" | "disabled"`, `blood: { engine, abiVersion, wasmBytes, calls, fallbacks }`). Zero secrets or user data.
+- **Confidential Telemetry (`/api/admin`):** Detailed runtime & execution engine telemetry (`engine`, `abiVersion`, `enabled`, `circuitOpen`, `calls`, `fallbacks`, `execution`) is strictly gated behind authorized administrator `GET /api/admin`. Public unauthenticated `/api/health` exposes zero internal Blood architecture or runtime identifiers.
 - **Static Cloudflare Workers Binding:** `cloudflare/worker.mjs` statically imports `../src/lib/blood/orivelo-core.wasm` (zero runtime WASM codegen).
 - **Instant Kill-Switch Rollback:** Set `ORIVELO_BLOOD_WASM=0` in Cloudflare Workers env vars to immediately switch all 14 functions back to bit-identical TypeScript fallbacks with zero redeploy or data migration.
 - **Circuit Breaker & Bounds:** Enforces 0 host imports, ABI `10002` match, startup self-tests, `2 MiB` input cap, `512`-node graph cap, linear-memory bounds assertions, and guaranteed `blood_free` cleanup.

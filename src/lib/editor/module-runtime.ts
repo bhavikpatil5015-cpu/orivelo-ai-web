@@ -16,6 +16,7 @@
 import { bloodHasDependencyCycle } from "../blood/runtime.ts";
 import { utf8ByteLength, validateEditorPath } from "./paths.ts";
 import { buildRunnerDocument } from "./preview.ts";
+import { transpileTypeScript } from "./ts-transpiler.ts";
 import type { EditorFileEntry } from "./types.ts";
 
 export const MODULE_RUNTIME_LIMITS = {
@@ -28,6 +29,7 @@ export interface ModuleBundleResult {
   ok: true;
   entryPath: string;
   modules: string[];
+  transpiledModules: string[];
   hasCycle: boolean;
   cycleEngine: "blood-wasm" | "typescript-fallback";
   totalBytes: number;
@@ -42,7 +44,8 @@ export interface ModuleBundleError {
     | "missing_module"
     | "blocked_specifier"
     | "limit_exceeded"
-    | "circular_dependency";
+    | "circular_dependency"
+    | "transpile_error";
   message: string;
   path?: string;
   specifier?: string;
@@ -165,9 +168,14 @@ export function resolveJsModulePath(
 
   const candidates = [
     check.path,
+    `${check.path}.ts`,
+    `${check.path}.mts`,
+    `${check.path}.cts`,
     `${check.path}.js`,
     `${check.path}.mjs`,
     `${check.path}.cjs`,
+    `${check.path}/index.ts`,
+    `${check.path}/index.mts`,
     `${check.path}/index.js`,
     `${check.path}/index.mjs`,
   ];
@@ -376,8 +384,8 @@ export function bundleMultiFileModules(
   options?: { maxModules?: number; maxTotalBytes?: number; rejectCycles?: boolean },
 ): ModuleBundleResult | ModuleBundleError {
   const entryCheck = validateEditorPath(entryPath);
-  if (!entryCheck.ok || !/\.(?:m?js|cjs)$/i.test(entryCheck.path)) {
-    return { ok: false, code: "invalid_entry", message: `Invalid JS module entry "${entryPath}".` };
+  if (!entryCheck.ok || !/\.(?:m?js|cjs|m?ts|cts)$/i.test(entryCheck.path)) {
+    return { ok: false, code: "invalid_entry", message: `Invalid JS/TS module entry "${entryPath}".` };
   }
 
   const maxModules = options?.maxModules ?? MODULE_RUNTIME_LIMITS.maxModules;
@@ -400,6 +408,7 @@ export function bundleMultiFileModules(
 
   const visited = new Set<string>();
   const compiled = new Map<string, { code: string; deps: string[] }>();
+  const transpiledModules: string[] = [];
   const queue: string[] = [entryCheck.path];
   let totalBytes = 0;
 
@@ -414,8 +423,8 @@ export function bundleMultiFileModules(
         path: current,
       };
     }
-    const content = fileMap.get(current) ?? "";
-    const byteSize = utf8ByteLength(content);
+    const rawContent = fileMap.get(current) ?? "";
+    const byteSize = utf8ByteLength(rawContent);
     if (byteSize > MODULE_RUNTIME_LIMITS.maxFileBytes) {
       return {
         ok: false,
@@ -434,7 +443,21 @@ export function bundleMultiFileModules(
       };
     }
     visited.add(current);
-    const res = rewriteModuleToCjs(content, current, fileMap);
+    let sourceToRewrite = rawContent;
+    if (/\.(?:m?ts|cts)$/i.test(current)) {
+      const tr = transpileTypeScript(rawContent, current);
+      if (!tr.ok) {
+        return {
+          ok: false,
+          code: "transpile_error",
+          message: tr.diagnostics.map((d) => `[line ${d.line}] ${d.message}`).join("; "),
+          path: current,
+        };
+      }
+      sourceToRewrite = tr.code;
+      transpiledModules.push(current);
+    }
+    const res = rewriteModuleToCjs(sourceToRewrite, current, fileMap);
     if ("ok" in res) return res;
     compiled.set(current, res);
     for (const d of res.deps) {
@@ -497,6 +520,7 @@ export function bundleMultiFileModules(
     ok: true,
     entryPath: entryCheck.path,
     modules: moduleList,
+    transpiledModules,
     hasCycle: cycleRes.hasCycle,
     cycleEngine: cycleRes.engine,
     totalBytes,
@@ -513,7 +537,7 @@ export function buildMultiFileRunnerDocument(
   runId: string,
   entryPath: string,
   files: ReadonlyArray<Pick<EditorFileEntry, "path" | "content" | "kind"> | { path: string; content: string }>,
-): { ok: true; srcDoc: string; modules: string[]; hasCycle: boolean; warnings: string[] } | { ok: false; error: string } {
+): { ok: true; srcDoc: string; modules: string[]; transpiledModules: string[]; hasCycle: boolean; warnings: string[] } | { ok: false; error: string } {
   const bundled = bundleMultiFileModules(entryPath, files);
   if (!bundled.ok) {
     return { ok: false, error: bundled.message };
@@ -522,6 +546,7 @@ export function buildMultiFileRunnerDocument(
     ok: true,
     srcDoc: buildRunnerDocument(runId, bundled.bundleSource),
     modules: bundled.modules,
+    transpiledModules: bundled.transpiledModules,
     hasCycle: bundled.hasCycle,
     warnings: bundled.warnings,
   };

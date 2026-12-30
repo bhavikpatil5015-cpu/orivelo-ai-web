@@ -14,6 +14,9 @@ import {
   parseEditorCommand,
   type EditorToolCall,
 } from "@/lib/editor/agent-tools";
+import { createBrowserIsolatedExecutor } from "@/lib/editor/browser-test-runner";
+import { executeProjectEntry } from "@/lib/editor/execution-adapter";
+import { buildRegressionPlan, runRegressionPlan } from "@/lib/editor/regression-runner";
 import type { EditorEvent } from "@/lib/editor/events";
 import type {
   EditorChatContext,
@@ -571,6 +574,103 @@ export function Workspace({
                   )}`,
           };
         }
+        case "run_file": {
+          if (!layout.activeProjectId) {
+            return { ok: false, markdown: "No project is currently open." };
+          }
+          const projectId = layout.activeProjectId;
+          const projectFiles = editor.files.filter(
+            (f) => f.projectId === projectId && f.kind === "file",
+          );
+          const loadedFiles: EditorFileEntry[] = [];
+          for (const f of projectFiles.slice(0, 64)) {
+            const loaded = f.loaded === true || f.dirty ? f : await editor.ensureFileLoaded(projectId, f.path);
+            if (loaded) loadedFiles.push(loaded);
+          }
+          const res = await executeProjectEntry({
+            projectId,
+            entryPath: call.path,
+            files: loadedFiles,
+            executeJs: createBrowserIsolatedExecutor(),
+          });
+          const modeLabel =
+            res.executionMode === "executed"
+              ? `Executed (${res.runtime}, ${res.durationMs} ms, exit ${res.exitCode})`
+              : res.executionMode === "static-preflight-only"
+                ? "Static preflight only (compiler NOT executed)"
+                : "Unsupported runtime (no code executed)";
+          const parts = [`**${modeLabel}** for \`${call.path}\``];
+          if (res.stdout.length > 0) {
+            parts.push(`\n\nStdout:\n\`\`\`text\n${res.stdout.join("\n")}\n\`\`\``);
+          }
+          if (res.stderr.length > 0) {
+            parts.push(`\n\nStderr:\n\`\`\`text\n${res.stderr.join("\n")}\n\`\`\``);
+          }
+          if (res.warnings.length > 0) {
+            parts.push(`\n\nNotes:\n${res.warnings.map((w) => `- ${w}`).join("\n")}`);
+          }
+          parts.push(
+            `\n\n${formatEditorEventBlock({
+              type: "run_file",
+              projectId,
+              path: call.path,
+              status: res.ok && res.executionMode === "executed" ? "verified" : res.ok ? "suggested" : "failed",
+              summary: modeLabel,
+            })}`,
+          );
+          return { ok: res.ok, markdown: parts.join("") };
+        }
+        case "run_tests": {
+          if (!layout.activeProjectId) {
+            return { ok: false, markdown: "No project is currently open." };
+          }
+          const projectId = layout.activeProjectId;
+          const projectFiles = editor.files.filter(
+            (f) => f.projectId === projectId && f.kind === "file",
+          );
+          const loadedFiles: EditorFileEntry[] = [];
+          for (const f of projectFiles.slice(0, 64)) {
+            const loaded = f.loaded === true || f.dirty ? f : await editor.ensureFileLoaded(projectId, f.path);
+            if (loaded) loadedFiles.push(loaded);
+          }
+          const plan = buildRegressionPlan(
+            projectId,
+            loadedFiles.map((f) => f.path),
+            loadedFiles,
+          );
+          if (plan.jsTestPaths.length === 0 && plan.bloodTestPaths.length === 0) {
+            return {
+              ok: false,
+              markdown: "No test files (`*.test.js`, `*.test.ts`, `*.spec.js`, `*.spec.ts`, or `*.blood` with `test` blocks) were found in this project.",
+            };
+          }
+          const report = await runRegressionPlan(plan, loadedFiles, {
+            executeJs: createBrowserIsolatedExecutor(),
+            timeoutMs: 4_000,
+          });
+          const jsRes = report.results.filter((r) => r.kind === "js");
+          const bloodRes = report.results.filter((r) => r.kind === "blood-static");
+          const summaryLines = [
+            `Executed JS/TS tests: **${jsRes.filter((r) => r.passed).length} passed, ${jsRes.filter((r) => !r.passed).length} failed**.`,
+          ];
+          if (bloodRes.length > 0) {
+            summaryLines.push(
+              `Static Blood checks (compiler NOT executed): **${bloodRes.filter((r) => r.passed).length} clean, ${bloodRes.filter((r) => !r.passed).length} issue(s)**.`,
+            );
+          }
+          const details = report.results
+            .filter((r) => !r.passed)
+            .map((r) => `- \`${r.path}\` (${r.kind}): ${r.error ?? "failed"}`);
+          return {
+            ok: report.ok,
+            markdown: `${summaryLines.join("\n")}${details.length > 0 ? `\n\n${details.join("\n")}` : ""}\n\n${formatEditorEventBlock({
+              type: "run_tests",
+              projectId,
+              status: report.ok && jsRes.length > 0 ? "verified" : report.ok ? "suggested" : "failed",
+              summary: `${report.totalPassed} passed, ${report.totalFailed} failed`,
+            })}`,
+          };
+        }
       }
     },
     [editor, layout.activeProjectId, dispatchLayout, isMobileEditor],
@@ -866,6 +966,17 @@ export function Workspace({
           tool: "delete_file",
           path: event.path,
         });
+        return;
+      }
+      if (event.type === "run_file") {
+        void runEditorTool({
+          tool: "run_file",
+          path: event.path,
+        });
+        return;
+      }
+      if (event.type === "run_tests") {
+        void runEditorTool({ tool: "run_tests" });
         return;
       }
       if (event.type === "propose_edits") {

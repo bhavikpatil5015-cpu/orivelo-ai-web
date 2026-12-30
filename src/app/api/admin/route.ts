@@ -1,3 +1,4 @@
+import { defaultExecutionEngine } from "@/lib/blood/execution-engine";
 import { getBloodRuntimeStatus } from "@/lib/blood/runtime";
 import { identity } from "@/server/auth";
 import { logDiagnosticEvent } from "@/server/diagnostics";
@@ -31,6 +32,7 @@ export const GET = route(async (req) => {
   const workersAiReady = await isWorkersAiAvailable();
   const ai = workersAiReady ? "Workers AI (AI) bound · connectivity unverified" : "Not configured";
   const runtime = getBloodRuntimeStatus();
+  const execution = defaultExecutionEngine.getTelemetry();
   return {
     ...stats,
     registered: users.data.total,
@@ -45,6 +47,7 @@ export const GET = route(async (req) => {
       fallbacks: runtime.fallbacks,
       fallbackReason: runtime.fallbackReason,
     },
+    execution,
   };
 });
 export const PUT = route(async (req) => {

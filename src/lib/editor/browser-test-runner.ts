@@ -35,9 +35,11 @@ export function createBrowserIsolatedExecutor(): IsolatedScriptExecutor {
       iframe.setAttribute("aria-hidden", "true");
       iframe.style.display = "none";
       const logs: string[] = [];
+      const stdout: string[] = [];
+      const stderr: string[] = [];
       let settled = false;
 
-      const finish = (result: { ok: boolean; error?: string; logs: string[] }) => {
+      const finish = (result: { ok: boolean; error?: string; logs: string[]; stdout: string[]; stderr: string[] }) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -51,16 +53,21 @@ export function createBrowserIsolatedExecutor(): IsolatedScriptExecutor {
         const msg = readRunnerMessage(event.data, runId);
         if (!msg) return;
         if (msg.kind === "done") {
-          finish({ ok: true, logs });
+          finish({ ok: true, logs, stdout, stderr });
         } else if (msg.kind === "failed") {
-          finish({ ok: false, error: msg.text, logs });
+          stderr.push(msg.text);
+          finish({ ok: false, error: msg.text, logs, stdout, stderr });
         } else if (logs.length < 100) {
           logs.push(msg.text);
+          if (msg.kind === "log") stdout.push(msg.text);
+          else stderr.push(msg.text);
         }
       };
 
       const timer = setTimeout(() => {
-        finish({ ok: false, error: `Test timed out after ${timeoutMs}ms.`, logs });
+        const msg = `Test timed out after ${timeoutMs}ms.`;
+        stderr.push(msg);
+        finish({ ok: false, error: msg, logs, stdout, stderr });
       }, Math.max(500, Math.min(timeoutMs, 7_000)));
 
       window.addEventListener("message", onMessage);

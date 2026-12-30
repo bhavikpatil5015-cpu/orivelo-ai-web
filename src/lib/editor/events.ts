@@ -146,6 +146,21 @@ const navigatePanelEventSchema = z.object({
   status: z.enum(["suggested", "verified", "failed"]).optional(),
 });
 
+const runFileEventSchema = z.object({
+  type: z.literal("run_file"),
+  projectId: z.string().uuid().optional(),
+  path: safePathSchema,
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
+const runTestsEventSchema = z.object({
+  type: z.literal("run_tests"),
+  projectId: z.string().uuid().optional(),
+  summary: z.string().max(240).optional(),
+  status: z.enum(["suggested", "verified", "failed"]).optional(),
+});
+
 export const editorEventSchema = z.discriminatedUnion("type", [
   openFileEventSchema,
   createProjectEventSchema,
@@ -159,6 +174,8 @@ export const editorEventSchema = z.discriminatedUnion("type", [
   deleteFileEventSchema,
   proposeEditsEventSchema,
   navigatePanelEventSchema,
+  runFileEventSchema,
+  runTestsEventSchema,
 ]);
 
 export type EditorEvent = z.infer<typeof editorEventSchema>;
