@@ -7,20 +7,24 @@
  */
 
 import type { EditorCheckpoint, EditorFileEntry, EditorProject } from "./types.ts";
+import type { AgentRunCheckpoint } from "./agent-controller.ts";
 
 const DB_NAME = "orivelo-editor-v1";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_PROJECTS = "projects";
 const STORE_FILES = "files";
 const STORE_CHECKPOINTS = "checkpoints";
+const STORE_AGENT_RUNS = "agent_runs";
 
 type StoredProject = EditorProject & { _key: string };
 type StoredFile = EditorFileEntry & { _key: string; userId: string };
 type StoredCheckpoint = EditorCheckpoint & { _key: string };
+type StoredAgentRun = AgentRunCheckpoint & { _key: string; conversationId: string };
 
 const memoryProjects = new Map<string, StoredProject>();
 const memoryFiles = new Map<string, StoredFile>();
 const memoryCheckpoints = new Map<string, StoredCheckpoint>();
+const memoryAgentRuns = new Map<string, StoredAgentRun>();
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -43,6 +47,10 @@ function openDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_CHECKPOINTS)) {
           const cs = db.createObjectStore(STORE_CHECKPOINTS, { keyPath: "_key" });
           cs.createIndex("by_user_project", ["userId", "projectId"], { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_AGENT_RUNS)) {
+          const rs = db.createObjectStore(STORE_AGENT_RUNS, { keyPath: "_key" });
+          rs.createIndex("by_user_conversation", ["userId", "conversationId"], { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -367,6 +375,91 @@ export async function idbDeleteCheckpoint(
     try {
       const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
       tx.objectStore(STORE_CHECKPOINTS).delete(ck);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function agentRunKey(userId: string, conversationId: string): string {
+  return `${userId}::${conversationId}`;
+}
+
+export async function idbPutAgentRunCheckpoint(
+  conversationId: string,
+  checkpoint: AgentRunCheckpoint,
+): Promise<void> {
+  const record: StoredAgentRun = {
+    ...checkpoint,
+    conversationId,
+    _key: agentRunKey(checkpoint.userId, conversationId),
+  };
+  const db = await openDb();
+  if (!db) {
+    memoryAgentRuns.set(record._key, record);
+    return;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AGENT_RUNS, "readwrite");
+      tx.objectStore(STORE_AGENT_RUNS).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function idbGetAgentRunCheckpoint(
+  userId: string,
+  conversationId: string,
+): Promise<AgentRunCheckpoint | null> {
+  const rk = agentRunKey(userId, conversationId);
+  const db = await openDb();
+  if (!db) {
+    const found = memoryAgentRuns.get(rk);
+    if (!found) return null;
+    const copy: Partial<StoredAgentRun> = { ...found };
+    delete copy._key;
+    delete copy.conversationId;
+    return copy as AgentRunCheckpoint;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AGENT_RUNS, "readonly");
+      const req = tx.objectStore(STORE_AGENT_RUNS).get(rk);
+      req.onsuccess = () => {
+        const found = req.result as StoredAgentRun | undefined;
+        if (!found) return resolve(null);
+        const copy: Partial<StoredAgentRun> = { ...found };
+        delete copy._key;
+        delete copy.conversationId;
+        resolve(copy as AgentRunCheckpoint);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function idbDeleteAgentRunCheckpoint(
+  userId: string,
+  conversationId: string,
+): Promise<void> {
+  const rk = agentRunKey(userId, conversationId);
+  const db = await openDb();
+  if (!db) {
+    memoryAgentRuns.delete(rk);
+    return;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AGENT_RUNS, "readwrite");
+      tx.objectStore(STORE_AGENT_RUNS).delete(rk);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {

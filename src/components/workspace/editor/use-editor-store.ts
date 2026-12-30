@@ -84,6 +84,9 @@ export function useEditorStore(
   const draftTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const dirtyCacheRef = useRef<Map<string, EditorFileEntry>>(new Map());
   const syncingLocalIdsRef = useRef<Set<string>>(new Set());
+  const inflightCreatesRef = useRef<
+    Map<string, Promise<{ project: EditorProject; initialFile: string | null } | null>>
+  >(new Map());
   const codeGraphRef = useRef<ProjectCodeGraph>(new ProjectCodeGraph());
   const filesRef = useRef<EditorFileEntry[]>([]);
   const projectsRef = useRef<EditorProject[]>([]);
@@ -632,17 +635,33 @@ export function useEditorStore(
       name: string,
       template: ProjectTemplateId = "typescript",
       description = "",
+      idempotencyKey?: string,
     ): Promise<{ project: EditorProject; initialFile: string | null } | null> => {
       const cleanName = name.trim();
       if (!cleanName) return null;
 
+      // Deduplicate concurrent identical create_project calls (double-click / retry race).
+      const dedupKey = idempotencyKey?.trim() || `${userId}::${cleanName.toLowerCase()}::${template}`;
+      const existingInflight = inflightCreatesRef.current.get(dedupKey);
+      if (existingInflight) return existingInflight;
+
+      const task = (async (): Promise<{ project: EditorProject; initialFile: string | null } | null> => {
       // Try cloud first
       if (cloudAvailableRef.current !== false) {
         try {
+          const reqHeaders: Record<string, string> = { ...headers };
+          if (idempotencyKey?.trim()) {
+            reqHeaders["Idempotency-Key"] = idempotencyKey.trim().slice(0, 128);
+          }
           const res = await fetch("/api/editor/projects", {
             method: "POST",
-            headers,
-            body: JSON.stringify({ name: cleanName, template, description }),
+            headers: reqHeaders,
+            body: JSON.stringify({
+              name: cleanName,
+              template,
+              description,
+              ...(idempotencyKey?.trim() ? { idempotencyKey: idempotencyKey.trim().slice(0, 128) } : {}),
+            }),
           });
           if (res.ok) {
             const data = (await res.json()) as {
@@ -651,9 +670,15 @@ export function useEditorStore(
             };
             cloudAvailableRef.current = true;
             setSyncMode("cloud");
-            projectsRef.current = [data.project, ...projectsRef.current];
+            projectsRef.current = [
+              data.project,
+              ...projectsRef.current.filter((p) => p.id !== data.project.id),
+            ];
             filesRef.current = data.files ?? [];
-            setProjects((prev) => [data.project, ...prev]);
+            setProjects((prev) => [
+              data.project,
+              ...prev.filter((p) => p.id !== data.project.id),
+            ]);
             setFiles(data.files ?? []);
             await idbPutProject(data.project);
             await idbPutFiles(userId, data.files ?? []);
@@ -717,6 +742,14 @@ export function useEditorStore(
         project,
         initialFile: entries[1]?.path ?? entries[0]?.path ?? null,
       };
+      })();
+
+      inflightCreatesRef.current.set(dedupKey, task);
+      try {
+        return await task;
+      } finally {
+        inflightCreatesRef.current.delete(dedupKey);
+      }
     },
     [headers, userId, onFlash],
   );
@@ -1550,6 +1583,9 @@ export function useEditorStore(
       renamedPaths: Array<{ oldPath: string; newPath: string }>;
       deletedPaths: string[];
       cancelled?: boolean;
+      testsExecuted?: boolean;
+      testsPassed?: number;
+      testsFailed?: number;
       error?: string;
     }> => {
       if (proposal.projectId !== projectId) {
@@ -1604,7 +1640,7 @@ export function useEditorStore(
         try {
           const res = await fetch("/api/editor/tasks", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify(payload),
           });
           if (!res.ok) return null;
@@ -1786,6 +1822,9 @@ export function useEditorStore(
         // Execute affected JS regression tests in the isolated browser sandbox and
         // clearly separate executed JS test results from static-only Blood validation.
         let verificationNote = "";
+        let testsExecuted = false;
+        let testsPassed = 0;
+        let testsFailed = 0;
         const changedPaths = [...appliedPaths, ...renamedPaths.map((r) => r.newPath), ...deletedPaths];
         try {
           const projectFiles = filesRef.current
@@ -1801,6 +1840,9 @@ export function useEditorStore(
             const jsResults = report.results.filter((r) => r.kind === "js");
             const jsPass = jsResults.filter((r) => r.passed).length;
             const jsFail = jsResults.length - jsPass;
+            testsExecuted = jsResults.length > 0;
+            testsPassed = jsPass;
+            testsFailed = jsFail;
             verificationNote = ` Executed JS tests: ${jsPass} passed, ${jsFail} failed.`;
             if (bloodStaticErrs > 0) {
               verificationNote += ` Static Blood checks (no compiler): ${bloodStaticErrs} issue(s).`;
@@ -1808,7 +1850,7 @@ export function useEditorStore(
           } else {
             const vRes = await fetch("/api/editor/verify", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers,
               body: JSON.stringify({
                 action: "regression_plan",
                 projectId,
@@ -1840,6 +1882,9 @@ export function useEditorStore(
           appliedPaths,
           renamedPaths,
           deletedPaths,
+          testsExecuted,
+          testsPassed,
+          testsFailed,
         };
       } catch (err) {
         const isCancelled = err instanceof Error && err.message === "CANCELLED";
@@ -1925,6 +1970,7 @@ export function useEditorStore(
     [
       createEntryVerified,
       deletePath,
+      headers,
       onFlash,
       persistFileNow,
       renamePath,
@@ -1966,24 +2012,37 @@ export function useEditorStore(
       try {
         const res = await fetch("/api/editor/tasks", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ action: "recover", projectId, limit: 10 }),
         });
         if (!res.ok) return { available: false, claimed: [] };
         const data = (await res.json()) as {
           available?: boolean;
-          claimed?: Array<{ id: string; recoveryAction: string; status: string }>;
+          claimed?: Array<{
+            id: string;
+            recoveryAction: string;
+            status: string;
+            fencingToken?: number;
+            lastError?: string | null;
+          }>;
         };
-        const count = data.claimed?.length ?? 0;
-        if (count > 0) {
-          onFlash?.(`Recovered ${count} interrupted task(s) from durable journal.`);
+        const claimed = data.claimed ?? [];
+        const actionable = claimed.filter(
+          (t) =>
+            t.recoveryAction === "resume_from_checkpoint" ||
+            t.recoveryAction === "rollback_partial",
+        );
+        if (actionable.length > 0) {
+          onFlash?.(
+            `Found ${actionable.length} interrupted edit task(s). Open Checkpoints to review or restore.`,
+          );
         }
-        return { available: Boolean(data.available), claimed: data.claimed ?? [] };
+        return { available: Boolean(data.available), claimed };
       } catch {
         return { available: false, claimed: [] };
       }
     },
-    [onFlash],
+    [headers, onFlash],
   );
 
   const getProjectFilesSnapshot = useCallback(

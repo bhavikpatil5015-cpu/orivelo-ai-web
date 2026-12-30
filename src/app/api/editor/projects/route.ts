@@ -24,6 +24,34 @@ export const GET = route(async (req) => {
   };
 });
 
+// Bounded per-isolate idempotency cache to prevent duplicate project rows on retries.
+const projectIdempotencyCache = new Map<string, { projectId: string; expiresAt: number }>();
+const IDEMPOTENCY_TTL_MS = 10 * 60_000;
+
+function lookupCachedProjectId(cacheKey: string): string | null {
+  const now = Date.now();
+  const entry = projectIdempotencyCache.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    projectIdempotencyCache.delete(cacheKey);
+    return null;
+  }
+  return entry.projectId;
+}
+
+function storeCachedProjectId(cacheKey: string, projectId: string) {
+  const now = Date.now();
+  if (projectIdempotencyCache.size > 500) {
+    for (const [k, v] of projectIdempotencyCache.entries()) {
+      if (v.expiresAt <= now) projectIdempotencyCache.delete(k);
+    }
+  }
+  projectIdempotencyCache.set(cacheKey, {
+    projectId,
+    expiresAt: now + IDEMPOTENCY_TTL_MS,
+  });
+}
+
 export const POST = route(async (req) => {
   const { client, id } = await identity(req);
   const rl = await checkDistributedRateLimit("editor-project-create", id, 20, 60);
@@ -34,6 +62,49 @@ export const POST = route(async (req) => {
     });
   }
   const input = await body(req, createProjectSchema, 16 * 1024);
+  const idempotencyKey = (
+    req.headers.get("idempotency-key")?.trim() ||
+    input.idempotencyKey?.trim() ||
+    ""
+  ).slice(0, 128);
+  const cacheKey = idempotencyKey ? `${id}::${idempotencyKey}` : "";
+
+  if (cacheKey) {
+    const existingId = lookupCachedProjectId(cacheKey);
+    if (existingId) {
+      const { data: existingProj } = await client
+        .from("editor_projects")
+        .select("id,user_id,name,description,default_branch,revision,created_at,updated_at")
+        .eq("user_id", id)
+        .eq("id", existingId)
+        .maybeSingle();
+      if (existingProj) {
+        const { data: existingFiles } = await client
+          .from("editor_files")
+          .select("id,project_id,path,kind,language,content,byte_size,content_hash,revision,updated_at")
+          .eq("user_id", id)
+          .eq("project_id", existingId)
+          .order("path", { ascending: true });
+        return {
+          project: serializeProject(existingProj as Record<string, unknown>),
+          files: (existingFiles ?? []).map((f) => ({
+            id: String(f.id),
+            projectId: String(f.project_id),
+            path: String(f.path),
+            kind: f.kind === "folder" ? "folder" : "file",
+            language: String(f.language ?? "plaintext"),
+            content: String(f.content ?? ""),
+            byteSize: Number(f.byte_size ?? 0),
+            contentHash: String(f.content_hash ?? ""),
+            revision: Number(f.revision ?? 1),
+            updatedAt: String(f.updated_at),
+            loaded: true,
+          })),
+          deduplicated: true,
+        };
+      }
+    }
+  }
 
   const countRes = await client
     .from("editor_projects")
@@ -58,6 +129,7 @@ export const POST = route(async (req) => {
   if (error) mapEditorDbError(error);
 
   const project = serializeProject(data as Record<string, unknown>);
+  if (cacheKey) storeCachedProjectId(cacheKey, project.id);
   const starterFiles = buildTemplateFiles(input.template ?? "typescript", input.name);
   const createdFiles = [];
   for (const file of starterFiles) {

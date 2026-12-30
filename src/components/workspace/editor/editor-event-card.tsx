@@ -92,9 +92,17 @@ export const EditorEventCard = memo(function EditorEventCard({
       case "open_file":
         return `Open ${event.path}${event.line ? `:${event.line}` : ""}`;
       case "run_file":
-        return isVerified ? `Executed ${event.path}` : `Run ${event.path}`;
+        return isVerified
+          ? `Executed ${event.path}`
+          : isFailed
+            ? `Execution failed: ${event.path}`
+            : `Static check / run: ${event.path}`;
       case "run_tests":
-        return isVerified ? "Tests passed" : "Run project tests";
+        return isVerified
+          ? "Tests executed & passed"
+          : isFailed
+            ? "Tests failed"
+            : "Static check only (not executed)";
       case "navigate_panel":
         return `Switch to ${event.panel} view`;
     }

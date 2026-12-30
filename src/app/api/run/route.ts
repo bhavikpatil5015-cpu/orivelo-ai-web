@@ -53,7 +53,10 @@ import {
   recordUsageRecord,
 } from "@/server/workers-ai";
 import { type VerifiedToolStatus } from "@/lib/system-context";
-import { verifyClaimedEditorMutations } from "@/server/editor";
+import {
+  verifyClaimedEditorMutations,
+  verifyClaimedTestRuns,
+} from "@/server/editor";
 
 export const POST = route(async (req) => {
   const { id, client } = await identity(req);
@@ -559,19 +562,23 @@ export const POST = route(async (req) => {
                 id,
                 input.toolContinuation,
               );
+              const allowVerifiedTestClaims = verifyClaimedTestRuns(
+                input.toolContinuation,
+              );
               let validated: string;
               try {
                 validated = verify(
                   answer.text,
                   input.structured && last,
                   last ? proposal : undefined,
-                  verifiedResearch || allowVerifiedEditorClaims
+                  verifiedResearch || allowVerifiedEditorClaims || allowVerifiedTestClaims
                     ? {
                         allowSearchMentions: Boolean(verifiedResearch),
                         allowBrowserMentions: Boolean(
                           verifiedResearch && pipeline.useAutonomousBrowserFlow,
                         ),
                         allowVerifiedEditorClaims,
+                        allowVerifiedTestClaims,
                       }
                     : undefined,
                 );

@@ -222,7 +222,11 @@ export function Workspace({
   const runEditorTool = useCallback(
     async (
       call: EditorToolCall,
-      session?: { projectId: string | null },
+      session?: {
+        projectId: string | null;
+        createdProjectId?: string | null;
+        idempotencyKey?: string;
+      },
     ): Promise<{
       ok: boolean;
       markdown: string;
@@ -251,11 +255,23 @@ export function Workspace({
 
       switch (call.tool) {
         case "create_project": {
+          if (session?.createdProjectId) {
+            const msg = `A project was already created in this turn (${session.createdProjectId}). Reusing existing project instead of creating a duplicate.`;
+            return {
+              ok: false,
+              result: makeResult(false, msg, {
+                projectId: session.createdProjectId,
+                error: "duplicate_project_blocked",
+              }),
+              markdown: msg,
+            };
+          }
           const tpl = call.template ?? "typescript";
           const created = await editor.createProject(
             call.name,
             tpl,
             call.description ?? "",
+            session?.idempotencyKey,
           );
           if (!created?.project?.id) {
             const summary = "Project creation could not be verified.";
@@ -274,7 +290,10 @@ export function Workspace({
             };
           }
           liveProjectIdRef.current = created.project.id;
-          if (session) session.projectId = created.project.id;
+          if (session) {
+            session.projectId = created.project.id;
+            session.createdProjectId = created.project.id;
+          }
           setAttachedFileRefs([]);
           setAttachedSelection(null);
           setProjectHubOpen(false);
@@ -448,9 +467,11 @@ export function Workspace({
           };
         }
         case "create_file": {
-          const pid = resolvePid();
+          const pid = resolvePid(call.projectId);
           if (!pid) {
-            const msg = "No project is currently open. Create or open a project before creating files.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open. Create or open a project before creating files.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           if (isSensitiveFilePath(call.path)) {
@@ -527,9 +548,11 @@ export function Workspace({
           };
         }
         case "read_file": {
-          const pid = resolvePid();
+          const pid = resolvePid(call.projectId);
           if (!pid) {
-            const msg = "No project is currently open. Create or open a project first.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open. Create or open a project first.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           if (isSensitiveFilePath(call.path)) {
@@ -571,9 +594,11 @@ export function Workspace({
           };
         }
         case "edit_file": {
-          const pid = resolvePid();
+          const pid = resolvePid(call.projectId);
           if (!pid) {
-            const msg = "No project is currently open. Create or open a project first.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open. Create or open a project first.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           const existing = await editor.ensureFileLoaded(pid, call.path);
@@ -705,9 +730,11 @@ export function Workspace({
           };
         }
         case "rename_file": {
-          const pid = resolvePid();
+          const pid = resolvePid(call.projectId);
           if (!pid) {
-            const msg = "No project is currently open.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           if (isSensitiveFilePath(call.oldPath) || isSensitiveFilePath(call.newPath)) {
@@ -751,9 +778,11 @@ export function Workspace({
           };
         }
         case "delete_file": {
-          const pid = resolvePid();
+          const pid = resolvePid(call.projectId);
           if (!pid) {
-            const msg = "No project is currently open.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           const prepared = await editor.prepareProposal(pid, {
@@ -785,9 +814,11 @@ export function Workspace({
           };
         }
         case "save_file": {
-          const pid = resolvePid();
+          const pid = resolvePid(call.projectId);
           if (!pid) {
-            const msg = "No project is currently open.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           if (call.path) {
@@ -850,9 +881,11 @@ export function Workspace({
           };
         }
         case "run_file": {
-          const projectId = resolvePid();
+          const projectId = resolvePid(call.projectId);
           if (!projectId) {
-            const msg = "No project is currently open.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           const projectFiles = editor.getProjectFilesSnapshot(projectId).filter(
@@ -899,15 +932,19 @@ export function Workspace({
             result: makeResult(res.ok, modeLabel, {
               projectId,
               path: call.path,
+              executionMode: res.executionMode,
+              compilerExecuted: res.compilerExecuted,
               ...(res.stderr.length > 0 ? { error: res.stderr.join("\n").slice(0, 350) } : {}),
             }),
             markdown: parts.join(""),
           };
         }
         case "run_tests": {
-          const projectId = resolvePid();
+          const projectId = resolvePid(call.projectId);
           if (!projectId) {
-            const msg = "No project is currently open.";
+            const msg = call.projectId
+              ? "Cross-project operation blocked or project not found."
+              : "No project is currently open.";
             return { ok: false, result: makeResult(false, msg, { error: msg }), markdown: msg };
           }
           const projectFiles = editor.getProjectFilesSnapshot(projectId).filter(
@@ -948,11 +985,22 @@ export function Workspace({
           const details = report.results
             .filter((r) => !r.passed)
             .map((r) => `- \`${r.path}\` (${r.kind}): ${r.error ?? "failed"}`);
-          const summary = `${report.totalPassed} passed, ${report.totalFailed} failed`;
+          const jsPass = jsRes.filter((r) => r.passed).length;
+          const jsFail = jsRes.length - jsPass;
+          const summary =
+            jsRes.length > 0
+              ? `${jsPass} passed, ${jsFail} failed`
+              : `${bloodRes.filter((r) => r.passed).length} static clean, ${bloodRes.filter((r) => !r.passed).length} issue(s) (compiler not executed)`;
+          const execMode: EditorToolExecutionResult["executionMode"] =
+            jsRes.length > 0 ? "executed" : "static-preflight-only";
           return {
             ok: report.ok,
             result: makeResult(report.ok, summary, {
               projectId,
+              executionMode: execMode,
+              compilerExecuted: jsRes.length > 0,
+              testsPassed: jsPass,
+              testsFailed: jsFail,
               ...(report.totalFailed > 0
                 ? { error: details.join("; ").slice(0, 350) }
                 : {}),
@@ -973,7 +1021,11 @@ export function Workspace({
   const executeEditorToolEvent = useCallback(
     async (
       event: EditorEvent,
-      session?: { projectId: string | null },
+      session?: {
+        projectId: string | null;
+        createdProjectId?: string | null;
+        idempotencyKey?: string;
+      },
     ): Promise<{
       ok: boolean;
       result: EditorToolExecutionResult;
@@ -991,8 +1043,7 @@ export function Workspace({
           error,
         } satisfies EditorToolExecutionResult,
         cardMarkdown: formatEditorEventBlock({
-          type: tool === "propose_edits" ? "propose_edits" : "navigate_panel",
-          ...(tool === "propose_edits" ? { changes: [{ path: "README.md", operation: "modify" }] } : { panel: "editor" }),
+          ...event,
           status: requiresApproval ? "suggested" : "failed",
           summary: error.slice(0, 220),
         }),
@@ -1133,6 +1184,14 @@ export function Workspace({
             paths: allPaths,
             syncMode,
             checkpointId: applied.checkpointId,
+            ...(applied.testsExecuted
+              ? {
+                  executionMode: "executed" as const,
+                  compilerExecuted: true,
+                  testsPassed: applied.testsPassed ?? 0,
+                  testsFailed: applied.testsFailed ?? 0,
+                }
+              : {}),
           },
           cardMarkdown: formatEditorEventBlock({
             type: "propose_edits",
@@ -1189,6 +1248,10 @@ export function Workspace({
         return makeErr("navigate_panel", "Navigation handled manually.");
       }
 
+      if (event.type === "edit_file" && typeof event.content !== "string") {
+        return makeErr("edit_file", `edit_file for "${event.path}" is missing required content.`);
+      }
+
       const callMap: EditorToolCall =
         event.type === "create_project"
           ? { tool: "create_project", name: event.name, template: event.template, description: event.description }
@@ -1199,20 +1262,20 @@ export function Workspace({
               : event.type === "search_files"
                 ? { tool: "search_files", projectId: event.projectId, query: event.query, caseSensitive: event.caseSensitive, limit: event.limit }
                 : event.type === "create_file"
-                  ? { tool: "create_file", path: event.path, kind: event.kind ?? "file", content: event.content ?? "" }
+                  ? { tool: "create_file", projectId: event.projectId, path: event.path, kind: event.kind ?? "file", content: event.content ?? "" }
                   : event.type === "read_file"
-                    ? { tool: "read_file", path: event.path }
+                    ? { tool: "read_file", projectId: event.projectId, path: event.path }
                     : event.type === "edit_file"
-                      ? { tool: "edit_file", path: event.path, content: event.content ?? "" }
+                      ? { tool: "edit_file", projectId: event.projectId, path: event.path, content: event.content! }
                       : event.type === "rename_file"
-                        ? { tool: "rename_file", oldPath: event.oldPath, newPath: event.newPath }
+                        ? { tool: "rename_file", projectId: event.projectId, oldPath: event.oldPath, newPath: event.newPath }
                         : event.type === "delete_file"
-                          ? { tool: "delete_file", path: event.path }
+                          ? { tool: "delete_file", projectId: event.projectId, path: event.path }
                           : event.type === "run_file"
-                            ? { tool: "run_file", path: event.path }
+                            ? { tool: "run_file", projectId: event.projectId, path: event.path }
                             : event.type === "run_tests"
-                              ? { tool: "run_tests" }
-                              : { tool: "save_file", path: event.path };
+                              ? { tool: "run_tests", projectId: event.projectId }
+                              : { tool: "save_file", projectId: event.projectId, path: event.path };
       const out = await runEditorTool(callMap, session);
       const cardMatch = out.markdown.match(/```orivelo-editor\s*\n[\s\S]*?\n```/);
       return {

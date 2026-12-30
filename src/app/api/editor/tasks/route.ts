@@ -55,8 +55,10 @@ const postSchema = z.discriminatedUnion("action", [
   finishSchema,
 ]);
 
+import { uuidSchema } from "@/server/editor";
+
 export const GET = route(async (req) => {
-  const { id } = await identity(req);
+  const { client, id } = await identity(req);
   const rl = await checkDistributedRateLimit("editor_tasks_get", id, 60, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many requests. Retry in ${rl.retryAfterSeconds}s.`, {
@@ -66,11 +68,20 @@ export const GET = route(async (req) => {
   }
   const url = new URL(req.url);
   const projectId = url.searchParams.get("projectId")?.trim().slice(0, 128) || undefined;
+  if (projectId && uuidSchema.safeParse(projectId).success) {
+    const { data: proj } = await client
+      .from("editor_projects")
+      .select("id")
+      .eq("user_id", id)
+      .eq("id", projectId)
+      .maybeSingle();
+    if (!proj) throw new Problem(404, "Project not found.");
+  }
   return await listUserTasks(id, projectId);
 });
 
 export const POST = route(async (req) => {
-  const { id } = await identity(req);
+  const { client, id } = await identity(req);
   const rl = await checkDistributedRateLimit("editor_tasks_post", id, 60, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many requests. Retry in ${rl.retryAfterSeconds}s.`, {
@@ -81,6 +92,15 @@ export const POST = route(async (req) => {
   const payload = await body(req, postSchema, 128 * 1024);
 
   if (payload.action === "create") {
+    if (uuidSchema.safeParse(payload.projectId).success) {
+      const { data: proj } = await client
+        .from("editor_projects")
+        .select("id")
+        .eq("user_id", id)
+        .eq("id", payload.projectId)
+        .maybeSingle();
+      if (!proj) throw new Problem(404, "Project not found.");
+    }
     return await createDurableTask({
       userId: id,
       projectId: payload.projectId,
