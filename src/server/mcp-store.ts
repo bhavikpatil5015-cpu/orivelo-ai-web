@@ -513,14 +513,14 @@ export async function deleteMcpServer(userId: string, id: string): Promise<boole
   invalidateMcpSession(userId, id);
   if (shouldUseSupabase()) {
     const db = await getDb();
-    const { error } = await db
+    const { error, count } = await db
       .from("mcp_servers")
-      .delete()
+      .delete({ count: "exact" })
       .eq("user_id", userId)
       .eq("id", id);
     if (error) throw durableStorageError("MCP server", error);
     MEM_SERVERS.delete(memKey(userId, id));
-    return true;
+    return (count ?? 0) > 0;
   }
   requireTestMemoryFallback("MCP server");
   return MEM_SERVERS.delete(memKey(userId, id));

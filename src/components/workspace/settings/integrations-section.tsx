@@ -1,10 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Plug, Puzzle, RefreshCw, ShieldCheck, Trash2, Power, Plus } from "lucide-react";
+import {
+  Globe,
+  KeyRound,
+  Lock,
+  Plug,
+  Plus,
+  Power,
+  Puzzle,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/cloud";
-import type { McpServerPublic } from "@/lib/mcp";
+import type { McpAuthType, McpServerPublic } from "@/lib/mcp";
 import type { PluginPublicRecord } from "@/lib/plugins";
 import type { ToolExecutionEvidence, ToolPermissionPolicy } from "@/lib/tools";
 
@@ -35,6 +46,18 @@ const SAMPLE_PLUGIN_MANIFEST = JSON.stringify(
   2,
 );
 
+const OAUTH_STATUS_MAP: Record<string, { kind: "ok" | "error"; text: string }> = {
+  connected: { kind: "ok", text: "OAuth authorization connected and encrypted securely." },
+  denied: { kind: "error", text: "OAuth authorization was denied by the provider." },
+  invalid: { kind: "error", text: "Invalid or missing OAuth callback parameters." },
+  expired: { kind: "error", text: "OAuth authorization session expired. Please try again." },
+  replayed: { kind: "error", text: "OAuth callback state was already consumed." },
+  mismatch: { kind: "error", text: "OAuth session did not belong to the signed-in account." },
+  unauthenticated: { kind: "error", text: "Sign in again to complete OAuth connection." },
+  unavailable: { kind: "error", text: "Durable OAuth storage is temporarily unavailable." },
+  failed: { kind: "error", text: "OAuth token exchange failed. Check client credentials and retry." },
+};
+
 export function IntegrationsSection({ user }: { user: string }) {
   const [mcpServers, setMcpServers] = useState<McpServerPublic[]>([]);
   const [plugins, setPlugins] = useState<PluginPublicRecord[]>([]);
@@ -44,19 +67,7 @@ export function IntegrationsSection({ user }: { user: string }) {
   const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(() => {
     if (typeof window === "undefined") return null;
     const oauth = new URLSearchParams(window.location.search).get("oauth");
-    if (!oauth) return null;
-    const map: Record<string, { kind: "ok" | "error"; text: string }> = {
-      connected: { kind: "ok", text: "OAuth authorization connected and encrypted securely." },
-      denied: { kind: "error", text: "OAuth authorization was denied by the provider." },
-      invalid: { kind: "error", text: "Invalid or missing OAuth callback parameters." },
-      expired: { kind: "error", text: "OAuth authorization session expired. Please try again." },
-      replayed: { kind: "error", text: "OAuth callback state was already consumed." },
-      mismatch: { kind: "error", text: "OAuth session did not belong to the signed-in account." },
-      unauthenticated: { kind: "error", text: "Sign in again to complete OAuth connection." },
-      unavailable: { kind: "error", text: "Durable OAuth storage is temporarily unavailable." },
-      failed: { kind: "error", text: "OAuth token exchange failed. Check client credentials and retry." },
-    };
-    return map[oauth] ?? null;
+    return oauth ? (OAUTH_STATUS_MAP[oauth] ?? null) : null;
   });
 
   // Add MCP form state
@@ -64,8 +75,13 @@ export function IntegrationsSection({ user }: { user: string }) {
   const [mcpName, setMcpName] = useState("");
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpTransport, setMcpTransport] = useState<"remote-http" | "remote-bridge">("remote-http");
-  const [mcpAuthType, setMcpAuthType] = useState<"none" | "bearer" | "header">("none");
+  const [mcpAuthType, setMcpAuthType] = useState<McpAuthType>("none");
+  const [mcpAuthHeaderName, setMcpAuthHeaderName] = useState("X-API-Key");
   const [mcpAuthToken, setMcpAuthToken] = useState("");
+  const [mcpOAuthAuthorizeUrl, setMcpOAuthAuthorizeUrl] = useState("");
+  const [mcpOAuthTokenUrl, setMcpOAuthTokenUrl] = useState("");
+  const [mcpOAuthClientId, setMcpOAuthClientId] = useState("");
+  const [mcpOAuthScopes, setMcpOAuthScopes] = useState("");
   const [mcpDefaultPerm, setMcpDefaultPerm] = useState<ToolPermissionPolicy>("ask");
 
   // Add Plugin form state
@@ -73,41 +89,55 @@ export function IntegrationsSection({ user }: { user: string }) {
   const [pluginJson, setPluginJson] = useState(SAMPLE_PLUGIN_MANIFEST);
   const [pluginCred, setPluginCred] = useState("");
 
+  // OAuth connect modal/panel state
+  const [oauthTarget, setOauthTarget] = useState<{
+    targetType: "mcp" | "plugin";
+    targetId: string;
+    name: string;
+    authorizationUrl: string;
+    tokenUrl: string;
+    clientId: string;
+    clientSecret: string;
+    scopes: string;
+  } | null>(null);
+
+  const fetchData = useCallback(async () => {
+    const [mcpRes, pluginRes] = await Promise.all([
+      api(user, "mcp?audit=1", "GET"),
+      api(user, "plugins?marketplace=1&audit=1", "GET"),
+    ]);
+    const combined = [
+      ...(Array.isArray(mcpRes?.audit) ? mcpRes.audit : []),
+      ...(Array.isArray(pluginRes?.audit) ? pluginRes.audit : []),
+    ].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
+    return {
+      servers: (Array.isArray(mcpRes?.servers) ? mcpRes.servers : []) as McpServerPublic[],
+      plugins: (Array.isArray(pluginRes?.plugins) ? pluginRes.plugins : []) as PluginPublicRecord[],
+      audit: combined.slice(0, 12) as ToolExecutionEvidence[],
+    };
+  }, [user]);
+
   const loadAll = useCallback(async () => {
     try {
-      const [mcpRes, pluginRes] = await Promise.all([
-        api(user, "mcp?audit=1", "GET"),
-        api(user, "plugins?marketplace=1&audit=1", "GET"),
-      ]);
-      setMcpServers(Array.isArray(mcpRes?.servers) ? mcpRes.servers : []);
-      setPlugins(Array.isArray(pluginRes?.plugins) ? pluginRes.plugins : []);
-      const combined = [
-        ...(Array.isArray(mcpRes?.audit) ? mcpRes.audit : []),
-        ...(Array.isArray(pluginRes?.audit) ? pluginRes.audit : []),
-      ].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
-      setAudit(combined.slice(0, 12));
+      const next = await fetchData();
+      setMcpServers(next.servers);
+      setPlugins(next.plugins);
+      setAudit(next.audit);
     } catch {
       setStatus({ kind: "error", text: "Unable to load integrations right now." });
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [fetchData]);
 
   useEffect(() => {
     let active = true;
-    Promise.all([
-      api(user, "mcp?audit=1", "GET"),
-      api(user, "plugins?marketplace=1&audit=1", "GET"),
-    ])
-      .then(([mcpRes, pluginRes]) => {
+    fetchData()
+      .then((next) => {
         if (!active) return;
-        setMcpServers(Array.isArray(mcpRes?.servers) ? mcpRes.servers : []);
-        setPlugins(Array.isArray(pluginRes?.plugins) ? pluginRes.plugins : []);
-        const combined = [
-          ...(Array.isArray(mcpRes?.audit) ? mcpRes.audit : []),
-          ...(Array.isArray(pluginRes?.audit) ? pluginRes.audit : []),
-        ].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
-        setAudit(combined.slice(0, 12));
+        setMcpServers(next.servers);
+        setPlugins(next.plugins);
+        setAudit(next.audit);
       })
       .catch(() => {
         if (active) {
@@ -120,42 +150,72 @@ export function IntegrationsSection({ user }: { user: string }) {
     return () => {
       active = false;
     };
-  }, [user]);
+  }, [fetchData]);
+
+  async function runAction(
+    key: string,
+    fn: () => Promise<string | void>,
+  ) {
+    setBusyId(key);
+    setStatus(null);
+    try {
+      const okMsg = await fn();
+      if (okMsg) setStatus({ kind: "ok", text: okMsg });
+      await loadAll();
+    } catch (err) {
+      setStatus({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Action failed.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
 
   async function addMcpServer() {
     if (!mcpName.trim() || !mcpUrl.trim()) {
       setStatus({ kind: "error", text: "Enter both server name and HTTPS endpoint URL." });
       return;
     }
-    setBusyId("mcp:create");
-    setStatus(null);
-    try {
+    const scopes = mcpOAuthScopes
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await runAction("mcp:create", async () => {
       const res = await api(user, "mcp", "POST", {
         name: mcpName.trim(),
         url: mcpUrl.trim(),
         transport: mcpTransport,
         authType: mcpAuthType,
-        ...(mcpAuthToken.trim() ? { authToken: mcpAuthToken.trim() } : {}),
+        ...(mcpAuthType === "header" && mcpAuthHeaderName.trim()
+          ? { authHeaderName: mcpAuthHeaderName.trim() }
+          : {}),
+        ...((mcpAuthType === "bearer" || mcpAuthType === "header") && mcpAuthToken.trim()
+          ? { authToken: mcpAuthToken.trim() }
+          : {}),
+        ...(mcpAuthType === "oauth"
+          ? {
+              ...(mcpOAuthClientId.trim() ? { oauthClientId: mcpOAuthClientId.trim() } : {}),
+              ...(mcpOAuthAuthorizeUrl.trim() ? { oauthAuthorizeUrl: mcpOAuthAuthorizeUrl.trim() } : {}),
+              ...(mcpOAuthTokenUrl.trim() ? { oauthTokenUrl: mcpOAuthTokenUrl.trim() } : {}),
+              ...(scopes.length ? { oauthScopes: scopes } : {}),
+            }
+          : {}),
         defaultPermission: mcpDefaultPerm,
         enabled: true,
       });
       setMcpName("");
       setMcpUrl("");
       setMcpAuthToken("");
+      setMcpOAuthAuthorizeUrl("");
+      setMcpOAuthTokenUrl("");
+      setMcpOAuthClientId("");
+      setMcpOAuthScopes("");
       setShowAddMcp(false);
-      setStatus({
-        kind: "ok",
-        text: `Added "${res.server.name}". Click Test to verify connectivity and discover tools.`,
-      });
-      await loadAll();
-    } catch (err) {
-      setStatus({
-        kind: "error",
-        text: err instanceof Error ? err.message : "Failed to add MCP server.",
-      });
-    } finally {
-      setBusyId(null);
-    }
+      return mcpAuthType === "oauth"
+        ? `Added "${res.server.name}". Click Connect OAuth to authorize, then Test to discover tools.`
+        : `Added "${res.server.name}". Click Test to verify connectivity and discover tools.`;
+    });
   }
 
   async function testMcp(id: string) {
@@ -185,9 +245,7 @@ export function IntegrationsSection({ user }: { user: string }) {
       setStatus({ kind: "error", text: "Plugin manifest must be valid JSON." });
       return;
     }
-    setBusyId("plugin:install");
-    setStatus(null);
-    try {
+    await runAction("plugin:install", async () => {
       const res = await api(user, "plugins", "POST", {
         action: "install",
         manifest: parsed,
@@ -195,14 +253,51 @@ export function IntegrationsSection({ user }: { user: string }) {
       });
       setPluginCred("");
       setShowAddPlugin(false);
-      setStatus({ kind: "ok", text: `Installed plugin "${res.plugin.manifest.name}".` });
-      await loadAll();
+      return `Installed plugin "${res.plugin.manifest.name}".`;
+    });
+  }
+
+  async function startOAuthConnect() {
+    if (!oauthTarget) return;
+    if (
+      !oauthTarget.authorizationUrl.trim() ||
+      !oauthTarget.tokenUrl.trim() ||
+      !oauthTarget.clientId.trim()
+    ) {
+      setStatus({
+        kind: "error",
+        text: "Authorization URL, Token URL, and Client ID are required.",
+      });
+      return;
+    }
+    const scopes = oauthTarget.scopes
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setBusyId("oauth:start");
+    setStatus(null);
+    try {
+      const res = await api(user, "oauth/start", "POST", {
+        targetType: oauthTarget.targetType,
+        targetId: oauthTarget.targetId,
+        authorizationUrl: oauthTarget.authorizationUrl.trim(),
+        tokenUrl: oauthTarget.tokenUrl.trim(),
+        clientId: oauthTarget.clientId.trim(),
+        ...(oauthTarget.clientSecret.trim()
+          ? { clientSecret: oauthTarget.clientSecret.trim() }
+          : {}),
+        scopes,
+      });
+      if (typeof res?.authorizationUrl === "string" && res.authorizationUrl.startsWith("https://")) {
+        window.location.assign(res.authorizationUrl);
+      } else {
+        throw new Error("Invalid OAuth authorization URL returned by server.");
+      }
     } catch (err) {
       setStatus({
         kind: "error",
-        text: err instanceof Error ? err.message : "Plugin install failed.",
+        text: err instanceof Error ? err.message : "Failed to start OAuth flow.",
       });
-    } finally {
       setBusyId(null);
     }
   }
@@ -225,6 +320,67 @@ export function IntegrationsSection({ user }: { user: string }) {
         >
           {status.text}
         </p>
+      )}
+
+      {/* Inline OAuth 2.0 PKCE Connect Form */}
+      {oauthTarget && (
+        <div className="card task-panel" style={{ display: "grid", gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+              <KeyRound size={14} aria-hidden="true" />
+              Connect OAuth 2.0 (PKCE) · {oauthTarget.name}
+            </strong>
+            <Button variant="outline" size="sm" onClick={() => setOauthTarget(null)}>
+              Close
+            </Button>
+          </div>
+          <input
+            className="field"
+            placeholder="Authorization URL (https://...)"
+            value={oauthTarget.authorizationUrl}
+            onChange={(e) =>
+              setOauthTarget({ ...oauthTarget, authorizationUrl: e.target.value })
+            }
+          />
+          <input
+            className="field"
+            placeholder="Token URL (https://...)"
+            value={oauthTarget.tokenUrl}
+            onChange={(e) => setOauthTarget({ ...oauthTarget, tokenUrl: e.target.value })}
+          />
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <input
+              className="field"
+              style={{ flex: 1, minWidth: 160 }}
+              placeholder="Client ID"
+              value={oauthTarget.clientId}
+              onChange={(e) => setOauthTarget({ ...oauthTarget, clientId: e.target.value })}
+            />
+            <input
+              className="field"
+              type="password"
+              style={{ flex: 1, minWidth: 160 }}
+              placeholder="Client Secret (optional for PKCE)"
+              value={oauthTarget.clientSecret}
+              onChange={(e) => setOauthTarget({ ...oauthTarget, clientSecret: e.target.value })}
+            />
+          </div>
+          <input
+            className="field"
+            placeholder="Scopes (space or comma separated, e.g. read write)"
+            value={oauthTarget.scopes}
+            onChange={(e) => setOauthTarget({ ...oauthTarget, scopes: e.target.value })}
+          />
+          <div>
+            <Button
+              size="sm"
+              disabled={busyId === "oauth:start"}
+              onClick={() => void startOAuthConnect()}
+            >
+              {busyId === "oauth:start" ? "Redirecting…" : "Authorize with Provider"}
+            </Button>
+          </div>
+        </div>
       )}
 
       {/* MCP Servers */}
@@ -273,13 +429,12 @@ export function IntegrationsSection({ user }: { user: string }) {
                 style={{ flex: 1, minWidth: 130 }}
                 aria-label="MCP authentication"
                 value={mcpAuthType}
-                onChange={(e) =>
-                  setMcpAuthType(e.target.value as "none" | "bearer" | "header")
-                }
+                onChange={(e) => setMcpAuthType(e.target.value as McpAuthType)}
               >
                 <option value="none">No auth</option>
                 <option value="bearer">Bearer token</option>
                 <option value="header">API key header</option>
+                <option value="oauth">OAuth 2.0 (PKCE)</option>
               </select>
               <select
                 className="field"
@@ -293,7 +448,15 @@ export function IntegrationsSection({ user }: { user: string }) {
                 <option value="deny">Deny by default</option>
               </select>
             </div>
-            {mcpAuthType !== "none" && (
+            {mcpAuthType === "header" && (
+              <input
+                className="field"
+                placeholder="Header name (e.g. X-API-Key)"
+                value={mcpAuthHeaderName}
+                onChange={(e) => setMcpAuthHeaderName(e.target.value)}
+              />
+            )}
+            {(mcpAuthType === "bearer" || mcpAuthType === "header") && (
               <input
                 className="field"
                 type="password"
@@ -301,6 +464,38 @@ export function IntegrationsSection({ user }: { user: string }) {
                 value={mcpAuthToken}
                 onChange={(e) => setMcpAuthToken(e.target.value)}
               />
+            )}
+            {mcpAuthType === "oauth" && (
+              <div style={{ display: "grid", gap: 8 }}>
+                <input
+                  className="field"
+                  placeholder="OAuth Authorization URL (optional now)"
+                  value={mcpOAuthAuthorizeUrl}
+                  onChange={(e) => setMcpOAuthAuthorizeUrl(e.target.value)}
+                />
+                <input
+                  className="field"
+                  placeholder="OAuth Token URL (optional now)"
+                  value={mcpOAuthTokenUrl}
+                  onChange={(e) => setMcpOAuthTokenUrl(e.target.value)}
+                />
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                  <input
+                    className="field"
+                    style={{ flex: 1, minWidth: 140 }}
+                    placeholder="OAuth Client ID"
+                    value={mcpOAuthClientId}
+                    onChange={(e) => setMcpOAuthClientId(e.target.value)}
+                  />
+                  <input
+                    className="field"
+                    style={{ flex: 1, minWidth: 140 }}
+                    placeholder="Scopes (space separated)"
+                    value={mcpOAuthScopes}
+                    onChange={(e) => setMcpOAuthScopes(e.target.value)}
+                  />
+                </div>
+              </div>
             )}
             <div style={{ display: "flex", gap: 8 }}>
               <Button size="sm" disabled={busyId === "mcp:create"} onClick={() => void addMcpServer()}>
@@ -319,58 +514,143 @@ export function IntegrationsSection({ user }: { user: string }) {
         ) : (
           <div className="file-list">
             {mcpServers.map((s) => (
-              <div className="file-row" key={s.id} style={{ flexWrap: "wrap", gap: 8 }}>
-                <div className="file-row-meta" style={{ minWidth: 180 }}>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="file-row-name">
-                      {s.name}{" "}
-                      <span className="pill" style={{ marginLeft: 6 }}>
-                        {s.enabled ? s.healthStatus : "disabled"}
-                      </span>
-                    </div>
-                    <div className="file-row-size">
-                      {s.url} · {s.tools.length} tool(s) · default: {s.defaultPermission}
-                      {s.oauthScopes?.length ? ` · scopes: ${s.oauthScopes.join(", ")}` : ""}
-                      {s.oauthExpiresAt ? ` · token expires: ${new Date(s.oauthExpiresAt).toLocaleString()}` : ""}
+              <div key={s.id} style={{ display: "grid", gap: 6 }}>
+                <div className="file-row" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <div className="file-row-meta" style={{ minWidth: 180 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="file-row-name">
+                        {s.name}{" "}
+                        <span className="pill" style={{ marginLeft: 6 }}>
+                          {s.enabled ? s.healthStatus : "disabled"}
+                        </span>
+                      </div>
+                      <div className="file-row-size">
+                        {s.url} · {s.tools.length} tool(s) · default: {s.defaultPermission}
+                        {s.authType === "oauth"
+                          ? s.oauthConnected
+                            ? " · OAuth connected"
+                            : " · OAuth not connected"
+                          : ""}
+                        {s.oauthScopes?.length ? ` · scopes: ${s.oauthScopes.join(", ")}` : ""}
+                        {s.oauthExpiresAt
+                          ? ` · token expires: ${new Date(s.oauthExpiresAt).toLocaleString()}`
+                          : ""}
+                      </div>
+                      {s.lastError && (
+                        <div className="file-row-size" style={{ color: "var(--danger)" }}>
+                          Last error: {s.lastError}
+                        </div>
+                      )}
                     </div>
                   </div>
+                  <div className="file-row-actions">
+                    {s.authType === "oauth" && (
+                      <button
+                        type="button"
+                        className="iconbtn"
+                        title="Connect / Reconnect OAuth"
+                        aria-label={`Connect OAuth for ${s.name}`}
+                        onClick={() =>
+                          setOauthTarget({
+                            targetType: "mcp",
+                            targetId: s.id,
+                            name: s.name,
+                            authorizationUrl: "",
+                            tokenUrl: "",
+                            clientId: "",
+                            clientSecret: "",
+                            scopes: (s.oauthScopes ?? []).join(" "),
+                          })
+                        }
+                      >
+                        <KeyRound size={14} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      title="Test & discover capabilities"
+                      aria-label={`Test ${s.name}`}
+                      disabled={busyId === `mcp:test:${s.id}`}
+                      onClick={() => void testMcp(s.id)}
+                    >
+                      <RefreshCw size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      title={s.enabled ? "Disable" : "Enable"}
+                      aria-label={`${s.enabled ? "Disable" : "Enable"} ${s.name}`}
+                      disabled={busyId === `mcp:toggle:${s.id}`}
+                      onClick={() =>
+                        void runAction(`mcp:toggle:${s.id}`, async () => {
+                          await api(user, "mcp", "PATCH", { id: s.id, enabled: !s.enabled });
+                          return `${s.enabled ? "Disabled" : "Enabled"} "${s.name}".`;
+                        })
+                      }
+                    >
+                      <Power size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      title="Disconnect & delete"
+                      aria-label={`Delete ${s.name}`}
+                      disabled={busyId === `mcp:del:${s.id}`}
+                      onClick={() =>
+                        void runAction(`mcp:del:${s.id}`, async () => {
+                          await api(user, "mcp", "DELETE", { id: s.id });
+                          return `Disconnected "${s.name}".`;
+                        })
+                      }
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
-                <div className="file-row-actions">
-                  <button
-                    type="button"
-                    className="iconbtn"
-                    title="Test & discover capabilities"
-                    aria-label={`Test ${s.name}`}
-                    disabled={busyId === `mcp:test:${s.id}`}
-                    onClick={() => void testMcp(s.id)}
-                  >
-                    <RefreshCw size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="iconbtn"
-                    title={s.enabled ? "Disable" : "Enable"}
-                    aria-label={`${s.enabled ? "Disable" : "Enable"} ${s.name}`}
-                    onClick={async () => {
-                      await api(user, "mcp", "PATCH", { id: s.id, enabled: !s.enabled });
-                      await loadAll();
-                    }}
-                  >
-                    <Power size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="iconbtn"
-                    title="Disconnect & delete"
-                    aria-label={`Delete ${s.name}`}
-                    onClick={async () => {
-                      await api(user, "mcp", "DELETE", { id: s.id });
-                      await loadAll();
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
+                {s.tools.length > 0 && (
+                  <details style={{ fontSize: 12, paddingLeft: 8 }}>
+                    <summary className="muted" style={{ cursor: "pointer" }}>
+                      Manage tool permissions ({s.tools.length})
+                    </summary>
+                    <div style={{ display: "grid", gap: 6, paddingTop: 6 }}>
+                      {s.tools.map((t) => {
+                        const perm = s.toolPermissions[t.name] ?? s.defaultPermission;
+                        return (
+                          <div
+                            key={t.name}
+                            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+                          >
+                            <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+                              <code>{t.name}</code>
+                            </span>
+                            <select
+                              className="field"
+                              style={{ width: 100, padding: "4px 6px", fontSize: 12 }}
+                              aria-label={`Permission for ${t.name}`}
+                              value={perm}
+                              disabled={busyId === `mcp:perm:${s.id}:${t.name}`}
+                              onChange={(e) => {
+                                const next = e.target.value as ToolPermissionPolicy;
+                                void runAction(`mcp:perm:${s.id}:${t.name}`, async () => {
+                                  await api(user, "mcp", "PATCH", {
+                                    id: s.id,
+                                    toolPermissions: { [t.name]: next },
+                                  });
+                                  return `Updated permission for ${t.name} to ${next}.`;
+                                });
+                              }}
+                            >
+                              <option value="ask">Ask</option>
+                              <option value="allow">Allow</option>
+                              <option value="deny">Deny</option>
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </details>
+                )}
               </div>
             ))}
           </div>
@@ -420,68 +700,173 @@ export function IntegrationsSection({ user }: { user: string }) {
           </p>
         ) : (
           <div className="file-list">
-            {plugins.map((p) => (
-              <div className="file-row" key={`${p.ownerId}-${p.id}`} style={{ flexWrap: "wrap", gap: 8 }}>
-                <div className="file-row-meta" style={{ minWidth: 180 }}>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="file-row-name">
-                      {p.manifest.name}{" "}
-                      <span className="pill" style={{ marginLeft: 6 }}>
-                        v{p.manifest.version} · {p.visibility}
-                      </span>
+            {plugins.map((p) => {
+              const oauthCfg = p.manifest.auth.type === "oauth2" ? p.manifest.auth : null;
+              return (
+                <div key={`${p.ownerId}-${p.id}`} style={{ display: "grid", gap: 6 }}>
+                  <div className="file-row" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <div className="file-row-meta" style={{ minWidth: 180 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="file-row-name">
+                          {p.manifest.name}{" "}
+                          <span className="pill" style={{ marginLeft: 6 }}>
+                            v{p.manifest.version} · {p.visibility}
+                          </span>
+                        </div>
+                        <div className="file-row-size">
+                          {p.manifest.actions.length} action(s) · {p.usageCount} call(s)
+                          {p.hasCredential ? " · secret saved" : ""}
+                          {oauthCfg
+                            ? p.oauthConnected
+                              ? " · OAuth connected"
+                              : " · OAuth not connected"
+                            : ""}
+                          {p.oauthScopes?.length ? ` · scopes: ${p.oauthScopes.join(", ")}` : ""}
+                          {p.oauthExpiresAt
+                            ? ` · expires: ${new Date(p.oauthExpiresAt).toLocaleString()}`
+                            : ""}
+                        </div>
+                      </div>
                     </div>
-                    <div className="file-row-size">
-                      {p.manifest.actions.length} action(s) · {p.usageCount} call(s)
-                      {p.hasCredential ? " · secret saved" : ""}
-                      {p.oauthScopes?.length ? ` · scopes: ${p.oauthScopes.join(", ")}` : ""}
-                      {p.oauthExpiresAt ? ` · expires: ${new Date(p.oauthExpiresAt).toLocaleString()}` : ""}
-                    </div>
-                  </div>
-                </div>
-                {p.isOwner && (
-                  <div className="file-row-actions">
-                    <button
-                      type="button"
-                      className="iconbtn"
-                      title={p.enabled ? "Disable" : "Enable"}
-                      aria-label={`${p.enabled ? "Disable" : "Enable"} ${p.manifest.name}`}
-                      onClick={async () => {
-                        await api(user, "plugins", "PATCH", { id: p.id, enabled: !p.enabled });
-                        await loadAll();
-                      }}
-                    >
-                      <Power size={14} />
-                    </button>
-                    {p.hasCredential && (
-                      <button
-                        type="button"
-                        className="iconbtn"
-                        title="Revoke credential"
-                        aria-label={`Revoke credential for ${p.manifest.name}`}
-                        onClick={async () => {
-                          await api(user, "plugins", "PATCH", { id: p.id, revokeCredential: true });
-                          await loadAll();
-                        }}
-                      >
-                        <ShieldCheck size={14} />
-                      </button>
+                    {p.isOwner && (
+                      <div className="file-row-actions">
+                        {oauthCfg && (
+                          <button
+                            type="button"
+                            className="iconbtn"
+                            title="Connect / Reconnect OAuth"
+                            aria-label={`Connect OAuth for ${p.manifest.name}`}
+                            onClick={() =>
+                              setOauthTarget({
+                                targetType: "plugin",
+                                targetId: p.id,
+                                name: p.manifest.name,
+                                authorizationUrl: oauthCfg.authorizationUrl,
+                                tokenUrl: oauthCfg.tokenUrl,
+                                clientId: oauthCfg.clientId ?? "",
+                                clientSecret: "",
+                                scopes: (oauthCfg.scopes ?? []).join(" "),
+                              })
+                            }
+                          >
+                            <KeyRound size={14} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="iconbtn"
+                          title={p.visibility === "public" ? "Make private" : "Publish publicly"}
+                          aria-label={`${p.visibility === "public" ? "Make private" : "Publish"} ${p.manifest.name}`}
+                          disabled={busyId === `plugin:vis:${p.id}`}
+                          onClick={() =>
+                            void runAction(`plugin:vis:${p.id}`, async () => {
+                              const next = p.visibility === "public" ? "private" : "public";
+                              await api(user, "plugins", "PATCH", { id: p.id, visibility: next });
+                              return `"${p.manifest.name}" is now ${next}.`;
+                            })
+                          }
+                        >
+                          {p.visibility === "public" ? <Lock size={14} /> : <Globe size={14} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="iconbtn"
+                          title={p.enabled ? "Disable" : "Enable"}
+                          aria-label={`${p.enabled ? "Disable" : "Enable"} ${p.manifest.name}`}
+                          disabled={busyId === `plugin:toggle:${p.id}`}
+                          onClick={() =>
+                            void runAction(`plugin:toggle:${p.id}`, async () => {
+                              await api(user, "plugins", "PATCH", { id: p.id, enabled: !p.enabled });
+                              return `${p.enabled ? "Disabled" : "Enabled"} "${p.manifest.name}".`;
+                            })
+                          }
+                        >
+                          <Power size={14} />
+                        </button>
+                        {p.hasCredential && (
+                          <button
+                            type="button"
+                            className="iconbtn"
+                            title="Revoke credential"
+                            aria-label={`Revoke credential for ${p.manifest.name}`}
+                            disabled={busyId === `plugin:revoke:${p.id}`}
+                            onClick={() =>
+                              void runAction(`plugin:revoke:${p.id}`, async () => {
+                                await api(user, "plugins", "PATCH", { id: p.id, revokeCredential: true });
+                                return `Revoked credentials for "${p.manifest.name}".`;
+                              })
+                            }
+                          >
+                            <ShieldCheck size={14} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="iconbtn"
+                          title="Uninstall"
+                          aria-label={`Uninstall ${p.manifest.name}`}
+                          disabled={busyId === `plugin:del:${p.id}`}
+                          onClick={() =>
+                            void runAction(`plugin:del:${p.id}`, async () => {
+                              await api(user, "plugins", "DELETE", { id: p.id });
+                              return `Uninstalled "${p.manifest.name}".`;
+                            })
+                          }
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      className="iconbtn"
-                      title="Uninstall"
-                      aria-label={`Uninstall ${p.manifest.name}`}
-                      onClick={async () => {
-                        await api(user, "plugins", "DELETE", { id: p.id });
-                        await loadAll();
-                      }}
-                    >
-                      <Trash2 size={14} />
-                    </button>
                   </div>
-                )}
-              </div>
-            ))}
+                  {p.isOwner && p.manifest.actions.length > 0 && (
+                    <details style={{ fontSize: 12, paddingLeft: 8 }}>
+                      <summary className="muted" style={{ cursor: "pointer" }}>
+                        Manage action permissions ({p.manifest.actions.length})
+                      </summary>
+                      <div style={{ display: "grid", gap: 6, paddingTop: 6 }}>
+                        {p.manifest.actions.map((a) => {
+                          const perm =
+                            p.actionPermissions[a.id] ??
+                            a.defaultPermission ??
+                            (a.method === "GET" ? "allow" : "ask");
+                          return (
+                            <div
+                              key={a.id}
+                              style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+                            >
+                              <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+                                <code>{a.method}</code> {a.title} (<code>{a.id}</code>)
+                              </span>
+                              <select
+                                className="field"
+                                style={{ width: 100, padding: "4px 6px", fontSize: 12 }}
+                                aria-label={`Permission for ${a.id}`}
+                                value={perm}
+                                disabled={busyId === `plugin:perm:${p.id}:${a.id}`}
+                                onChange={(e) => {
+                                  const next = e.target.value as ToolPermissionPolicy;
+                                  void runAction(`plugin:perm:${p.id}:${a.id}`, async () => {
+                                    await api(user, "plugins", "PATCH", {
+                                      id: p.id,
+                                      actionPermissions: { [a.id]: next },
+                                    });
+                                    return `Updated ${a.id} permission to ${next}.`;
+                                  });
+                                }}
+                              >
+                                <option value="ask">Ask</option>
+                                <option value="allow">Allow</option>
+                                <option value="deny">Deny</option>
+                              </select>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

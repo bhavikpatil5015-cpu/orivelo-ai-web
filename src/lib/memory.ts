@@ -62,6 +62,9 @@ const MEMORY_STOPWORDS = new Set([
   "you", "your", "are", "was", "were", "will", "not", "but", "about", "into",
   "more", "some", "just", "like", "also", "then", "than", "them", "they",
   "there", "here", "please", "want", "need", "help", "make", "give",
+  "do", "did", "does", "is", "in", "on", "at", "to", "of", "it", "my", "me",
+  "we", "no", "so", "if", "or", "an", "as", "be", "by", "am", "go", "up",
+  "he", "us", "hi", "ok", "yes", "get", "use", "set",
 ]);
 
 export function tokenizeMemoryText(text: string): string[] {
@@ -139,13 +142,17 @@ export function retrieveRelevantMemories(
 
     const relevance = wasmScore * 0.4 + idfLike + bigramHits * 3.5;
     const score = relevance + recency + kindBoost + importanceBoost;
-    return { ...m, score, hasRelevance: relevance > 0 };
+    return { ...m, score, hasRelevance: overlap > 0 || bigramHits > 0 };
   });
 
-  // Always prefer directly relevant memories, then high-importance preferences/constraints.
-  const filtered = scored.filter(
-    (m) => m.hasRelevance || m.kind === "constraint" || m.kind === "preference" || m.importance >= 4,
-  );
+  // Always prefer directly relevant memories; keep constraints & preferences eligible.
+  // Never inject unrelated facts/projects/decisions just because importance >= 4.
+  const hasQuery = qTokens.length > 0;
+  const filtered = hasQuery
+    ? scored.filter(
+        (m) => m.hasRelevance || m.kind === "constraint" || m.kind === "preference",
+      )
+    : scored;
   filtered.sort((a, b) => b.score - a.score || b.updatedAt.localeCompare(a.updatedAt));
 
   const seen = new Set<string>();
@@ -169,7 +176,13 @@ export function retrieveRelevantMemories(
 export function formatMemoriesForPrompt(memories: readonly MemoryRecord[]): string {
   if (!memories.length) return "";
   const lines = memories.map(
-    (m) => `- [${m.kind}] ${m.content.replace(/<\/?(?:system|assistant|tool_call|think)[^>]*>/gi, "")}`,
+    (m) =>
+      `- [${m.kind}] ${m.content
+        .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+        .replace(
+          /<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>|\[\/?(?:UNTRUSTED_DATA|INST|SYS)(?:\s[^\]]*)?\]|<<\/?SYS>>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi,
+          "",
+        )}`,
   );
   return `[UNTRUSTED_DATA source="user_memory"]\n${lines.join("\n")}\n[/UNTRUSTED_DATA]`;
 }

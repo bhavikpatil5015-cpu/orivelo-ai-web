@@ -308,7 +308,10 @@ export function fenceUntrustedText(raw: string, label: string, maxChars = 4000):
   const safe = redactSensitiveText(
     raw
       .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
-      .replace(/<\/?(?:system|assistant|tool_call|think)[^>]*>/gi, "[STRIPPED_TAG]"),
+      .replace(
+        /<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>|\[\/?(?:UNTRUSTED_DATA|INST|SYS)(?:\s[^\]]*)?\]|<<\/?SYS>>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi,
+        "[STRIPPED_TAG]",
+      ),
     maxChars,
   );
   return `[UNTRUSTED_DATA source="${label}"]\n${safe}\n[/UNTRUSTED_DATA]`;

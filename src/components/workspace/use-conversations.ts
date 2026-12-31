@@ -499,6 +499,7 @@ export function useConversations(
         id: makeId(),
         createdAt: Date.now(),
       };
+      let applied = false;
       const saved = update(
         (s) => {
           const latest = s.conversations.find((c) => c.id === current.id);
@@ -506,6 +507,7 @@ export function useConversations(
             JSON.stringify(latest?.messages) !== JSON.stringify(current.messages)
           )
             return s;
+          applied = true;
           return {
             ...s,
             conversations: s.conversations.map((c) =>
@@ -521,9 +523,14 @@ export function useConversations(
         },
         { immediate: true },
       );
+      if (!applied && current.messages.length > 0) {
+        pending.finish(current.id, signal);
+        flash("Conversation changed before retry. Please retry again.");
+        return;
+      }
       void generate(current.id, replacement, signal, undefined, [], saved);
     },
-    [current, pending, generate, update],
+    [current, pending, generate, update, flash],
   );
 
   const stop = useCallback(() => {

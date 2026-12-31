@@ -528,15 +528,15 @@ export async function saveGeneratedArtifact(
 
 export async function deleteOwnedArtifact(userId: string, id: string): Promise<boolean> {
   if (shouldUseSupabase()) {
-    const { error } = await (await getDb())
+    const { error, count } = await (await getDb())
       .from("agent_artifacts")
-      .delete()
+      .delete({ count: "exact" })
       .eq("id", id)
       .eq("user_id", userId);
     if (error) throw durableStorageError("artifacts", error);
     const local = MEM_ARTIFACTS.get(id);
     if (local && local.userId === userId) MEM_ARTIFACTS.delete(id);
-    return true;
+    return (count ?? 0) > 0;
   }
   requireTestMemoryFallback("artifacts");
   const hit = MEM_ARTIFACTS.get(id);

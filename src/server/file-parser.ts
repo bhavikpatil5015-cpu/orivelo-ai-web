@@ -183,6 +183,9 @@ async function readZipEntries(data: Uint8Array): Promise<Map<string, Uint8Array>
     const rawSlice = data.subarray(dataStart, dataStart + compSize);
     let content: Uint8Array;
     if (method === 0) {
+      if (uncompSize !== compSize) {
+        throw new Problem(400, "Corrupted stored ZIP entry size.");
+      }
       content = rawSlice;
     } else if (method === 8) {
       content = await inflateStream(rawSlice, "deflate-raw", MAX_ZIP_ENTRY_UNCOMPRESSED);
@@ -230,8 +233,8 @@ function extractTextFromPdfStream(streamText: string): string[] {
   const parts: string[] = [];
   for (const btMatch of streamText.matchAll(/BT\b([\s\S]*?)ET\b/g)) {
     const block = btMatch[1] ?? "";
-    // Literal string Tj
-    for (const m of block.matchAll(/\((?:\\.|[^\\)])*\)\s*Tj/g)) {
+    // Literal string Tj, ' (next line & show), " (spacing + next line & show)
+    for (const m of block.matchAll(/\((?:\\.|[^\\)])*\)\s*(?:Tj|'|")/g)) {
       const lit = m[0].slice(1, m[0].lastIndexOf(")"));
       parts.push(unescapePdfLiteral(lit));
     }

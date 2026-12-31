@@ -184,15 +184,15 @@ export async function updateUserMemory(
 
 export async function deleteUserMemory(userId: string, id: string): Promise<boolean> {
   if (shouldUseSupabase()) {
-    const { error } = await (await getDb())
+    const { error, count } = await (await getDb())
       .from("user_memories")
-      .delete()
+      .delete({ count: "exact" })
       .eq("user_id", userId)
       .eq("id", id);
     if (error) throw durableStorageError("memories", error);
     const local = MEM_STORE.get(id);
     if (local && local.userId === userId) MEM_STORE.delete(id);
-    return true;
+    return (count ?? 0) > 0;
   }
   requireTestMemoryFallback("memories");
   const existing = MEM_STORE.get(id);

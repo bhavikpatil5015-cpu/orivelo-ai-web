@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Download, Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { api } from "@/lib/cloud";
 import type { MemoryKind, MemoryRecord } from "@/lib/memory";
 
@@ -13,11 +14,19 @@ export function MemorySection({ user }: { user: string }) {
   const [content, setContent] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editContent, setEditContent] = useState("");
   const [editKind, setEditKind] = useState<MemoryKind>("fact");
   const [editImportance, setEditImportance] = useState(3);
   const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    };
+  }, []);
 
   const loadMemories = useCallback(
     async (q = "") => {
@@ -177,7 +186,10 @@ export function MemorySection({ user }: { user: string }) {
               onChange={(e) => {
                 const next = e.target.value;
                 setQuery(next);
-                void loadMemories(next);
+                if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+                searchTimerRef.current = setTimeout(() => {
+                  void loadMemories(next);
+                }, 250);
               }}
             />
           </div>
@@ -188,11 +200,8 @@ export function MemorySection({ user }: { user: string }) {
             <Button
               variant="outline"
               size="sm"
-              onClick={async () => {
-                await api(user, "memory", "DELETE", { clearAll: true });
-                setStatus({ kind: "ok", text: "All memories cleared." });
-                await loadMemories("");
-              }}
+              disabled={busy}
+              onClick={() => setConfirmClear(true)}
             >
               <Trash2 size={13} /> Clear all
             </Button>
@@ -309,9 +318,22 @@ export function MemorySection({ user }: { user: string }) {
                         className="iconbtn"
                         title="Delete memory"
                         aria-label={`Delete memory ${m.content.slice(0, 32)}`}
+                        disabled={busy}
                         onClick={async () => {
-                          await api(user, "memory", "DELETE", { id: m.id });
-                          await loadMemories(query);
+                          setBusy(true);
+                          setStatus(null);
+                          try {
+                            await api(user, "memory", "DELETE", { id: m.id });
+                            setStatus({ kind: "ok", text: "Memory deleted." });
+                            await loadMemories(query);
+                          } catch (err) {
+                            setStatus({
+                              kind: "error",
+                              text: err instanceof Error ? err.message : "Delete failed.",
+                            });
+                          } finally {
+                            setBusy(false);
+                          }
                         }}
                       >
                         <Trash2 size={14} />
@@ -324,6 +346,33 @@ export function MemorySection({ user }: { user: string }) {
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="Clear all memories?"
+        description="This permanently deletes all saved memories from your account and cannot be undone."
+        confirmLabel="Clear all"
+        destructive
+        onCancel={() => setConfirmClear(false)}
+        onConfirm={async () => {
+          setConfirmClear(false);
+          setBusy(true);
+          setStatus(null);
+          try {
+            await api(user, "memory", "DELETE", { clearAll: true });
+            setStatus({ kind: "ok", text: "All memories cleared." });
+            setQuery("");
+            await loadMemories("");
+          } catch (err) {
+            setStatus({
+              kind: "error",
+              text: err instanceof Error ? err.message : "Failed to clear memories.",
+            });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }

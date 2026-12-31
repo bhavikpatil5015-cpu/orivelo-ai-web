@@ -312,7 +312,9 @@ export const POST = route(async (req) => {
             }));
             const compactAttachments = docs.map((d, i) => ({
               index: i + 1,
-              preview: d.slice(0, 1200),
+              totalChars: d.length,
+              truncated: d.length > 1600,
+              preview: d.slice(0, 1600),
             }));
             const loopOutcome = await runAutonomousAgentLoop({
               taskId: key,
@@ -325,13 +327,18 @@ export const POST = route(async (req) => {
               signal,
               onEvent: (ev) => send({ event: "agent_lifecycle", ...ev }),
               planner: async ({ goal, availableTools, workingMemory, previousResults, replanReason }) => {
-                // Prioritize capability-matched tools while preserving connected MCP/plugin tools.
+                // Prioritize user-connected MCP/plugin tools before built-ins so
+                // the 16-tool cap never starves external integrations.
                 const matched = toolIntent.candidateCapabilities.length
                   ? toolEngine.selectForCapabilities(toolIntent.candidateCapabilities, {
                       permissions: mergedPermissions,
                     })
                   : availableTools;
-                const candidatePool = matched.length ? matched : availableTools;
+                const rawPool = matched.length ? matched : availableTools;
+                const candidatePool = [...rawPool].sort((a, b) => {
+                  const score = (s: string) => (s === "mcp" || s === "plugin" ? 0 : 1);
+                  return score(a.source) - score(b.source);
+                });
                 const toolDefs: ToolDefinition[] = candidatePool.slice(0, 16).map((t) => ({
                   type: "function",
                   function: {
@@ -443,6 +450,15 @@ export const POST = route(async (req) => {
               await finish(id, key, "done");
               send({ event: "task_completed", done: true });
               return;
+            }
+            if (loopOutcome.status === "clarification_needed" && loopOutcome.clarificationQuestion) {
+              send({ delta: loopOutcome.clarificationQuestion });
+              await finish(id, key, "done");
+              send({ event: "task_completed", done: true });
+              return;
+            }
+            if (loopOutcome.status === "cancelled") {
+              signal.throwIfAborted();
             }
             if (loopOutcome.evidenceDigest) {
               docsWithMemory.push(loopOutcome.evidenceDigest);
@@ -609,7 +625,9 @@ export const POST = route(async (req) => {
                   answer.text,
                   input.structured && last,
                   last ? proposal : undefined,
-                  verifiedResearch || verifiedToolNames.length > 0
+                  verifiedResearch ||
+                    pipeline.useAutonomousBrowserFlow ||
+                    verifiedToolNames.length > 0
                     ? {
                         allowSearchMentions:
                           Boolean(verifiedResearch) || verifiedToolNames.includes("web.search"),

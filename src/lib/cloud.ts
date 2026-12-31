@@ -325,16 +325,22 @@ export async function downloadArtifact(
   if (!user || !artifactId) {
     throw new Error("Sign in to download this artifact.");
   }
-  const response = await fetch(
-    `/api/artifacts?id=${encodeURIComponent(artifactId)}&download=1`,
-    {
+  const doFetch = () =>
+    fetch(`/api/artifacts?id=${encodeURIComponent(artifactId)}&download=1`, {
       method: "GET",
       cache: "no-store",
       headers: {
         "x-forge-user": user,
       },
-    },
-  );
+    });
+  let response = await doFetch();
+  if (response.status === 401) {
+    // Attempt one cookie refresh via /workspace before giving up on a long session.
+    await fetch("/workspace", { method: "GET", cache: "no-store", redirect: "manual" }).catch(
+      () => undefined,
+    );
+    response = await doFetch();
+  }
   if (!response.ok) {
     if (response.status === 412 && typeof window !== "undefined") {
       throw new Error("Your signed-in account changed. Reload the page to download.");

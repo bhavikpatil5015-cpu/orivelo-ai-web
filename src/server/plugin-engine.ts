@@ -125,8 +125,13 @@ export async function executePluginAction(params: {
     if (manifest.auth.type === "bearer" || manifest.auth.type === "oauth2") {
       headers.Authorization = `Bearer ${credential.trim()}`;
     } else if (manifest.auth.type === "api_key") {
-      const hName = manifest.auth.headerName || "X-API-Key";
-      if (!/^host|content-length|transfer-encoding$/i.test(hName)) {
+      const hName = (manifest.auth.headerName || "X-API-Key").trim();
+      if (
+        /^[A-Za-z0-9-]{1,64}$/.test(hName) &&
+        !/^(?:host|content-length|transfer-encoding|connection|cookie|proxy-authorization|content-type)$/i.test(
+          hName,
+        )
+      ) {
         const prefix = manifest.auth.prefix ? `${manifest.auth.prefix} ` : "";
         headers[hName] = `${prefix}${credential.trim()}`;
       }
@@ -161,6 +166,7 @@ export async function executePluginAction(params: {
   }
 
   let rawText = "";
+  let responseTruncated = false;
   if (res.body) {
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -171,6 +177,7 @@ export async function executePluginAction(params: {
         if (done) break;
         total += value.byteLength;
         if (total > MAX_PLUGIN_RESPONSE_BYTES) {
+          responseTruncated = true;
           await reader.cancel().catch(() => {});
           break;
         }
@@ -192,6 +199,14 @@ export async function executePluginAction(params: {
     throw new Problem(
       res.status === 401 || res.status === 403 ? res.status : 502,
       `Plugin "${manifest.name}" returned HTTP ${res.status}: ${redactSensitiveText(rawText, 120)}`,
+    );
+  }
+
+  if (responseTruncated) {
+    throw new Problem(
+      502,
+      `Plugin "${manifest.name}" response exceeded the ${Math.round(MAX_PLUGIN_RESPONSE_BYTES / 1024)} KiB safe limit. Narrow the query or use responsePath.`,
+      { code: "plugin_response_too_large" },
     );
   }
 

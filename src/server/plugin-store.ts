@@ -467,14 +467,14 @@ export async function updatePlugin(
 export async function deletePlugin(userId: string, id: string): Promise<boolean> {
   if (shouldUseSupabase()) {
     const db = await getDb();
-    const { error } = await db
+    const { error, count } = await db
       .from("user_plugins")
-      .delete()
+      .delete({ count: "exact" })
       .eq("user_id", userId)
       .eq("id", id);
     if (error) throw durableStorageError("plugin", error);
     MEM_PLUGINS.delete(key(userId, id));
-    return true;
+    return (count ?? 0) > 0;
   }
   requireTestMemoryFallback("plugin");
   return MEM_PLUGINS.delete(key(userId, id));
