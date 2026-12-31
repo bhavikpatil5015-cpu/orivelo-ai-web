@@ -587,8 +587,8 @@ export const POST = route(async (req) => {
                 }
                 throw stageErr;
               }
-              usedProvider = answer.providerUsed;
-              usedModelId = answer.modelUsed;
+              usedProvider = answer.providerUsed ?? usedProvider;
+              usedModelId = answer.modelUsed ?? usedModelId;
               if (paidModel && usedProvider !== "velona") send({ stage: "Velona unavailable; used existing free inference" });
               const resolvedIn =
                 typeof answer.input === "number"
