@@ -28,7 +28,7 @@ test("streaming fragments and tool aliases use safe fixed origin",async()=>{
   const a=new VelonaAdapter(config,async(p)=>{reserved=p;return true;},async(url,opts)=>{
     assert.equal(url,"https://velona.in/v1/chat/completions");assert.equal(opts.redirect,"error");
     sent=JSON.parse(opts.body);
-    const frames=[{choices:[{delta:{content:"Hi "}}]},{choices:[{delta:{content:"there",tool_calls:[{index:0,id:"call_a",function:{name:"orivelo_tool_0",arguments:"{\"x\":"}}]}}]},{choices:[{delta:{tool_calls:[{index:0,function:{arguments:"1}"}}]}}]},{choices:[],usage:{prompt_tokens:7,completion_tokens:9}}];
+    const frames=[{choices:[{delta:{content:"Hi "}}]},{choices:[{delta:{content:"there",tool_calls:[{index:0,id:"call_a",function:{name:"orivelo_tool_0",arguments:"{\"x\":"}}]}}]},{choices:[{delta:{tool_calls:[{index:0,function:{arguments:"1}"}}]}}]},{choices:[{delta:{},finish_reason:"tool_calls"}]},{choices:[],usage:{prompt_tokens:7,completion_tokens:9}}];
     return new Response(frames.map(x=>"data: "+JSON.stringify(x)+"\n\n").join("")+"data: [DONE]\n\n");
   });
   const result=await a.complete(model,messages,signal,s=>seen.push(s),{tools:[{type:"function",function:{name:"code.analyze",description:"test",parameters:{type:"object"}}}]});
@@ -44,3 +44,5 @@ test("reserve estimates enforce context and minimum paise",()=>{
   assert.ok(reserveEstimate(model,messages,[]).paise>=1);
   assert.throws(()=>reserveEstimate({...model,contextLimit:1},messages,[]),ProviderUnavailable);
 });
+
+test("tool fragments without tool_calls finish reason are rejected",async()=>{const a=new VelonaAdapter(config,async()=>true,async()=>new Response('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"orivelo_tool_0","arguments":"{}"}}]},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'));await assert.rejects(a.complete(model,messages,signal,()=>{},{tools:[{type:"function",function:{name:"code.analyze",description:"test",parameters:{}}}]}),/did not finish safely/);});
