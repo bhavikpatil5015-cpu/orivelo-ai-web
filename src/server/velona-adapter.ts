@@ -128,7 +128,7 @@ export class VelonaAdapter implements InferenceProvider {
     if (!response.body) throw new Error("Velona response missing stream.");
     const reader = response.body.getReader(), decoder = new TextDecoder();
     const calls = new Map<number, {id:string; name:string; args:string}>();
-    let buffer = "", text = "", input: number | null = null, output: number | null = null, done = false;
+    let buffer = "", text = "", input: number | null = null, output: number | null = null, done = false, finish: string | null = null;
     function line(raw: string) {
       if (!raw.startsWith("data:")) return;
       const data = raw.slice(5).trim();
@@ -140,6 +140,7 @@ export class VelonaAdapter implements InferenceProvider {
       if (Number.isSafeInteger(usage.prompt_tokens) && Number(usage.prompt_tokens) >= 0) input = Number(usage.prompt_tokens);
       if (Number.isSafeInteger(usage.completion_tokens) && Number(usage.completion_tokens) >= 0) output = Number(usage.completion_tokens);
       const choice = obj(Array.isArray(chunk.choices) ? chunk.choices[0] : null), d = obj(choice.delta);
+      if (typeof choice.finish_reason === "string") finish = choice.finish_reason;
       if (typeof d.content === "string") {
         text += d.content;
         if (text.length > 100000) throw new Error("Velona output too large.");
@@ -167,6 +168,8 @@ export class VelonaAdapter implements InferenceProvider {
         for (const l of lines) { line(l.trimEnd()); if (done) break; }
       }
       if (!done) throw new Error("Velona stream interrupted.");
+      if (calls.size && finish !== "tool_calls") throw new Error("Velona tool calls did not finish safely.");
+      if (!calls.size && finish !== "stop") throw new Error("Velona response incomplete or filtered.");
       const toolCalls: ToolCallRecord[] = [...calls.entries()].sort((a,b)=>a[0]-b[0]).map(([i,c])=>{
         const name = aliases.get(c.name);
         if (!name) throw new Error("Unregistered tool requested.");
