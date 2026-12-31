@@ -44,6 +44,7 @@ import {
   sanitizeRouteEventPayload,
 } from "@/server/route-engine";
 import { isFreeOnlyMode } from "@/server/providers";
+import { isVelonaSelection, selectVelonaModel } from "@/server/velona-provider";
 import {
   checkAccountWideWorkersAiQuota,
   isWorkersAiAvailable,
@@ -152,6 +153,9 @@ export const POST = route(async (req) => {
     { catalog: catalogModels, signal: req.signal },
   );
   const routeDecision = routePlanInitial.decision;
+  const paidModel = isVelonaSelection(input.model)
+    ? await selectVelonaModel(input.model!, routeDecision.classification, req.signal, input.kind === "agent")
+    : null;
   // Load user-specific dynamic memory, external tool registries, and attachment text in parallel.
   const toolEngine = new UniversalToolEngine();
   const [relevantMemories, mcpReg, pluginReg, preloadedDocs] = await Promise.all([
@@ -213,7 +217,7 @@ export const POST = route(async (req) => {
     hasExternalTools,
     hasFiles: input.files.length > 0,
   });
-  const useAgentToolLoop = Boolean(workersAiReady) && toolIntent.shouldLoop;
+  const useAgentToolLoop = Boolean(workersAiReady || paidModel) && toolIntent.shouldLoop;
   const pipeline = orchestrate(input, history, {
     classification: routeDecision.classification,
     toolStatus,
@@ -224,7 +228,7 @@ export const POST = route(async (req) => {
     checkResearchAccess(pipeline.web);
   }
 
-  if (!pipeline.web && !workersAiReady) {
+  if (!pipeline.web && !workersAiReady && !paidModel) {
     throw new Problem(503, "Workers AI binding (AI) unavailable.", {
       code: "unconfigured",
     });
@@ -288,7 +292,7 @@ export const POST = route(async (req) => {
             route: {
               category: routeDiag.category,
               pipeline: routeDiag.pipeline,
-              selectedModel: routeDiag.selectedModel,
+              selectedModel: paidModel?.id ?? routeDiag.selectedModel,
             },
           });
           if (history.length > 0) {
@@ -376,7 +380,7 @@ export const POST = route(async (req) => {
                   () => {},
                   false,
                   id,
-                  DEFAULT_WORKERS_AI_MODEL,
+                  paidModel?.id ?? DEFAULT_WORKERS_AI_MODEL,
                   { tools: toolDefs, toolChoice: "auto", actionTurn: true, allowContinuation: false },
                 );
                 const calls = (planResp.toolCalls ?? []).slice(0, 4).map((tc, idx) => {
@@ -472,14 +476,14 @@ export const POST = route(async (req) => {
               .join(". "),
             signal,
             send,
-            Boolean(workersAiReady),
+            Boolean(workersAiReady || paidModel),
             async (label, messages, last, step, proposal, verifiedResearch) => {
               send({ stage: label, step });
               const base = { user_id: id, task_id: key, step };
               const stageAssignment = routeDecision.workflowStages[step];
               const stageModel =
-                stageAssignment?.model ?? routeDecision.selectedModel;
-              const useRouteFallback = Boolean(hasFreeRouteModel && stageModel);
+                paidModel ?? stageAssignment?.model ?? routeDecision.selectedModel;
+              const useRouteFallback = Boolean(!paidModel && hasFreeRouteModel && stageModel);
               const enableThinking =
                 routeDecision.classification.complexity === "high" &&
                 (routeDecision.classification.category === "reasoning" ||
@@ -545,7 +549,7 @@ export const POST = route(async (req) => {
                       onDelta,
                       input.structured && last,
                       id,
-                      DEFAULT_WORKERS_AI_MODEL,
+                      paidModel?.id ?? DEFAULT_WORKERS_AI_MODEL,
                       {
                         taskCategory: routeDecision.classification.category,
                         onUsage: (u) => {
@@ -583,6 +587,9 @@ export const POST = route(async (req) => {
                 }
                 throw stageErr;
               }
+              usedProvider = answer.providerUsed;
+              usedModelId = answer.modelUsed;
+              if (paidModel && usedProvider !== "velona") send({ stage: "Velona unavailable; used existing free inference" });
               const resolvedIn =
                 typeof answer.input === "number"
                   ? answer.input
