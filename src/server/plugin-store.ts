@@ -2,7 +2,11 @@
  * Orivelo AI — Plugin Store (Per-User Private & Public Plugin Registry)
  *
  * Stores user-installed plugin manifests and AES-256-GCM encrypted credentials
- * in Supabase (`public.user_plugins`) with safe isolate-memory fallback.
+ * in Supabase (`public.user_plugins`) with:
+ * - Zero credential column exposure for non-owned public plugins
+ * - Durable OAuth token bundles with automatic refresh, rotation & singleflight lock
+ * - Zero N+1 registration queries
+ * - Zero silent isolate-memory fallback in production
  */
 
 import {
@@ -13,6 +17,18 @@ import {
 } from "../lib/plugins.ts";
 import type { ToolPermissionPolicy } from "../lib/tools.ts";
 import { validateBrowserUrl } from "./browser-security.ts";
+import {
+  decryptOAuthTokenBundle,
+  encryptOAuthTokenBundle,
+  isOAuthTokenExpiringSoon,
+  refreshOAuthAccessToken,
+  type OAuthTokenBundle,
+} from "./oauth-store.ts";
+import {
+  durableStorageError,
+  isDurableStorageRequired,
+  isSupabaseConfigured,
+} from "./persistence.ts";
 import { buildPluginRegisteredTools } from "./plugin-engine.ts";
 import { Problem } from "./security.ts";
 import type { UniversalToolEngine } from "./tool-engine.ts";
@@ -24,7 +40,10 @@ interface InternalPluginRecord {
   visibility: "private" | "public";
   manifest: OriveloPluginManifest;
   encryptedCredential?: string;
+  encryptedOAuthTokens?: string;
   oauthExpiresAt?: string | null;
+  oauthScopes: string[];
+  oauthTokenVersion: number;
   actionPermissions: Record<string, ToolPermissionPolicy>;
   enabled: boolean;
   usageCount: number;
@@ -33,35 +52,34 @@ interface InternalPluginRecord {
   updatedAt: string;
 }
 
+const PUBLIC_PLUGIN_COLUMNS =
+  "id,user_id,visibility,manifest_json,oauth_expires_at,oauth_scopes,action_permissions_json,enabled,usage_count,last_used_at,created_at,updated_at";
+
 const MEM_PLUGINS = new Map<string, InternalPluginRecord>();
-let dbCooldownUntil = 0;
+const REFRESH_INFLIGHT = new Map<string, Promise<string>>();
 
 export function resetPluginStoreForTests(): void {
   MEM_PLUGINS.clear();
-  dbCooldownUntil = 0;
+  REFRESH_INFLIGHT.clear();
 }
 
 function key(userId: string, id: string): string {
   return `${userId}:${id}`;
 }
 
-function canUseSupabase(): boolean {
-  return Boolean(process.env.SUPABASE_SECRET_KEY) && Date.now() >= dbCooldownUntil;
+function shouldUseSupabase(): boolean {
+  return isSupabaseConfigured();
+}
+
+function requireTestMemoryFallback(resource: string): void {
+  if (isDurableStorageRequired()) {
+    throw durableStorageError(resource);
+  }
 }
 
 async function getDb() {
   const { database } = await import("./database.ts");
   return database();
-}
-
-function handleMissingTable(err: unknown): boolean {
-  const obj = err && typeof err === "object" ? (err as { code?: string; message?: string }) : {};
-  const missing =
-    obj.code === "PGRST205" ||
-    obj.code === "42P01" ||
-    /relation .* does not exist|could not find the table/i.test(obj.message ?? "");
-  if (missing) dbCooldownUntil = Date.now() + 5 * 60_000;
-  return missing;
 }
 
 function toInternal(row: Record<string, unknown>): InternalPluginRecord {
@@ -71,7 +89,11 @@ function toInternal(row: Record<string, unknown>): InternalPluginRecord {
     visibility: row.visibility === "public" ? "public" : "private",
     manifest: row.manifest_json as OriveloPluginManifest,
     encryptedCredential: typeof row.encrypted_credential === "string" ? row.encrypted_credential : undefined,
+    encryptedOAuthTokens:
+      typeof row.encrypted_oauth_tokens === "string" ? row.encrypted_oauth_tokens : undefined,
     oauthExpiresAt: typeof row.oauth_expires_at === "string" ? row.oauth_expires_at : null,
+    oauthScopes: Array.isArray(row.oauth_scopes) ? row.oauth_scopes.map(String) : [],
+    oauthTokenVersion: Number(row.oauth_token_version ?? 0),
     actionPermissions:
       row.action_permissions_json && typeof row.action_permissions_json === "object"
         ? (row.action_permissions_json as Record<string, ToolPermissionPolicy>)
@@ -86,6 +108,7 @@ function toInternal(row: Record<string, unknown>): InternalPluginRecord {
 
 function toPublic(rec: InternalPluginRecord, viewerId: string): PluginPublicRecord {
   const isOwner = rec.userId === viewerId;
+  const hasSecret = Boolean(rec.encryptedCredential || rec.encryptedOAuthTokens);
   return {
     id: rec.id,
     manifest: rec.manifest,
@@ -93,9 +116,11 @@ function toPublic(rec: InternalPluginRecord, viewerId: string): PluginPublicReco
     visibility: rec.visibility,
     ownerId: rec.userId,
     isOwner,
-    hasCredential: isOwner && Boolean(rec.encryptedCredential),
-    credentialPreview: isOwner && rec.encryptedCredential ? "••••" : null,
+    hasCredential: isOwner && hasSecret,
+    credentialPreview: isOwner && hasSecret ? "••••" : null,
     oauthExpiresAt: isOwner ? (rec.oauthExpiresAt ?? null) : null,
+    oauthScopes: isOwner ? rec.oauthScopes : [],
+    oauthConnected: isOwner && rec.manifest.auth.type === "oauth2" && hasSecret,
     actionPermissions: isOwner ? rec.actionPermissions : {},
     usageCount: rec.usageCount,
     lastUsedAt: rec.lastUsedAt,
@@ -106,62 +131,91 @@ function toPublic(rec: InternalPluginRecord, viewerId: string): PluginPublicReco
 
 async function persistPlugin(rec: InternalPluginRecord): Promise<void> {
   rec.updatedAt = new Date().toISOString();
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const { error } = await db.from("user_plugins").upsert(
-        {
-          id: rec.id,
-          user_id: rec.userId,
-          visibility: rec.visibility,
-          manifest_json: rec.manifest,
-          encrypted_credential: rec.encryptedCredential ?? null,
-          oauth_expires_at: rec.oauthExpiresAt ?? null,
-          action_permissions_json: rec.actionPermissions,
-          enabled: rec.enabled,
-          usage_count: rec.usageCount,
-          last_used_at: rec.lastUsedAt ?? null,
-          updated_at: rec.updatedAt,
-        },
-        { onConflict: "user_id,id" },
-      );
-      if (!error) return;
-      if (!handleMissingTable(error)) throw new Problem(503, "Failed to save plugin.");
-    } catch (err) {
-      if (err instanceof Problem) throw err;
-    }
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { error } = await db.from("user_plugins").upsert(
+      {
+        id: rec.id,
+        user_id: rec.userId,
+        visibility: rec.visibility,
+        manifest_json: rec.manifest,
+        encrypted_credential: rec.encryptedCredential ?? null,
+        encrypted_oauth_tokens: rec.encryptedOAuthTokens ?? null,
+        oauth_expires_at: rec.oauthExpiresAt ?? null,
+        oauth_scopes: rec.oauthScopes,
+        oauth_token_version: rec.oauthTokenVersion,
+        action_permissions_json: rec.actionPermissions,
+        enabled: rec.enabled,
+        usage_count: rec.usageCount,
+        last_used_at: rec.lastUsedAt ?? null,
+        updated_at: rec.updatedAt,
+      },
+      { onConflict: "user_id,id" },
+    );
+    if (error) throw durableStorageError("plugins", error);
+    return;
   }
+  requireTestMemoryFallback("plugins");
   MEM_PLUGINS.set(key(rec.userId, rec.id), rec);
+}
+
+async function listOwnedInternal(userId: string): Promise<InternalPluginRecord[]> {
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { data, error } = await db
+      .from("user_plugins")
+      .select("*")
+      .eq("user_id", userId)
+      .order("updated_at", { ascending: false });
+    if (error) throw durableStorageError("plugins", error);
+    return Array.isArray(data) ? data.map((r) => toInternal(r as Record<string, unknown>)) : [];
+  }
+  requireTestMemoryFallback("plugins");
+  const out: InternalPluginRecord[] = [];
+  for (const rec of MEM_PLUGINS.values()) {
+    if (rec.userId === userId) out.push(rec);
+  }
+  return out;
 }
 
 export async function listUserPlugins(
   userId: string,
   options: { includePublic?: boolean } = {},
 ): Promise<PluginPublicRecord[]> {
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const query = options.includePublic
-        ? db
-            .from("user_plugins")
-            .select("*")
-            .or(`user_id.eq.${userId},visibility.eq.public`)
-            .order("updated_at", { ascending: false })
-        : db
-            .from("user_plugins")
-            .select("*")
-            .eq("user_id", userId)
-            .order("updated_at", { ascending: false });
-      const { data, error } = await query;
-      if (error) {
-        if (!handleMissingTable(error)) throw new Problem(503, "Failed to load plugins.");
-      } else if (Array.isArray(data)) {
-        return data.map((r) => toPublic(toInternal(r as Record<string, unknown>), userId));
-      }
-    } catch (err) {
-      if (err instanceof Problem) throw err;
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    if (!options.includePublic) {
+      const owned = await listOwnedInternal(userId);
+      return owned.map((r) => toPublic(r, userId));
     }
+    // Fetch owned rows (credential presence flags only via server) and public rows
+    // WITHOUT selecting any encrypted credential columns for other users' plugins.
+    const [ownedRes, publicRes] = await Promise.all([
+      db
+        .from("user_plugins")
+        .select("*")
+        .eq("user_id", userId)
+        .order("updated_at", { ascending: false }),
+      db
+        .from("user_plugins")
+        .select(PUBLIC_PLUGIN_COLUMNS)
+        .eq("visibility", "public")
+        .eq("enabled", true)
+        .neq("user_id", userId)
+        .order("updated_at", { ascending: false })
+        .limit(50),
+    ]);
+    if (ownedRes.error) throw durableStorageError("plugins", ownedRes.error);
+    if (publicRes.error) throw durableStorageError("public plugins", publicRes.error);
+    const owned = Array.isArray(ownedRes.data)
+      ? ownedRes.data.map((r) => toPublic(toInternal(r as Record<string, unknown>), userId))
+      : [];
+    const pub = Array.isArray(publicRes.data)
+      ? publicRes.data.map((r) => toPublic(toInternal(r as Record<string, unknown>), userId))
+      : [];
+    return [...owned, ...pub];
   }
+  requireTestMemoryFallback("plugins");
   const out: PluginPublicRecord[] = [];
   for (const rec of MEM_PLUGINS.values()) {
     if (rec.userId === userId || (options.includePublic && rec.visibility === "public" && rec.enabled)) {
@@ -172,27 +226,139 @@ export async function listUserPlugins(
 }
 
 async function getOwnedInternal(userId: string, id: string): Promise<InternalPluginRecord | null> {
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const { data, error } = await db
-        .from("user_plugins")
-        .select("*")
-        .eq("user_id", userId)
-        .eq("id", id)
-        .maybeSingle();
-      if (error) {
-        if (!handleMissingTable(error)) throw new Problem(503, "Failed to load plugin.");
-      } else if (data) {
-        return toInternal(data as Record<string, unknown>);
-      } else {
-        return null;
-      }
-    } catch (err) {
-      if (err instanceof Problem) throw err;
-    }
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { data, error } = await db
+      .from("user_plugins")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("id", id)
+      .maybeSingle();
+    if (error) throw durableStorageError("plugin", error);
+    return data ? toInternal(data as Record<string, unknown>) : null;
   }
+  requireTestMemoryFallback("plugin");
   return MEM_PLUGINS.get(key(userId, id)) ?? null;
+}
+
+export async function getOwnedPlugin(userId: string, id: string): Promise<PluginPublicRecord | null> {
+  const rec = await getOwnedInternal(userId, id);
+  return rec ? toPublic(rec, userId) : null;
+}
+
+async function refreshPluginOAuthSingleflight(
+  rec: InternalPluginRecord,
+  bundle: OAuthTokenBundle,
+  fetchImpl?: typeof fetch,
+): Promise<string> {
+  const lockKey = `${rec.userId}:plugin:${rec.id}`;
+  const inflight = REFRESH_INFLIGHT.get(lockKey);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const authMeta = rec.manifest.auth.type === "oauth2" ? rec.manifest.auth : null;
+    const tokenUrl = bundle.tokenUrl ?? authMeta?.tokenUrl;
+    const clientId = bundle.clientId ?? authMeta?.clientId;
+    if (!bundle.refreshToken || !tokenUrl || !clientId) {
+      throw new Problem(401, `Plugin "${rec.manifest.name}" OAuth token expired. Reconnect in Settings → Integrations.`, {
+        code: "oauth_refresh_failed",
+      });
+    }
+    if (shouldUseSupabase()) {
+      const db = await getDb();
+      await db
+        .from("user_plugins")
+        .update({ oauth_refresh_lock_until: new Date(Date.now() + 20_000).toISOString() })
+        .eq("user_id", rec.userId)
+        .eq("id", rec.id)
+        .eq("oauth_token_version", rec.oauthTokenVersion);
+    }
+    try {
+      const refreshed = await refreshOAuthAccessToken({
+        tokenUrl,
+        clientId,
+        clientSecret: bundle.clientSecret,
+        refreshToken: bundle.refreshToken,
+        previousScopes: bundle.scopes ?? rec.oauthScopes,
+        fetchImpl,
+      });
+      rec.encryptedOAuthTokens = await encryptOAuthTokenBundle(
+        rec.userId,
+        `plugin:${rec.id}`,
+        refreshed,
+      );
+      rec.encryptedCredential = undefined;
+      rec.oauthExpiresAt = refreshed.expiresAt;
+      rec.oauthScopes = refreshed.scopes ?? rec.oauthScopes;
+      rec.oauthTokenVersion += 1;
+      await persistPlugin(rec);
+      if (shouldUseSupabase()) {
+        const db = await getDb();
+        await db
+          .from("user_plugins")
+          .update({ oauth_refresh_lock_until: null })
+          .eq("user_id", rec.userId)
+          .eq("id", rec.id);
+      }
+      return refreshed.accessToken;
+    } catch (err) {
+      if (shouldUseSupabase()) {
+        const db = await getDb();
+        await db
+          .from("user_plugins")
+          .update({ oauth_refresh_lock_until: null })
+          .eq("user_id", rec.userId)
+          .eq("id", rec.id);
+      }
+      throw err;
+    }
+  })().finally(() => {
+    REFRESH_INFLIGHT.delete(lockKey);
+  });
+
+  REFRESH_INFLIGHT.set(lockKey, task);
+  return task;
+}
+
+async function resolvePluginCredential(
+  rec: InternalPluginRecord,
+  options: { forceRefresh?: boolean; fetchImpl?: typeof fetch } = {},
+): Promise<string | undefined> {
+  if (rec.manifest.auth.type === "oauth2" && rec.encryptedOAuthTokens) {
+    const bundle = await decryptOAuthTokenBundle(
+      rec.userId,
+      `plugin:${rec.id}`,
+      rec.encryptedOAuthTokens,
+    );
+    const shouldRefresh =
+      options.forceRefresh || isOAuthTokenExpiringSoon(bundle.expiresAt ?? rec.oauthExpiresAt);
+    if (shouldRefresh && bundle.refreshToken) {
+      return refreshPluginOAuthSingleflight(rec, bundle, options.fetchImpl);
+    }
+    return bundle.accessToken;
+  }
+  if (!rec.encryptedCredential) return undefined;
+  return decryptSecret(rec.encryptedCredential, {
+    userId: rec.userId,
+    purpose: "plugin_auth",
+    recordId: rec.id,
+  });
+}
+
+export async function savePluginOAuthTokens(
+  userId: string,
+  id: string,
+  tokens: OAuthTokenBundle,
+): Promise<PluginPublicRecord> {
+  const rec = await getOwnedInternal(userId, id);
+  if (!rec) throw new Problem(404, "Plugin not found.");
+  rec.encryptedOAuthTokens = await encryptOAuthTokenBundle(userId, `plugin:${id}`, tokens);
+  rec.encryptedCredential = undefined;
+  rec.oauthExpiresAt = tokens.expiresAt;
+  rec.oauthScopes = tokens.scopes ?? rec.oauthScopes;
+  rec.oauthTokenVersion += 1;
+  await persistPlugin(rec);
+  return toPublic(rec, userId);
 }
 
 export async function installPlugin(
@@ -247,6 +413,8 @@ export async function installPlugin(
     manifest,
     encryptedCredential,
     oauthExpiresAt: options.oauthExpiresAt ?? null,
+    oauthScopes: manifest.auth.type === "oauth2" ? manifest.auth.scopes : [],
+    oauthTokenVersion: 0,
     actionPermissions,
     enabled: options.enabled ?? true,
     usageCount: 0,
@@ -280,65 +448,63 @@ export async function updatePlugin(
   }
   if (patch.revokeCredential) {
     rec.encryptedCredential = undefined;
+    rec.encryptedOAuthTokens = undefined;
     rec.oauthExpiresAt = null;
+    rec.oauthScopes = [];
   } else if (patch.credential && patch.credential.trim()) {
     rec.encryptedCredential = await encryptSecret(patch.credential.trim(), {
       userId,
       purpose: "plugin_auth",
       recordId: rec.id,
     });
+    rec.encryptedOAuthTokens = undefined;
+    rec.oauthExpiresAt = null;
   }
   await persistPlugin(rec);
   return toPublic(rec, userId);
 }
 
 export async function deletePlugin(userId: string, id: string): Promise<boolean> {
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const { error } = await db
-        .from("user_plugins")
-        .delete()
-        .eq("user_id", userId)
-        .eq("id", id);
-      if (!error) {
-        MEM_PLUGINS.delete(key(userId, id));
-        return true;
-      }
-      if (!handleMissingTable(error)) throw new Problem(503, "Failed to uninstall plugin.");
-    } catch (err) {
-      if (err instanceof Problem) throw err;
-    }
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { error } = await db
+      .from("user_plugins")
+      .delete()
+      .eq("user_id", userId)
+      .eq("id", id);
+    if (error) throw durableStorageError("plugin", error);
+    MEM_PLUGINS.delete(key(userId, id));
+    return true;
   }
+  requireTestMemoryFallback("plugin");
   return MEM_PLUGINS.delete(key(userId, id));
 }
 
+/**
+ * Registers all enabled plugin tools belonging to `userId` into a UniversalToolEngine.
+ * Uses a SINGLE database query (eliminates the previous N+1 pattern).
+ */
 export async function registerUserPluginTools(
   userId: string,
   engine: UniversalToolEngine,
   options: { fetchImpl?: typeof fetch } = {},
 ): Promise<{ pluginCount: number; toolCount: number; permissions: Record<string, ToolPermissionPolicy> }> {
-  const list = await listUserPlugins(userId, { includePublic: false });
+  const internals = await listOwnedInternal(userId);
   let pluginCount = 0;
   let toolCount = 0;
   const permissions: Record<string, ToolPermissionPolicy> = {};
 
-  for (const pub of list) {
-    if (!pub.enabled) continue;
-    const internal = await getOwnedInternal(userId, pub.id);
-    if (!internal) continue;
+  for (const internal of internals) {
+    if (!internal.enabled) continue;
     pluginCount += 1;
     const built = buildPluginRegisteredTools({
       manifest: internal.manifest,
       actionPermissions: internal.actionPermissions,
-      resolveCredential: async () => {
-        if (!internal.encryptedCredential) return undefined;
-        return decryptSecret(internal.encryptedCredential, {
-          userId,
-          purpose: "plugin_auth",
-          recordId: internal.id,
-        });
-      },
+      resolveCredential: (opts) =>
+        resolvePluginCredential(internal, {
+          forceRefresh: opts?.forceRefresh,
+          fetchImpl: options.fetchImpl,
+        }),
       onUsed: async () => {
         internal.usageCount += 1;
         internal.lastUsedAt = new Date().toISOString();

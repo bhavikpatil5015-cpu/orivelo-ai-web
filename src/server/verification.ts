@@ -35,10 +35,11 @@ export function verify(
   const hasVerifiedExternalTool = Boolean(
     options?.verifiedTools?.some((t) => t.startsWith("mcp.") || t.startsWith("plugin.")),
   );
+  const hasVerifiedDocGen = Boolean(options?.verifiedTools?.includes("document.generate"));
   const forbidden = (s: string) =>
     unsupportedInfraOnly.test(s) ||
     unsupportedTestRunOnly.test(s) ||
-    (!hasVerifiedExternalTool && unsupportedFileEdits.test(s)) ||
+    (!hasVerifiedExternalTool && !hasVerifiedDocGen && unsupportedFileEdits.test(s)) ||
     (!options?.allowBrowserMentions && unsupportedBrowser.test(s)) ||
     (!options?.allowSearchMentions && unsupportedWithSearch.test(s));
 

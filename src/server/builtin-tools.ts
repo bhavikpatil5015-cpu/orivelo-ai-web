@@ -5,7 +5,7 @@
  * memory-store, coding-intelligence, artifact generation) with zero duplication.
  */
 
-import { generateSafeCsv, compareDocuments } from "../lib/file-intelligence.ts";
+import { generateSafeCsv, compareDocuments, parseCsvRows } from "../lib/file-intelligence.ts";
 import { analyzeCodeStatic } from "./coding-intelligence.ts";
 import { extractWebpage } from "./browser-extract.ts";
 import { runBrowserTask } from "./browser-agent.ts";
@@ -279,7 +279,14 @@ export function registerBuiltinTools(
       let mimeType = "text/markdown; charset=utf-8";
       if (fmt === "json") {
         mimeType = "application/json; charset=utf-8";
-        const parsed = JSON.parse(finalContent);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(finalContent);
+        } catch (err) {
+          throw new Error(
+            `Invalid JSON content for document.generate: ${err instanceof Error ? err.message : "parse error"}`,
+          );
+        }
         finalContent = JSON.stringify(parsed, null, 2);
       } else if (fmt === "csv") {
         mimeType = "text/csv; charset=utf-8";
@@ -294,6 +301,11 @@ export function registerBuiltinTools(
           const headers = Object.keys(maybeJson[0] as Record<string, unknown>);
           const rows = maybeJson.map((r) => headers.map((h) => (r as Record<string, unknown>)[h] as string | number | null));
           finalContent = generateSafeCsv(headers, rows);
+        } else {
+          const parsedCsv = parseCsvRows(finalContent, 2000);
+          if (parsedCsv.headers.length > 0) {
+            finalContent = generateSafeCsv(parsedCsv.headers, parsedCsv.rows);
+          }
         }
       }
       const artifact = await saveGeneratedArtifact(ctx.userId, {
@@ -306,11 +318,14 @@ export function registerBuiltinTools(
         data: {
           artifactId: artifact.id,
           name: artifact.name,
+          format: fmt,
           bytes: artifact.bytes,
           mimeType: artifact.mimeType,
-          downloadUrl: `/api/artifacts?id=${artifact.id}&download=1`,
+          sha256: artifact.sha256,
+          expiresAt: artifact.expiresAt ?? null,
+          authenticatedDownload: true,
         },
-        summary: `Generated ${artifact.name} (${artifact.bytes} bytes).`,
+        summary: `Generated downloadable ${fmt.toUpperCase()} artifact "${artifact.name}" (${artifact.bytes} bytes).`,
         verified: true,
       };
     },

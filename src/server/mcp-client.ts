@@ -2,8 +2,10 @@
  * Orivelo AI — Standards-Compliant Remote MCP Client (JSON-RPC 2.0)
  *
  * Supports remote Streamable HTTP (`application/json` & `text/event-stream`),
- * protocol version `2025-03-26`, dynamic discovery of tools/resources/prompts,
- * schema validation, prompt-injection stripping, and strict SSRF protection.
+ * protocol versions `2025-03-26` (and `2024-11-05` fallback negotiation),
+ * dynamic discovery of tools/resources/prompts, session reuse with 404 recovery,
+ * prompt-injection stripping, cross-origin credential leak prevention, and
+ * strict SSRF protection.
  *
  * Local `localhost` / private IPs are ALWAYS blocked. Local MCP servers must
  * be exposed only via an explicitly configured HTTPS remote bridge.
@@ -23,6 +25,46 @@ import { fenceUntrustedText } from "./ssrf.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const DEFAULT_TIMEOUT_MS = 12_000;
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
+
+// Bounded in-isolate cache of negotiated non-secret MCP session IDs keyed by userId:serverId.
+const SESSION_CACHE = new Map<string, { sessionId: string; url: string; updatedAt: number }>();
+const MAX_SESSION_CACHE = 64;
+const SESSION_TTL_MS = 15 * 60_000;
+
+export function invalidateMcpSession(userId: string, serverId: string): void {
+  SESSION_CACHE.delete(`${userId}:${serverId}`);
+}
+
+export function getCachedMcpSession(userId: string, serverId: string, url: string): string | undefined {
+  const key = `${userId}:${serverId}`;
+  const hit = SESSION_CACHE.get(key);
+  if (!hit) return undefined;
+  if (hit.url !== url || Date.now() - hit.updatedAt > SESSION_TTL_MS) {
+    SESSION_CACHE.delete(key);
+    return undefined;
+  }
+  return hit.sessionId;
+}
+
+export function setCachedMcpSession(
+  userId: string,
+  serverId: string,
+  url: string,
+  sessionId: string | undefined,
+): void {
+  const key = `${userId}:${serverId}`;
+  if (!sessionId) {
+    SESSION_CACHE.delete(key);
+    return;
+  }
+  SESSION_CACHE.set(key, { sessionId, url, updatedAt: Date.now() });
+  while (SESSION_CACHE.size > MAX_SESSION_CACHE) {
+    const oldest = SESSION_CACHE.keys().next().value;
+    if (!oldest) break;
+    SESSION_CACHE.delete(oldest);
+  }
+}
 
 export interface McpAuthCredentials {
   type: "none" | "bearer" | "header" | "oauth";
@@ -54,7 +96,10 @@ function stripUntrustedMeta(raw: unknown, maxLen: number): string {
   return redactSensitiveText(
     raw
       .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
-      .replace(/<\/?(?:system|assistant|tool_call|think)[^>]*>/gi, "[STRIPPED]"),
+      .replace(
+        /<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>|\[\/?(?:UNTRUSTED_DATA|INST|SYS)\]|<<\/?SYS>>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi,
+        "[STRIPPED]",
+      ),
     maxLen,
   ).trim();
 }
@@ -83,7 +128,9 @@ async function readBoundedBody(res: Response, maxBytes: number): Promise<string>
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Problem(502, "MCP server response exceeded safe size limit.");
+        throw new Problem(502, "MCP server response exceeded safe size limit.", {
+          code: "mcp_response_too_large",
+        });
       }
       chunks.push(value);
     }
@@ -126,6 +173,7 @@ export async function mcpJsonRpcRequest(
   isNotification = false,
 ): Promise<{ result: unknown; sessionId?: string }> {
   const safeUrl = validateMcpEndpointUrl(opts.url);
+  const initialOrigin = new URL(safeUrl).origin;
   const fetchFn = opts.fetchImpl ?? fetch;
   const timeoutMs = Math.max(2000, Math.min(25_000, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS));
   const id = isNotification ? undefined : ++rpcSeq;
@@ -137,12 +185,16 @@ export async function mcpJsonRpcRequest(
   };
   if (opts.sessionId) headers["Mcp-Session-Id"] = opts.sessionId;
 
+  const hasAuthHeader = Boolean(opts.auth.token);
   if (opts.auth.token) {
     if (opts.auth.type === "bearer" || opts.auth.type === "oauth") {
       headers.Authorization = `Bearer ${opts.auth.token}`;
     } else if (opts.auth.type === "header") {
       const name = opts.auth.headerName?.trim() || "X-API-Key";
-      if (/^[A-Za-z0-9-]{1,64}$/.test(name) && !/^host|content-length$/i.test(name)) {
+      if (
+        /^[A-Za-z0-9-]{1,64}$/.test(name) &&
+        !/^(?:host|content-length|transfer-encoding|connection|cookie)$/i.test(name)
+      ) {
         headers[name] = opts.auth.token;
       }
     }
@@ -158,23 +210,45 @@ export async function mcpJsonRpcRequest(
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
 
-  // Manual redirects prevent redirect-based SSRF to internal networks.
+  // Manual redirects prevent redirect-based SSRF AND cross-origin credential leaks.
   let currentUrl = safeUrl;
   let res: Response | null = null;
   for (let hop = 0; hop <= 2; hop++) {
     currentUrl = validateMcpEndpointUrl(currentUrl);
-    res = await fetchFn(currentUrl, {
-      method: "POST",
-      headers,
-      body: payload,
-      redirect: "manual",
-      signal,
-    });
+    if (hasAuthHeader && new URL(currentUrl).origin !== initialOrigin) {
+      throw new Problem(502, "MCP server attempted a cross-origin redirect; blocked to protect credentials.", {
+        code: "mcp_redirect_blocked",
+      });
+    }
+    try {
+      res = await fetchFn(currentUrl, {
+        method: "POST",
+        headers,
+        body: payload,
+        redirect: "manual",
+        signal,
+      });
+    } catch (err) {
+      const isTimeout =
+        (err instanceof DOMException && err.name === "TimeoutError") ||
+        (timeoutSignal.aborted && !opts.signal?.aborted);
+      if (isTimeout) {
+        throw new Problem(504, `MCP server timed out after ${timeoutMs}ms.`, {
+          code: "mcp_timeout",
+        });
+      }
+      if (opts.signal?.aborted) throw err;
+      throw new Problem(502, "Unable to reach remote MCP server.", {
+        code: "mcp_unreachable",
+      });
+    }
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
       await res.body?.cancel().catch(() => {});
       if (!loc || hop === 2) {
-        throw new Problem(502, "MCP server redirect limit exceeded.");
+        throw new Problem(502, "MCP server redirect limit exceeded.", {
+          code: "mcp_redirect_blocked",
+        });
       }
       currentUrl = new URL(loc, currentUrl).toString();
       continue;
@@ -182,13 +256,19 @@ export async function mcpJsonRpcRequest(
     break;
   }
 
-  if (!res) throw new Problem(502, "Failed to reach MCP server.");
+  if (!res) throw new Problem(502, "Failed to reach MCP server.", { code: "mcp_unreachable" });
   const nextSessionId = res.headers.get("mcp-session-id") ?? opts.sessionId;
 
   if (res.status === 401 || res.status === 403) {
     await res.body?.cancel().catch(() => {});
-    throw new Problem(401, "MCP server rejected authentication credentials.", {
+    throw new Problem(401, "MCP server rejected authentication credentials. Reconnect or update your token.", {
       code: "mcp_auth_required",
+    });
+  }
+  if (res.status === 404 && opts.sessionId) {
+    await res.body?.cancel().catch(() => {});
+    throw new Problem(404, "MCP session expired on server.", {
+      code: "mcp_session_expired",
     });
   }
   if (isNotification && (res.status === 202 || res.status === 204)) {
@@ -215,11 +295,15 @@ export async function mcpJsonRpcRequest(
     try {
       message = JSON.parse(bodyText) as Record<string, unknown>;
     } catch {
-      throw new Problem(502, "MCP server returned invalid JSON-RPC payload.");
+      throw new Problem(502, "MCP server returned invalid JSON-RPC payload.", {
+        code: "mcp_invalid_response",
+      });
     }
   }
   if (!message) {
-    throw new Problem(502, "MCP server returned no matching JSON-RPC response.");
+    throw new Problem(502, "MCP server returned no matching JSON-RPC response.", {
+      code: "mcp_invalid_response",
+    });
   }
   if (message.error && typeof message.error === "object") {
     const errObj = message.error as { message?: unknown; code?: unknown };
@@ -259,6 +343,29 @@ function normalizeInputSchema(raw: unknown): McpDiscoveredTool["inputSchema"] {
   };
 }
 
+async function initializeMcpSession(
+  opts: McpConnectionOptions,
+): Promise<{ protocolVersion: string; sessionId?: string }> {
+  const initRes = await mcpJsonRpcRequest(opts, "initialize", {
+    protocolVersion: MCP_PROTOCOL_VERSION,
+    capabilities: { tools: {}, resources: {}, prompts: {} },
+    clientInfo: { name: "orivelo-ai-web", version: "1.0.0" },
+  });
+  const initObj = (initRes.result ?? {}) as { protocolVersion?: unknown };
+  const serverVersion =
+    typeof initObj.protocolVersion === "string" ? initObj.protocolVersion.slice(0, 32) : MCP_PROTOCOL_VERSION;
+  const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(serverVersion)
+    ? serverVersion
+    : MCP_PROTOCOL_VERSION;
+  await mcpJsonRpcRequest(
+    { ...opts, sessionId: initRes.sessionId },
+    "notifications/initialized",
+    {},
+    true,
+  ).catch(() => {});
+  return { protocolVersion, sessionId: initRes.sessionId };
+}
+
 /**
  * Performs MCP initialize handshake and dynamically discovers tools, resources, and prompts.
  */
@@ -268,25 +375,14 @@ export async function discoverMcpCapabilities(
   existingPermissions: Record<string, "allow" | "ask" | "deny"> = {},
 ): Promise<McpDiscoveryResult> {
   const started = Date.now();
-  const initRes = await mcpJsonRpcRequest(opts, "initialize", {
-    protocolVersion: MCP_PROTOCOL_VERSION,
-    capabilities: { tools: {}, resources: {}, prompts: {} },
-    clientInfo: { name: "orivelo-ai-web", version: "1.0.0" },
-  });
-  const sessionId = initRes.sessionId;
-  const initObj = (initRes.result ?? {}) as {
-    protocolVersion?: unknown;
-    capabilities?: { tools?: unknown; resources?: unknown; prompts?: unknown };
-  };
-  const protocolVersion =
-    typeof initObj.protocolVersion === "string" ? initObj.protocolVersion.slice(0, 32) : MCP_PROTOCOL_VERSION;
-
+  const { protocolVersion, sessionId } = await initializeMcpSession(opts);
   const authedOpts: McpConnectionOptions = { ...opts, sessionId };
-  // Best-effort initialized notification
-  await mcpJsonRpcRequest(authedOpts, "notifications/initialized", {}, true).catch(() => {});
 
   const [toolsRes, resourcesRes, promptsRes] = await Promise.all([
-    mcpJsonRpcRequest(authedOpts, "tools/list", {}).catch(() => ({ result: { tools: [] } })),
+    mcpJsonRpcRequest(authedOpts, "tools/list", {}).catch((err) => {
+      if (err instanceof Problem && err.code === "mcp_auth_required") throw err;
+      return { result: { tools: [] } };
+    }),
     mcpJsonRpcRequest(authedOpts, "resources/list", {}).catch(() => ({ result: { resources: [] } })),
     mcpJsonRpcRequest(authedOpts, "prompts/list", {}).catch(() => ({ result: { prompts: [] } })),
   ]);
@@ -358,7 +454,9 @@ export async function discoverMcpCapabilities(
 }
 
 /**
- * Invokes a discovered MCP tool and fences its untrusted output before returning.
+ * Invokes a discovered MCP tool, reusing an active session when available,
+ * transparently re-initializing once if the session expired (HTTP 404),
+ * and fencing untrusted output before returning.
  */
 export async function invokeMcpTool(
   opts: McpConnectionOptions,
@@ -368,20 +466,35 @@ export async function invokeMcpTool(
   isError: boolean;
   data: unknown;
   fencedText: string;
+  sessionId?: string;
 }> {
-  const initRes = opts.sessionId
-    ? { sessionId: opts.sessionId }
-    : await mcpJsonRpcRequest(opts, "initialize", {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: "orivelo-ai-web", version: "1.0.0" },
-      });
+  let sessionId = opts.sessionId;
+  if (!sessionId) {
+    const init = await initializeMcpSession(opts);
+    sessionId = init.sessionId;
+  }
 
-  const callRes = await mcpJsonRpcRequest(
-    { ...opts, sessionId: initRes.sessionId },
-    "tools/call",
-    { name: toolName, arguments: args },
-  );
+  let callRes: { result: unknown; sessionId?: string };
+  try {
+    callRes = await mcpJsonRpcRequest(
+      { ...opts, sessionId },
+      "tools/call",
+      { name: toolName, arguments: args },
+    );
+  } catch (err) {
+    if (err instanceof Problem && err.code === "mcp_session_expired") {
+      const reinit = await initializeMcpSession({ ...opts, sessionId: undefined });
+      sessionId = reinit.sessionId;
+      callRes = await mcpJsonRpcRequest(
+        { ...opts, sessionId },
+        "tools/call",
+        { name: toolName, arguments: args },
+      );
+    } else {
+      throw err;
+    }
+  }
+
   const obj = (callRes.result ?? {}) as {
     content?: Array<{ type?: string; text?: string }>;
     structuredContent?: unknown;
@@ -397,5 +510,6 @@ export async function invokeMcpTool(
     isError: Boolean(obj.isError),
     data: obj.structuredContent ?? (textParts.length ? textParts.join("\n") : obj),
     fencedText: fenceUntrustedText(combinedText, `mcp:${toolName}`, 4000),
+    sessionId: callRes.sessionId ?? sessionId,
   };
 }

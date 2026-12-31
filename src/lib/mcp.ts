@@ -95,6 +95,9 @@ export interface McpServerPublic {
   hasSecret: boolean;
   secretPreview: string | null;
   oauthConfigured: boolean;
+  oauthExpiresAt?: string | null;
+  oauthScopes?: string[];
+  oauthConnected?: boolean;
   defaultPermission: ToolPermissionPolicy;
   toolPermissions: Record<string, ToolPermissionPolicy>;
   enabled: boolean;

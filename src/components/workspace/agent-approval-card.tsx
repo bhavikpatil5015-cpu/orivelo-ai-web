@@ -5,6 +5,7 @@ import { Check, ShieldAlert, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/cloud";
 import type { ToolPendingApproval } from "@/lib/tools";
+import { ArtifactCard, type ArtifactCardPayload } from "./artifact-card";
 
 export function AgentApprovalCard({
   rawJson,
@@ -18,6 +19,9 @@ export function AgentApprovalCard({
   const [outcome, setOutcome] = useState<{
     status: "ok" | "denied" | "error";
     text: string;
+    continuationResults?: Array<{ toolName: string; status: string; summary: string }>;
+    artifacts?: ArtifactCardPayload[];
+    nextPendingApproval?: ToolPendingApproval;
   } | null>(null);
 
   let approval: ToolPendingApproval | null = null;
@@ -56,11 +60,19 @@ export function AgentApprovalCard({
         setOutcome({
           status: "ok",
           text: res.summary || `Executed ${approval.toolName} (${res.durationMs ?? 0}ms).`,
+          continuationResults: Array.isArray(res.continuationResults)
+            ? res.continuationResults
+            : undefined,
+          artifacts: Array.isArray(res.artifacts) ? res.artifacts : undefined,
+          nextPendingApproval: res.nextPendingApproval,
         });
       } else {
         setOutcome({
           status: "error",
           text: res?.error || `Execution ended with status: ${res?.status ?? "error"}.`,
+          continuationResults: Array.isArray(res?.continuationResults)
+            ? res.continuationResults
+            : undefined,
         });
       }
     } catch (err) {
@@ -106,16 +118,38 @@ export function AgentApprovalCard({
         </pre>
       )}
       {outcome ? (
-        <p
-          role="status"
-          style={{
-            margin: 0,
-            fontSize: 12.5,
-            color: outcome.status === "error" ? "var(--danger)" : "inherit",
-          }}
-        >
-          {outcome.text}
-        </p>
+        <div style={{ display: "grid", gap: 8 }}>
+          <p
+            role="status"
+            style={{
+              margin: 0,
+              fontSize: 12.5,
+              color: outcome.status === "error" ? "var(--danger)" : "inherit",
+            }}
+          >
+            {outcome.text}
+          </p>
+          {outcome.continuationResults && outcome.continuationResults.length > 0 && (
+            <div style={{ display: "grid", gap: 4, fontSize: 12 }}>
+              <strong className="muted">Continued steps</strong>
+              {outcome.continuationResults.map((c, idx) => (
+                <div key={`${c.toolName}-${idx}`} className="muted">
+                  [{c.status}] <code>{c.toolName}</code> — {c.summary}
+                </div>
+              ))}
+            </div>
+          )}
+          {outcome.artifacts &&
+            outcome.artifacts.map((art) => (
+              <ArtifactCard key={art.artifactId} data={art} userId={userId} />
+            ))}
+          {outcome.nextPendingApproval && (
+            <AgentApprovalCard
+              rawJson={JSON.stringify(outcome.nextPendingApproval)}
+              userId={userId}
+            />
+          )}
+        </div>
       ) : expired ? (
         <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
           This single-use approval request has expired. Re-run the task to request a new one.

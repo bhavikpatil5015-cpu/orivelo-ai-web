@@ -159,6 +159,9 @@ async function readZipEntries(data: Uint8Array): Promise<Map<string, Uint8Array>
     if (uncompSize > MAX_ZIP_ENTRY_UNCOMPRESSED || totalOut + uncompSize > MAX_ZIP_TOTAL_UNCOMPRESSED) {
       throw new Problem(413, "Archive exceeds safe uncompressed size limits.");
     }
+    if (method === 8 && compSize > 0 && uncompSize / compSize > 200) {
+      throw new Problem(413, "Archive compression ratio exceeds safe decompression limit.");
+    }
 
     // Read only OOXML content entries we need to minimize CPU & memory
     const needed =
@@ -266,7 +269,7 @@ async function parsePdf(data: Uint8Array): Promise<{ text: string; metadata: Rec
   }
 
   const extracted: string[] = [];
-  const streamRe = /stream\r?\n/g;
+  const streamRe = /stream(?:\r\n|\r|\n)/g;
   let match: RegExpExecArray | null;
   let streamsParsed = 0;
 
@@ -352,6 +355,16 @@ function parseSharedStrings(xml: string): string[] {
   return strings;
 }
 
+function colLettersToIndex(ref: string): number {
+  const letters = ref.match(/^[A-Z]+/i)?.[0]?.toUpperCase();
+  if (!letters) return -1;
+  let idx = 0;
+  for (let i = 0; i < letters.length; i++) {
+    idx = idx * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return idx - 1;
+}
+
 async function parseXlsx(data: Uint8Array): Promise<{ text: string; metadata: Record<string, unknown> }> {
   if (data.length < 4 || readU32LE(data, 0) !== 0x04034b50) {
     throw new Problem(400, "Invalid XLSX archive signature.");
@@ -383,9 +396,14 @@ async function parseXlsx(data: Uint8Array): Promise<{ text: string; metadata: Re
     const rows: string[][] = [];
     for (const rMatch of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
       const cells: string[] = [];
-      for (const cMatch of (rMatch[1] ?? "").matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/g)) {
+      let nextCol = 0;
+      for (const cMatch of (rMatch[1] ?? "").matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
         const attrs = cMatch[1] ?? "";
         const body = cMatch[2] ?? "";
+        const refMatch = attrs.match(/\br="([A-Z]+\d+)"/i);
+        const targetCol = refMatch ? colLettersToIndex(refMatch[1]!) : nextCol;
+        const colIdx = targetCol >= 0 && targetCol < 128 ? targetCol : nextCol;
+        while (cells.length < colIdx) cells.push("");
         const typeMatch = attrs.match(/\bt="([^"]+)"/);
         const t = typeMatch?.[1];
         const vMatch = body.match(/<v>([\s\S]*?)<\/v>/);
@@ -395,10 +413,13 @@ async function parseXlsx(data: Uint8Array): Promise<{ text: string; metadata: Re
           value = shared[Number(vMatch[1])] ?? "";
         } else if (t === "inlineStr" && isMatch) {
           value = decodeXmlEntities(isMatch[1] ?? "");
+        } else if (t === "b" && vMatch) {
+          value = vMatch[1] === "1" ? "TRUE" : "FALSE";
         } else if (vMatch) {
           value = decodeXmlEntities(vMatch[1] ?? "");
         }
-        cells.push(value.replace(/\|/g, "\\|").replace(/\s+/g, " ").trim());
+        cells[colIdx] = value.replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
+        nextCol = colIdx + 1;
       }
       if (cells.some(Boolean)) rows.push(cells);
       if (rows.length >= 200) break;
@@ -517,6 +538,9 @@ export async function parseAttachment(
       decoded = new TextDecoder("utf-8", { fatal: true }).decode(data);
     } catch {
       throw new Problem(400, "Only valid UTF-8 text files are supported.");
+    }
+    if (decoded.charCodeAt(0) === 0xfeff) {
+      decoded = decoded.slice(1);
     }
     if (/^(?:MZ|%PDF|PK\x03\x04)/.test(decoded) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(decoded)) {
       throw new Problem(400, "Binary or malformed control characters detected in text file.");

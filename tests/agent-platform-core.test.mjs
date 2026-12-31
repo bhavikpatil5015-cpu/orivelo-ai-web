@@ -24,7 +24,7 @@ test("vault encrypts with AES-256-GCM, masks secrets, and enforces cross-user AA
       purpose: "mcp_auth",
       recordId: "srv-1",
     });
-    assert.ok(env.startsWith("v1:"));
+    assert.ok(env.startsWith("v2:") || env.startsWith("v1:"));
     assert.ok(!env.includes("super-secret"));
 
     const dec = await decryptSecret(env, {

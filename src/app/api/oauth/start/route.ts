@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { identity } from "@/server/auth";
+import { getOwnedMcpServer } from "@/server/mcp-store";
 import { beginOAuthPkceFlow } from "@/server/oauth-store";
+import { getOwnedPlugin } from "@/server/plugin-store";
 import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
 
 export const dynamic = "force-dynamic";
@@ -25,8 +27,22 @@ export const POST = route(async (req) => {
     });
   }
   const origin = process.env.APP_ORIGIN?.trim();
-  if (!origin) throw new Problem(503, "APP_ORIGIN is not configured.");
+  if (!origin) {
+    throw new Problem(503, "APP_ORIGIN is not configured for OAuth callbacks.", {
+      code: "oauth_unconfigured",
+    });
+  }
   const input = await body(req, startSchema, 16 * 1024);
+
+  // Enforce ownership of the target MCP server or plugin BEFORE creating a durable transaction.
+  if (input.targetType === "mcp") {
+    const owned = await getOwnedMcpServer(id, input.targetId);
+    if (!owned) throw new Problem(404, "Target MCP server not found or not owned by your account.");
+  } else {
+    const owned = await getOwnedPlugin(id, input.targetId);
+    if (!owned) throw new Problem(404, "Target plugin not found or not owned by your account.");
+  }
+
   const redirectUri = `${origin.replace(/\/+$/, "")}/api/oauth/callback`;
   const started = await beginOAuthPkceFlow({
     userId: id,

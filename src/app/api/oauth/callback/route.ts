@@ -1,8 +1,8 @@
 import { identity } from "@/server/auth";
-import { updateMcpServer } from "@/server/mcp-store";
+import { saveMcpOAuthTokens } from "@/server/mcp-store";
 import { consumeAndExchangeOAuthCode } from "@/server/oauth-store";
-import { updatePlugin } from "@/server/plugin-store";
-import { privateHeaders } from "@/server/security";
+import { savePluginOAuthTokens } from "@/server/plugin-store";
+import { privateHeaders, Problem } from "@/server/security";
 
 export const dynamic = "force-dynamic";
 
@@ -23,9 +23,13 @@ export async function GET(request: Request) {
 
   const code = params.get("code")?.trim();
   const state = params.get("state")?.trim();
-  if (!code || !state) return redirectSettings("invalid");
+  if (!code || !state || code.length > 2048 || state.length > 160) {
+    return redirectSettings("invalid");
+  }
 
   try {
+    // External OAuth redirects are top-level GET navigations (no custom headers).
+    // Cookie-authenticated user ID is verified against the durable transaction owner.
     const { id } = await identity();
     const exchanged = await consumeAndExchangeOAuthCode({
       userId: id,
@@ -33,19 +37,22 @@ export async function GET(request: Request) {
       code,
     });
     if (exchanged.targetType === "plugin") {
-      await updatePlugin(id, {
-        id: exchanged.targetId,
-        credential: exchanged.tokens.accessToken,
-      });
+      await savePluginOAuthTokens(id, exchanged.targetId, exchanged.tokens);
     } else {
-      await updateMcpServer(id, {
-        id: exchanged.targetId,
-        authType: "oauth",
-        authToken: exchanged.tokens.accessToken,
-      });
+      await saveMcpOAuthTokens(id, exchanged.targetId, exchanged.tokens);
     }
     return redirectSettings("connected");
-  } catch {
+  } catch (err) {
+    if (err instanceof Problem) {
+      if (err.status === 401) return redirectSettings("unauthenticated");
+      if (err.code === "oauth_state_mismatch") return redirectSettings("mismatch");
+      if (err.code === "oauth_state_replayed") return redirectSettings("replayed");
+      if (err.code === "oauth_state_expired") return redirectSettings("expired");
+      if (err.code === "oauth_state_invalid") return redirectSettings("invalid");
+      if (err.code === "oauth_storage_unavailable" || err.code === "migration_pending") {
+        return redirectSettings("unavailable");
+      }
+    }
     return redirectSettings("failed");
   }
 }

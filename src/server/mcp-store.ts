@@ -2,9 +2,9 @@
  * Orivelo AI — Per-User MCP Server Store & Tool Registry Adapter
  *
  * Persists MCP server configurations in Supabase (`public.mcp_servers`) with
- * AES-256-GCM encrypted auth credentials and strict `user_id` scoping.
- * Uses isolate-memory fallback strictly when Supabase is unconfigured or the
- * additive migration is not yet applied.
+ * AES-256-GCM encrypted credentials, durable OAuth token bundles with automatic
+ * refresh/rotation/singleflight locking, zero N+1 registration queries, and
+ * strict zero-fallback persistence in production.
  */
 
 import {
@@ -19,10 +19,25 @@ import {
 import type { ToolPermissionPolicy } from "../lib/tools.ts";
 import {
   discoverMcpCapabilities,
+  getCachedMcpSession,
+  invalidateMcpSession,
   invokeMcpTool,
+  setCachedMcpSession,
   validateMcpEndpointUrl,
   type McpAuthCredentials,
 } from "./mcp-client.ts";
+import {
+  decryptOAuthTokenBundle,
+  encryptOAuthTokenBundle,
+  isOAuthTokenExpiringSoon,
+  refreshOAuthAccessToken,
+  type OAuthTokenBundle,
+} from "./oauth-store.ts";
+import {
+  durableStorageError,
+  isDurableStorageRequired,
+  isSupabaseConfigured,
+} from "./persistence.ts";
 import { Problem } from "./security.ts";
 import type { RegisteredTool, UniversalToolEngine } from "./tool-engine.ts";
 import { decryptSecret, encryptSecret, maskSecret } from "./vault.ts";
@@ -36,7 +51,11 @@ interface InternalMcpServer {
   authType: McpAuthType;
   authHeaderName?: string;
   encryptedAuth?: string;
+  encryptedOAuthTokens?: string;
   oauthConfig: Record<string, unknown>;
+  oauthExpiresAt?: string | null;
+  oauthScopes: string[];
+  oauthTokenVersion: number;
   defaultPermission: ToolPermissionPolicy;
   toolPermissions: Record<string, ToolPermissionPolicy>;
   enabled: boolean;
@@ -53,34 +72,30 @@ interface InternalMcpServer {
 }
 
 const MEM_SERVERS = new Map<string, InternalMcpServer>();
-let dbCooldownUntil = 0;
+const REFRESH_INFLIGHT = new Map<string, Promise<string>>();
 
 export function resetMcpStoreForTests(): void {
   MEM_SERVERS.clear();
-  dbCooldownUntil = 0;
+  REFRESH_INFLIGHT.clear();
 }
 
 function memKey(userId: string, id: string): string {
   return `${userId}:${id}`;
 }
 
-function canUseSupabase(): boolean {
-  return Boolean(process.env.SUPABASE_SECRET_KEY) && Date.now() >= dbCooldownUntil;
+function shouldUseSupabase(): boolean {
+  return isSupabaseConfigured();
+}
+
+function requireTestMemoryFallback(resource: string): void {
+  if (isDurableStorageRequired()) {
+    throw durableStorageError(resource);
+  }
 }
 
 async function getDb() {
   const { database } = await import("./database.ts");
   return database();
-}
-
-function handleMissingTable(err: unknown): boolean {
-  const obj = err && typeof err === "object" ? (err as { code?: string; message?: string }) : {};
-  const missing =
-    obj.code === "PGRST205" ||
-    obj.code === "42P01" ||
-    /relation .* does not exist|could not find the table/i.test(obj.message ?? "");
-  if (missing) dbCooldownUntil = Date.now() + 5 * 60_000;
-  return missing;
 }
 
 function toInternal(row: Record<string, unknown>): InternalMcpServer {
@@ -93,10 +108,15 @@ function toInternal(row: Record<string, unknown>): InternalMcpServer {
     authType: (row.auth_type as McpAuthType) ?? "none",
     authHeaderName: typeof row.auth_header_name === "string" ? row.auth_header_name : undefined,
     encryptedAuth: typeof row.encrypted_auth === "string" ? row.encrypted_auth : undefined,
+    encryptedOAuthTokens:
+      typeof row.encrypted_oauth_tokens === "string" ? row.encrypted_oauth_tokens : undefined,
     oauthConfig:
       row.oauth_config_json && typeof row.oauth_config_json === "object"
         ? (row.oauth_config_json as Record<string, unknown>)
         : {},
+    oauthExpiresAt: typeof row.oauth_expires_at === "string" ? row.oauth_expires_at : null,
+    oauthScopes: Array.isArray(row.oauth_scopes) ? row.oauth_scopes.map(String) : [],
+    oauthTokenVersion: Number(row.oauth_token_version ?? 0),
     defaultPermission: (row.default_permission as ToolPermissionPolicy) ?? "ask",
     toolPermissions:
       row.tool_permissions_json && typeof row.tool_permissions_json === "object"
@@ -117,6 +137,7 @@ function toInternal(row: Record<string, unknown>): InternalMcpServer {
 }
 
 function toPublic(s: InternalMcpServer): McpServerPublic {
+  const hasSecret = Boolean(s.encryptedAuth || s.encryptedOAuthTokens);
   return {
     id: s.id,
     name: s.name,
@@ -124,9 +145,12 @@ function toPublic(s: InternalMcpServer): McpServerPublic {
     transport: s.transport,
     authType: s.authType,
     authHeaderName: s.authHeaderName,
-    hasSecret: Boolean(s.encryptedAuth),
-    secretPreview: s.encryptedAuth ? "••••" : null,
+    hasSecret,
+    secretPreview: hasSecret ? "••••" : null,
     oauthConfigured: s.authType === "oauth" && Boolean(s.oauthConfig.clientId),
+    oauthConnected: s.authType === "oauth" && hasSecret,
+    oauthExpiresAt: s.oauthExpiresAt ?? null,
+    oauthScopes: s.oauthScopes,
     defaultPermission: s.defaultPermission,
     toolPermissions: s.toolPermissions,
     enabled: s.enabled,
@@ -143,8 +167,187 @@ function toPublic(s: InternalMcpServer): McpServerPublic {
   };
 }
 
-async function resolveCredentials(s: InternalMcpServer): Promise<McpAuthCredentials> {
-  if (s.authType === "none" || !s.encryptedAuth) {
+async function listInternalServers(userId: string): Promise<InternalMcpServer[]> {
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { data, error } = await db
+      .from("mcp_servers")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false });
+    if (error) throw durableStorageError("MCP servers", error);
+    return Array.isArray(data) ? data.map((r) => toInternal(r as Record<string, unknown>)) : [];
+  }
+  requireTestMemoryFallback("MCP servers");
+  const out: InternalMcpServer[] = [];
+  for (const s of MEM_SERVERS.values()) {
+    if (s.userId === userId) out.push(s);
+  }
+  return out;
+}
+
+export async function listMcpServers(userId: string): Promise<McpServerPublic[]> {
+  const internals = await listInternalServers(userId);
+  return internals.map(toPublic);
+}
+
+async function getInternalServer(userId: string, id: string): Promise<InternalMcpServer | null> {
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { data, error } = await db
+      .from("mcp_servers")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("id", id)
+      .maybeSingle();
+    if (error) throw durableStorageError("MCP server", error);
+    return data ? toInternal(data as Record<string, unknown>) : null;
+  }
+  requireTestMemoryFallback("MCP server");
+  return MEM_SERVERS.get(memKey(userId, id)) ?? null;
+}
+
+async function persistServer(s: InternalMcpServer): Promise<void> {
+  s.updatedAt = new Date().toISOString();
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { error } = await db.from("mcp_servers").upsert(
+      {
+        id: s.id,
+        user_id: s.userId,
+        name: s.name,
+        url: s.url,
+        transport: s.transport,
+        auth_type: s.authType,
+        auth_header_name: s.authHeaderName ?? null,
+        encrypted_auth: s.encryptedAuth ?? null,
+        encrypted_oauth_tokens: s.encryptedOAuthTokens ?? null,
+        oauth_config_json: s.oauthConfig,
+        oauth_expires_at: s.oauthExpiresAt ?? null,
+        oauth_scopes: s.oauthScopes,
+        oauth_token_version: s.oauthTokenVersion,
+        default_permission: s.defaultPermission,
+        tool_permissions_json: s.toolPermissions,
+        enabled: s.enabled,
+        description: s.description ?? null,
+        health_status: s.healthStatus,
+        protocol_version: s.protocolVersion ?? null,
+        last_checked_at: s.lastCheckedAt ?? null,
+        last_error: s.lastError ?? null,
+        tools_json: s.tools,
+        resources_json: s.resources,
+        prompts_json: s.prompts,
+        updated_at: s.updatedAt,
+      },
+      { onConflict: "user_id,id" },
+    );
+    if (error) throw durableStorageError("MCP server", error);
+    return;
+  }
+  requireTestMemoryFallback("MCP server");
+  MEM_SERVERS.set(memKey(s.userId, s.id), s);
+}
+
+async function refreshServerOAuthSingleflight(
+  s: InternalMcpServer,
+  bundle: OAuthTokenBundle,
+  fetchImpl?: typeof fetch,
+): Promise<string> {
+  const lockKey = `${s.userId}:mcp:${s.id}`;
+  const inflight = REFRESH_INFLIGHT.get(lockKey);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const tokenUrl = bundle.tokenUrl ?? (typeof s.oauthConfig.tokenUrl === "string" ? s.oauthConfig.tokenUrl : undefined);
+    const clientId = bundle.clientId ?? (typeof s.oauthConfig.clientId === "string" ? s.oauthConfig.clientId : undefined);
+    if (!bundle.refreshToken || !tokenUrl || !clientId) {
+      s.healthStatus = "auth_required";
+      s.lastError = "OAuth token expired and no refresh token is available. Reconnect the server.";
+      await persistServer(s).catch(() => {});
+      throw new Problem(401, s.lastError, { code: "mcp_auth_required" });
+    }
+
+    // Best-effort cross-isolate lease lock in Supabase
+    if (shouldUseSupabase()) {
+      const db = await getDb();
+      const leaseUntil = new Date(Date.now() + 20_000).toISOString();
+      await db
+        .from("mcp_servers")
+        .update({ oauth_refresh_lock_until: leaseUntil })
+        .eq("user_id", s.userId)
+        .eq("id", s.id)
+        .eq("oauth_token_version", s.oauthTokenVersion);
+    }
+
+    try {
+      const refreshed = await refreshOAuthAccessToken({
+        tokenUrl,
+        clientId,
+        clientSecret: bundle.clientSecret,
+        refreshToken: bundle.refreshToken,
+        previousScopes: bundle.scopes ?? s.oauthScopes,
+        fetchImpl,
+      });
+      const encryptedOAuthTokens = await encryptOAuthTokenBundle(
+        s.userId,
+        `mcp:${s.id}`,
+        refreshed,
+      );
+      s.encryptedOAuthTokens = encryptedOAuthTokens;
+      s.encryptedAuth = undefined;
+      s.oauthExpiresAt = refreshed.expiresAt;
+      s.oauthScopes = refreshed.scopes ?? s.oauthScopes;
+      s.oauthTokenVersion += 1;
+      s.healthStatus = s.healthStatus === "auth_required" ? "unknown" : s.healthStatus;
+      s.lastError = undefined;
+      await persistServer(s);
+      if (shouldUseSupabase()) {
+        const db = await getDb();
+        await db
+          .from("mcp_servers")
+          .update({ oauth_refresh_lock_until: null })
+          .eq("user_id", s.userId)
+          .eq("id", s.id);
+      }
+      return refreshed.accessToken;
+    } catch (err) {
+      s.healthStatus = "auth_required";
+      s.lastError = err instanceof Problem ? err.message.slice(0, 260) : "OAuth refresh failed. Reconnect.";
+      await persistServer(s).catch(() => {});
+      if (shouldUseSupabase()) {
+        const db = await getDb();
+        await db
+          .from("mcp_servers")
+          .update({ oauth_refresh_lock_until: null })
+          .eq("user_id", s.userId)
+          .eq("id", s.id);
+      }
+      throw err;
+    }
+  })().finally(() => {
+    REFRESH_INFLIGHT.delete(lockKey);
+  });
+
+  REFRESH_INFLIGHT.set(lockKey, task);
+  return task;
+}
+
+async function resolveCredentials(
+  s: InternalMcpServer,
+  options: { forceRefresh?: boolean; fetchImpl?: typeof fetch } = {},
+): Promise<McpAuthCredentials> {
+  if (s.authType === "none") return { type: "none" };
+  if (s.authType === "oauth" && s.encryptedOAuthTokens) {
+    const bundle = await decryptOAuthTokenBundle(s.userId, `mcp:${s.id}`, s.encryptedOAuthTokens);
+    const shouldRefresh =
+      options.forceRefresh || isOAuthTokenExpiringSoon(bundle.expiresAt ?? s.oauthExpiresAt);
+    if (shouldRefresh && bundle.refreshToken) {
+      const freshAccessToken = await refreshServerOAuthSingleflight(s, bundle, options.fetchImpl);
+      return { type: "oauth", token: freshAccessToken };
+    }
+    return { type: "oauth", token: bundle.accessToken };
+  }
+  if (!s.encryptedAuth) {
     return { type: s.authType, headerName: s.authHeaderName };
   }
   const token = await decryptSecret(s.encryptedAuth, {
@@ -155,94 +358,30 @@ async function resolveCredentials(s: InternalMcpServer): Promise<McpAuthCredenti
   return { type: s.authType, headerName: s.authHeaderName, token };
 }
 
-export async function listMcpServers(userId: string): Promise<McpServerPublic[]> {
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const { data, error } = await db
-        .from("mcp_servers")
-        .select("*")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false });
-      if (error) {
-        if (!handleMissingTable(error)) throw new Problem(503, "Failed to load MCP servers.");
-      } else if (Array.isArray(data)) {
-        return data.map((r) => toPublic(toInternal(r as Record<string, unknown>)));
-      }
-    } catch (err) {
-      if (err instanceof Problem) throw err;
-    }
-  }
-  const out: McpServerPublic[] = [];
-  for (const s of MEM_SERVERS.values()) {
-    if (s.userId === userId) out.push(toPublic(s));
-  }
-  return out;
-}
-
-async function getInternalServer(userId: string, id: string): Promise<InternalMcpServer | null> {
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const { data, error } = await db
-        .from("mcp_servers")
-        .select("*")
-        .eq("user_id", userId)
-        .eq("id", id)
-        .maybeSingle();
-      if (error) {
-        if (!handleMissingTable(error)) throw new Problem(503, "Failed to load MCP server.");
-      } else if (data) {
-        return toInternal(data as Record<string, unknown>);
-      } else {
-        return null;
-      }
-    } catch (err) {
-      if (err instanceof Problem) throw err;
-    }
-  }
-  const hit = MEM_SERVERS.get(memKey(userId, id));
-  return hit ?? null;
-}
-
-async function persistServer(s: InternalMcpServer): Promise<void> {
-  s.updatedAt = new Date().toISOString();
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const { error } = await db.from("mcp_servers").upsert(
-        {
-          id: s.id,
-          user_id: s.userId,
-          name: s.name,
-          url: s.url,
-          transport: s.transport,
-          auth_type: s.authType,
-          auth_header_name: s.authHeaderName ?? null,
-          encrypted_auth: s.encryptedAuth ?? null,
-          oauth_config_json: s.oauthConfig,
-          default_permission: s.defaultPermission,
-          tool_permissions_json: s.toolPermissions,
-          enabled: s.enabled,
-          description: s.description ?? null,
-          health_status: s.healthStatus,
-          protocol_version: s.protocolVersion ?? null,
-          last_checked_at: s.lastCheckedAt ?? null,
-          last_error: s.lastError ?? null,
-          tools_json: s.tools,
-          resources_json: s.resources,
-          prompts_json: s.prompts,
-          updated_at: s.updatedAt,
-        },
-        { onConflict: "user_id,id" },
-      );
-      if (!error) return;
-      if (!handleMissingTable(error)) throw new Problem(503, "Failed to save MCP server.");
-    } catch (err) {
-      if (err instanceof Problem) throw err;
-    }
-  }
-  MEM_SERVERS.set(memKey(s.userId, s.id), s);
+export async function saveMcpOAuthTokens(
+  userId: string,
+  id: string,
+  tokens: OAuthTokenBundle,
+): Promise<McpServerPublic> {
+  const existing = await getInternalServer(userId, id);
+  if (!existing) throw new Problem(404, "MCP server not found.");
+  existing.authType = "oauth";
+  existing.encryptedOAuthTokens = await encryptOAuthTokenBundle(userId, `mcp:${id}`, tokens);
+  existing.encryptedAuth = undefined;
+  existing.oauthExpiresAt = tokens.expiresAt;
+  existing.oauthScopes = tokens.scopes ?? existing.oauthScopes;
+  existing.oauthTokenVersion += 1;
+  existing.oauthConfig = {
+    ...existing.oauthConfig,
+    ...(tokens.clientId ? { clientId: tokens.clientId } : {}),
+    ...(tokens.tokenUrl ? { tokenUrl: tokens.tokenUrl } : {}),
+    ...(tokens.scopes?.length ? { scopes: tokens.scopes } : {}),
+  };
+  existing.healthStatus = "unknown";
+  existing.lastError = undefined;
+  invalidateMcpSession(userId, id);
+  await persistServer(existing);
+  return toPublic(existing);
 }
 
 export async function createMcpServer(
@@ -303,6 +442,8 @@ export async function createMcpServer(
             scopes: input.oauthScopes ?? [],
           }
         : {},
+    oauthScopes: input.oauthScopes ?? [],
+    oauthTokenVersion: 0,
     defaultPermission: input.defaultPermission,
     toolPermissions: input.toolPermissions,
     enabled: input.enabled,
@@ -350,35 +491,38 @@ export async function updateMcpServer(
   if (patch.description !== undefined) existing.description = patch.description;
   if (patch.clearAuth) {
     existing.encryptedAuth = undefined;
+    existing.encryptedOAuthTokens = undefined;
+    existing.oauthExpiresAt = null;
+    existing.oauthScopes = [];
+    existing.healthStatus = "auth_required";
   } else if (patch.authToken && patch.authToken.trim()) {
     existing.encryptedAuth = await encryptSecret(patch.authToken.trim(), {
       userId,
       purpose: "mcp_auth",
       recordId: existing.id,
     });
+    existing.encryptedOAuthTokens = undefined;
+    existing.oauthExpiresAt = null;
   }
+  invalidateMcpSession(userId, existing.id);
   await persistServer(existing);
   return toPublic(existing);
 }
 
 export async function deleteMcpServer(userId: string, id: string): Promise<boolean> {
-  if (canUseSupabase()) {
-    try {
-      const db = await getDb();
-      const { error } = await db
-        .from("mcp_servers")
-        .delete()
-        .eq("user_id", userId)
-        .eq("id", id);
-      if (!error) {
-        MEM_SERVERS.delete(memKey(userId, id));
-        return true;
-      }
-      if (!handleMissingTable(error)) throw new Problem(503, "Failed to delete MCP server.");
-    } catch (err) {
-      if (err instanceof Problem) throw err;
-    }
+  invalidateMcpSession(userId, id);
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { error } = await db
+      .from("mcp_servers")
+      .delete()
+      .eq("user_id", userId)
+      .eq("id", id);
+    if (error) throw durableStorageError("MCP server", error);
+    MEM_SERVERS.delete(memKey(userId, id));
+    return true;
   }
+  requireTestMemoryFallback("MCP server");
   return MEM_SERVERS.delete(memKey(userId, id));
 }
 
@@ -390,12 +534,32 @@ export async function refreshMcpServerHealth(
   const s = await getInternalServer(userId, id);
   if (!s) throw new Problem(404, "MCP server not found.");
   try {
-    const auth = await resolveCredentials(s);
-    const discovery = await discoverMcpCapabilities(
-      { url: s.url, transport: s.transport, auth, fetchImpl: options.fetchImpl, signal: options.signal },
-      s.defaultPermission,
-      s.toolPermissions,
-    );
+    let auth = await resolveCredentials(s, { fetchImpl: options.fetchImpl });
+    let discovery;
+    try {
+      discovery = await discoverMcpCapabilities(
+        { url: s.url, transport: s.transport, auth, fetchImpl: options.fetchImpl, signal: options.signal },
+        s.defaultPermission,
+        s.toolPermissions,
+      );
+    } catch (err) {
+      if (
+        err instanceof Problem &&
+        err.code === "mcp_auth_required" &&
+        s.authType === "oauth" &&
+        s.encryptedOAuthTokens
+      ) {
+        auth = await resolveCredentials(s, { forceRefresh: true, fetchImpl: options.fetchImpl });
+        discovery = await discoverMcpCapabilities(
+          { url: s.url, transport: s.transport, auth, fetchImpl: options.fetchImpl, signal: options.signal },
+          s.defaultPermission,
+          s.toolPermissions,
+        );
+      } else {
+        throw err;
+      }
+    }
+    setCachedMcpSession(userId, id, s.url, discovery.sessionId);
     s.tools = discovery.tools;
     s.resources = discovery.resources;
     s.prompts = discovery.prompts;
@@ -406,6 +570,7 @@ export async function refreshMcpServerHealth(
     await persistServer(s);
     return { server: toPublic(s), latencyMs: discovery.latencyMs };
   } catch (err) {
+    invalidateMcpSession(userId, id);
     const code = err instanceof Problem ? err.code : undefined;
     s.healthStatus = code === "mcp_auth_required" ? "auth_required" : "offline";
     s.lastError = err instanceof Error ? err.message.slice(0, 260) : "Connection failed.";
@@ -415,24 +580,28 @@ export async function refreshMcpServerHealth(
   }
 }
 
+export async function getOwnedMcpServer(userId: string, id: string): Promise<McpServerPublic | null> {
+  const s = await getInternalServer(userId, id);
+  return s ? toPublic(s) : null;
+}
+
 /**
  * Registers all enabled MCP tools belonging to `userId` into a UniversalToolEngine instance.
+ * Uses a SINGLE database query (eliminates the previous N+1 pattern).
  */
 export async function registerUserMcpTools(
   userId: string,
   engine: UniversalToolEngine,
   options: { fetchImpl?: typeof fetch } = {},
 ): Promise<{ serverCount: number; toolCount: number; permissions: Record<string, ToolPermissionPolicy> }> {
-  const servers = await listMcpServers(userId);
+  const internals = await listInternalServers(userId);
   let serverCount = 0;
   let toolCount = 0;
   const permissions: Record<string, ToolPermissionPolicy> = {};
 
-  for (const pub of servers) {
-    if (!pub.enabled) continue;
+  for (const internal of internals) {
+    if (!internal.enabled) continue;
     serverCount += 1;
-    const internal = await getInternalServer(userId, pub.id);
-    if (!internal) continue;
     for (const tool of internal.tools) {
       const fullName = sanitizeMcpToolName(internal.id, tool.name);
       const perm = internal.toolPermissions[tool.name] ?? internal.defaultPermission;
@@ -454,25 +623,56 @@ export async function registerUserMcpTools(
           available: internal.healthStatus !== "offline" && internal.healthStatus !== "auth_required",
           unavailableReason:
             internal.healthStatus === "offline"
-              ? "MCP server is offline."
+              ? "MCP server is offline. Test connection in Settings → Integrations."
               : internal.healthStatus === "auth_required"
-                ? "MCP server requires authentication."
+                ? "MCP server requires authentication. Reconnect in Settings → Integrations."
                 : undefined,
           executesCode: false,
         },
         handler: async (args, ctx) => {
-          const auth = await resolveCredentials(internal);
-          const out = await invokeMcpTool(
-            {
-              url: internal.url,
-              transport: internal.transport,
-              auth,
-              signal: ctx.signal,
-              fetchImpl: options.fetchImpl,
-            },
-            tool.name,
-            args,
-          );
+          let auth = await resolveCredentials(internal, { fetchImpl: options.fetchImpl });
+          const cachedSessionId = getCachedMcpSession(userId, internal.id, internal.url);
+          let out;
+          try {
+            out = await invokeMcpTool(
+              {
+                url: internal.url,
+                transport: internal.transport,
+                auth,
+                sessionId: cachedSessionId,
+                signal: ctx.signal,
+                fetchImpl: options.fetchImpl,
+              },
+              tool.name,
+              args,
+            );
+          } catch (err) {
+            if (
+              err instanceof Problem &&
+              err.code === "mcp_auth_required" &&
+              internal.authType === "oauth" &&
+              internal.encryptedOAuthTokens
+            ) {
+              auth = await resolveCredentials(internal, {
+                forceRefresh: true,
+                fetchImpl: options.fetchImpl,
+              });
+              out = await invokeMcpTool(
+                {
+                  url: internal.url,
+                  transport: internal.transport,
+                  auth,
+                  signal: ctx.signal,
+                  fetchImpl: options.fetchImpl,
+                },
+                tool.name,
+                args,
+              );
+            } else {
+              throw err;
+            }
+          }
+          setCachedMcpSession(userId, internal.id, internal.url, out.sessionId);
           if (out.isError) {
             throw new Problem(502, `MCP tool "${tool.name}" reported an error.`);
           }

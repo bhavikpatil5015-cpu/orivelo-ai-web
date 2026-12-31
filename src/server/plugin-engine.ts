@@ -217,7 +217,7 @@ export async function executePluginAction(params: {
 export function buildPluginRegisteredTools(params: {
   manifest: OriveloPluginManifest;
   actionPermissions: Record<string, ToolPermissionPolicy>;
-  resolveCredential: () => Promise<string | undefined>;
+  resolveCredential: (options?: { forceRefresh?: boolean }) => Promise<string | undefined>;
   onUsed?: () => Promise<void>;
   fetchImpl?: typeof fetch;
 }): { tools: RegisteredTool[]; permissions: Record<string, ToolPermissionPolicy> } {
@@ -249,14 +249,31 @@ export function buildPluginRegisteredTools(params: {
       },
       handler: async (args, ctx) => {
         const credential = await resolveCredential();
-        const out = await executePluginAction({
-          manifest,
-          action,
-          args,
-          credential,
-          signal: ctx.signal,
-          fetchImpl,
-        });
+        let out;
+        try {
+          out = await executePluginAction({
+            manifest,
+            action,
+            args,
+            credential,
+            signal: ctx.signal,
+            fetchImpl,
+          });
+        } catch (err) {
+          if (err instanceof Problem && err.status === 401 && manifest.auth.type === "oauth2") {
+            const refreshedCred = await resolveCredential({ forceRefresh: true });
+            out = await executePluginAction({
+              manifest,
+              action,
+              args,
+              credential: refreshedCred,
+              signal: ctx.signal,
+              fetchImpl,
+            });
+          } else {
+            throw err;
+          }
+        }
         await onUsed?.().catch(() => {});
         return {
           data: out.data,

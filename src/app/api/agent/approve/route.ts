@@ -5,7 +5,15 @@ import { registerUserMcpTools } from "@/server/mcp-store";
 import { registerUserPluginTools } from "@/server/plugin-store";
 import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
 import { UniversalToolEngine } from "@/server/tool-engine";
-import { consumeToolApproval, recordToolAudit } from "@/server/tool-governance-store";
+import {
+  consumeToolApproval,
+  createToolApproval,
+  getPendingTaskByApproval,
+  recordApprovalExecutionStatus,
+  recordToolAudit,
+  savePendingTask,
+  updatePendingTaskStatus,
+} from "@/server/tool-governance-store";
 
 export const dynamic = "force-dynamic";
 
@@ -25,24 +33,49 @@ export const POST = route(async (req) => {
   }
   const input = await body(req, approvalSchema, 4096);
   const approval = await consumeToolApproval(id, input.approvalId, input.decision);
+  const pendingTask = await getPendingTaskByApproval(id, approval.approvalId).catch(() => null);
 
   if (input.decision === "deny") {
+    if (pendingTask) {
+      await updatePendingTaskStatus(id, pendingTask.id, { status: "denied" }).catch(() => {});
+    }
+    await recordApprovalExecutionStatus(id, approval.approvalId, "denied").catch(() => {});
     return {
       ok: true,
       status: "denied",
       toolName: approval.toolName,
+      continued: false,
     };
   }
 
-  // Re-build user-scoped tool engine and execute the single approved call once.
+  // Re-build user-scoped tool engine and verify current policies before executing.
   const engine = new UniversalToolEngine();
   registerBuiltinTools(engine);
-  await Promise.all([
+  const [mcpReg, pluginReg] = await Promise.all([
     registerUserMcpTools(id, engine),
     registerUserPluginTools(id, engine),
   ]);
+  const permissions = { ...mcpReg.permissions, ...pluginReg.permissions };
 
-  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(30_000)]);
+  const currentPolicy = permissions[approval.toolName] ?? engine.get(approval.toolName)?.descriptor.defaultPermission;
+  if (currentPolicy === "deny") {
+    if (pendingTask) {
+      await updatePendingTaskStatus(id, pendingTask.id, { status: "failed" }).catch(() => {});
+    }
+    await recordApprovalExecutionStatus(id, approval.approvalId, "denied_by_policy").catch(() => {});
+    throw new Problem(403, `Tool "${approval.toolName}" is currently denied by your permission policy.`);
+  }
+
+  if (pendingTask) {
+    await updatePendingTaskStatus(id, pendingTask.id, { status: "resuming" }).catch(() => {});
+  }
+
+  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(35_000)]);
+  const exactApprovalKeys = new Set<string>([approval.approvalId]);
+  if (approval.inputDigest) {
+    exactApprovalKeys.add(`${approval.toolName}:${approval.inputDigest}`);
+  }
+
   const result = await engine.executeOne(
     {
       callId: approval.approvalId,
@@ -52,11 +85,98 @@ export const POST = route(async (req) => {
     {
       userId: id,
       taskId: approval.taskId,
+      conversationId: approval.conversationId,
       signal,
-      approvedCallKeys: new Set([approval.approvalId]),
+      permissions,
+      approvedCallKeys: exactApprovalKeys,
       onAudit: (ev) => recordToolAudit(id, approval.taskId, ev),
     },
   );
+
+  await recordApprovalExecutionStatus(id, approval.approvalId, result.status).catch(() => {});
+
+  const artifacts: Array<Record<string, unknown>> = [];
+  if (result.status === "ok" && result.toolName === "document.generate" && result.data && typeof result.data === "object") {
+    artifacts.push(result.data as Record<string, unknown>);
+  }
+
+  // Continuation: safely resume any remaining dependent steps saved across Worker isolates.
+  const continuationResults: Array<{ toolName: string; status: string; summary: string }> = [];
+  let nextPendingApproval: Record<string, unknown> | undefined;
+
+  if (pendingTask && pendingTask.remainingCalls.length > 0 && result.status === "ok" && !signal.aborted) {
+    const dag = await engine.executeDag(pendingTask.remainingCalls, {
+      userId: id,
+      taskId: approval.taskId,
+      conversationId: pendingTask.conversationId,
+      signal,
+      permissions,
+      onApprovalRequired: async (nextAp, rawArgs, nextDigest) => {
+        await createToolApproval(id, approval.taskId, nextAp, rawArgs, {
+          inputDigest: nextDigest,
+          conversationId: pendingTask.conversationId,
+          pendingTaskId: pendingTask.id,
+        });
+      },
+      onAudit: (ev) => recordToolAudit(id, approval.taskId, ev),
+    });
+
+    for (const r of dag.results.values()) {
+      continuationResults.push({
+        toolName: r.toolName,
+        status: r.status,
+        summary: r.evidence.summary,
+      });
+      if (r.status === "ok" && r.toolName === "document.generate" && r.data && typeof r.data === "object") {
+        artifacts.push(r.data as Record<string, unknown>);
+      }
+    }
+
+    if (dag.pendingApprovals.length > 0) {
+      const nextAp = dag.pendingApprovals[0]!;
+      nextPendingApproval = nextAp as unknown as Record<string, unknown>;
+      const skippedIds = new Set(
+        [...dag.results.values()]
+          .filter((r) => r.status === "approval_required" && r.errorCode === "dependency_failed")
+          .map((r) => r.callId),
+      );
+      await savePendingTask({
+        id: `${pendingTask.id}:cont:${nextAp.approvalId.slice(0, 8)}`,
+        userId: id,
+        conversationId: pendingTask.conversationId,
+        promptId: pendingTask.promptId,
+        goal: pendingTask.goal,
+        approvalId: nextAp.approvalId,
+        plan: pendingTask.plan,
+        remainingCalls: pendingTask.remainingCalls.filter((c) => skippedIds.has(c.callId)),
+        completedResults: [
+          ...pendingTask.completedResults,
+          { callId: approval.approvalId, toolName: result.toolName, status: result.status, summary: result.evidence.summary },
+          ...continuationResults
+            .filter((c) => c.status === "ok")
+            .map((c, idx) => ({ callId: `cont_${idx}`, ...c })),
+        ],
+        status: "awaiting_approval",
+        expiresAt: nextAp.expiresAt,
+      }).catch(() => {});
+      await updatePendingTaskStatus(id, pendingTask.id, { status: "completed" }).catch(() => {});
+    } else {
+      const allOk = continuationResults.every((c) => c.status === "ok");
+      await updatePendingTaskStatus(id, pendingTask.id, {
+        status: allOk ? "completed" : "failed",
+        completedResults: [
+          ...pendingTask.completedResults,
+          { callId: approval.approvalId, toolName: result.toolName, status: result.status, summary: result.evidence.summary },
+          ...continuationResults.map((c, idx) => ({ callId: `cont_${idx}`, ...c })),
+        ],
+        remainingCalls: [],
+      }).catch(() => {});
+    }
+  } else if (pendingTask) {
+    await updatePendingTaskStatus(id, pendingTask.id, {
+      status: result.status === "ok" ? "completed" : signal.aborted ? "cancelled" : "failed",
+    }).catch(() => {});
+  }
 
   return {
     ok: result.status === "ok",
@@ -66,5 +186,9 @@ export const POST = route(async (req) => {
     data: result.data,
     error: result.error,
     durationMs: result.durationMs,
+    continued: continuationResults.length > 0,
+    continuationResults,
+    ...(artifacts.length ? { artifacts } : {}),
+    ...(nextPendingApproval ? { nextPendingApproval } : {}),
   };
 });

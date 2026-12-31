@@ -36,13 +36,13 @@ export const POST = route(async (req) => {
   if (params.get("parse") === "1") {
     const data = await bytes(req, MAX_DOCUMENT_BYTES);
     const parsed = await parseAttachment(name, data);
-    const artifact = parsed.text.trim()
-      ? await saveGeneratedArtifact(id, {
-          name: `${parsed.name}.extracted.txt`,
-          mimeType: "text/plain; charset=utf-8",
-          contentText: parsed.text.slice(0, 260_000),
-        }).catch(() => null)
-      : null;
+    const header = `[PARSED ${parsed.name} | kind=${parsed.kind} | bytes=${parsed.bytes}${parsed.truncated ? " | truncated=true" : ""}]\n`;
+    const bodyText = parsed.text.trim() ? `${header}${parsed.text}`.slice(0, 260_000) : header;
+    const artifact = await saveGeneratedArtifact(id, {
+      name: `${parsed.name}.extracted.txt`,
+      mimeType: "text/plain; charset=utf-8",
+      contentText: bodyText,
+    });
     return {
       ok: true,
       name: parsed.name,
@@ -53,7 +53,7 @@ export const POST = route(async (req) => {
       metadata: parsed.metadata,
       text: parsed.text,
       ...(parsed.imageDataUrl ? { imageDataUrl: parsed.imageDataUrl } : {}),
-      ...(artifact ? { artifactId: artifact.id } : {}),
+      artifactId: artifact.id,
     };
   }
   const data = await bytes(req, 65536);

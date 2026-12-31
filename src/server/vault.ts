@@ -1,23 +1,40 @@
 /**
  * Orivelo AI — Encrypted Credential Vault (AES-256-GCM, Web Crypto)
  *
- * Encrypts per-user MCP tokens, OAuth tokens, and custom plugin API keys using
- * AES-256-GCM with Additional Authenticated Data (AAD) bound to
+ * Encrypts per-user MCP tokens, OAuth tokens/verifiers, and custom plugin API
+ * keys using AES-256-GCM with Additional Authenticated Data (AAD) bound to
  * `userId:purpose:recordId` so ciphertexts cannot be transplanted across users
- * or records. Zero external dependencies; compatible with Node.js and Cloudflare Workers.
+ * or records.
+ *
+ * Supports key-versioned `v2:<keyId>:<iv>:<ct>` envelopes while transparently
+ * decrypting legacy `v1:<iv>:<ct>` envelopes and rotating via
+ * `ORIVELO_VAULT_PREVIOUS_KEY` / `ORIVELO_VAULT_PREVIOUS_KEYS`.
  */
 
 import { Problem } from "./security.ts";
 
-const ENVELOPE_PREFIX = "v1";
+const LEGACY_PREFIX = "v1";
+const ENVELOPE_PREFIX = "v2";
 const IV_BYTES = 12;
 
 let cachedTestKeyMaterial: string | null = null;
-let cachedPreviousTestKeyMaterial: string | null = null;
+let cachedPreviousTestKeyMaterials: string[] = [];
+let cachedTestKeyId: string | null = null;
 
-export function setVaultKeyForTests(secret: string | null, previousSecret: string | null = null): void {
+export function setVaultKeyForTests(
+  secret: string | null,
+  previousSecret: string | string[] | null = null,
+  keyId: string | null = null,
+): void {
   cachedTestKeyMaterial = secret;
-  cachedPreviousTestKeyMaterial = previousSecret;
+  cachedTestKeyId = keyId;
+  if (!previousSecret) {
+    cachedPreviousTestKeyMaterials = [];
+  } else if (Array.isArray(previousSecret)) {
+    cachedPreviousTestKeyMaterials = previousSecret.filter((s) => s.length >= 16);
+  } else {
+    cachedPreviousTestKeyMaterials = previousSecret.length >= 16 ? [previousSecret] : [];
+  }
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -48,13 +65,40 @@ function resolveMasterSecret(): string {
   );
 }
 
-function resolvePreviousMasterSecret(): string | null {
-  const prev = process.env.ORIVELO_VAULT_PREVIOUS_KEY?.trim();
-  if (prev && prev.length >= 16) return prev;
-  if (cachedPreviousTestKeyMaterial && cachedPreviousTestKeyMaterial.length >= 16) {
-    return cachedPreviousTestKeyMaterial;
+function resolvePreviousMasterSecrets(): string[] {
+  const out: string[] = [];
+  const multi = process.env.ORIVELO_VAULT_PREVIOUS_KEYS?.trim();
+  if (multi) {
+    for (const part of multi.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length >= 16) out.push(trimmed);
+    }
   }
-  return null;
+  const single = process.env.ORIVELO_VAULT_PREVIOUS_KEY?.trim();
+  if (single && single.length >= 16 && !out.includes(single)) {
+    out.push(single);
+  }
+  for (const t of cachedPreviousTestKeyMaterials) {
+    if (t.length >= 16 && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+async function computeKeyId(secret: string): Promise<string> {
+  const explicit = process.env.ORIVELO_VAULT_KEY_ID?.trim();
+  if (explicit && /^[a-zA-Z0-9_-]{1,24}$/.test(explicit) && !cachedTestKeyMaterial) {
+    return explicit;
+  }
+  if (cachedTestKeyId && /^[a-zA-Z0-9_-]{1,24}$/.test(cachedTestKeyId) && secret === cachedTestKeyMaterial) {
+    return cachedTestKeyId;
+  }
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`orivelo-kid:${secret}`),
+  );
+  return [...new Uint8Array(digest).subarray(0, 4)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 export function isVaultConfigured(): boolean {
@@ -64,6 +108,14 @@ export function isVaultConfigured(): boolean {
   } catch {
     return false;
   }
+}
+
+export function getEnvelopeKeyId(envelope: string | null | undefined): string | null {
+  if (!envelope || typeof envelope !== "string") return null;
+  const parts = envelope.split(":");
+  if (parts.length === 4 && parts[0] === ENVELOPE_PREFIX) return parts[1] || null;
+  if (parts.length === 3 && parts[0] === LEGACY_PREFIX) return "v1-legacy";
+  return null;
 }
 
 async function deriveAesKey(purpose: string, secretOverride?: string): Promise<CryptoKey> {
@@ -102,12 +154,17 @@ export interface VaultContext {
 
 /**
  * Encrypts a UTF-8 secret string bound cryptographically to the user, purpose, and record ID.
+ * Writes versioned `v2:<keyId>:<iv>:<ct>` envelopes for safe key rotation tracking.
  */
 export async function encryptSecret(plaintext: string, ctx: VaultContext): Promise<string> {
   if (!ctx.userId || !ctx.recordId) {
     throw new Problem(400, "Vault context requires userId and recordId.");
   }
-  const key = await deriveAesKey(ctx.purpose);
+  const secret = resolveMasterSecret();
+  const [key, kid] = await Promise.all([
+    deriveAesKey(ctx.purpose, secret),
+    computeKeyId(secret),
+  ]);
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const data = new TextEncoder().encode(plaintext);
   const ct = await crypto.subtle.encrypt(
@@ -115,26 +172,42 @@ export async function encryptSecret(plaintext: string, ctx: VaultContext): Promi
     key,
     data,
   );
-  return `${ENVELOPE_PREFIX}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
+  return `${ENVELOPE_PREFIX}:${kid}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
 }
 
 /**
- * Decrypts a vault envelope strictly verifying user/purpose/record AAD binding.
+ * Decrypts a `v2` or legacy `v1` vault envelope strictly verifying user/purpose/record AAD binding.
  */
 export async function decryptSecret(envelope: string, ctx: VaultContext): Promise<string> {
   if (!envelope || typeof envelope !== "string") {
     throw new Problem(400, "Invalid encrypted credential envelope.");
   }
   const parts = envelope.split(":");
-  if (parts.length !== 3 || parts[0] !== ENVELOPE_PREFIX) {
+  let ivB64: string;
+  let ctB64: string;
+  if (parts.length === 4 && parts[0] === ENVELOPE_PREFIX) {
+    ivB64 = parts[2]!;
+    ctB64 = parts[3]!;
+  } else if (parts.length === 3 && parts[0] === LEGACY_PREFIX) {
+    ivB64 = parts[1]!;
+    ctB64 = parts[2]!;
+  } else {
     throw new Problem(400, "Unsupported credential envelope version.");
   }
-  const iv = base64ToBytes(parts[1]!);
-  const ct = base64ToBytes(parts[2]!);
+
+  let iv: Uint8Array;
+  let ct: Uint8Array;
+  try {
+    iv = base64ToBytes(ivB64);
+    ct = base64ToBytes(ctB64);
+  } catch {
+    throw new Problem(400, "Corrupted credential envelope encoding.");
+  }
   if (iv.byteLength !== IV_BYTES || ct.byteLength < 16) {
     throw new Problem(400, "Corrupted credential envelope.");
   }
-  const tryDecryptWith = async (secret?: string) => {
+
+  const tryDecryptWith = async (secret: string) => {
     const key = await deriveAesKey(ctx.purpose, secret);
     const plain = await crypto.subtle.decrypt(
       {
@@ -147,23 +220,20 @@ export async function decryptSecret(envelope: string, ctx: VaultContext): Promis
     );
     return new TextDecoder("utf-8", { fatal: true }).decode(plain);
   };
-  try {
-    return await tryDecryptWith();
-  } catch {
-    const prevSecret = resolvePreviousMasterSecret();
-    if (prevSecret) {
-      try {
-        return await tryDecryptWith(prevSecret);
-      } catch {
-        /* fall through to uniform error */
-      }
+
+  const candidates = [resolveMasterSecret(), ...resolvePreviousMasterSecrets()];
+  for (const secret of candidates) {
+    try {
+      return await tryDecryptWith(secret);
+    } catch {
+      /* continue checking previous rotation keys */
     }
-    throw new Problem(
-      403,
-      "Credential decryption failed or ownership context mismatch.",
-      { code: "vault_decrypt_failed" },
-    );
   }
+  throw new Problem(
+    403,
+    "Credential decryption failed or ownership context mismatch.",
+    { code: "vault_decrypt_failed" },
+  );
 }
 
 /**
@@ -175,6 +245,15 @@ export async function rotateEncryptedSecret(
 ): Promise<string> {
   const plaintext = await decryptSecret(envelope, ctx);
   return encryptSecret(plaintext, ctx);
+}
+
+/**
+ * Checks whether an envelope was encrypted under an older key or legacy v1 format.
+ */
+export async function needsKeyRotation(envelope: string): Promise<boolean> {
+  if (!envelope.startsWith(`${ENVELOPE_PREFIX}:`)) return true;
+  const currentKid = await computeKeyId(resolveMasterSecret());
+  return getEnvelopeKeyId(envelope) !== currentKid;
 }
 
 /**

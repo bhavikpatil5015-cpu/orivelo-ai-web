@@ -1,10 +1,10 @@
 /**
  * Orivelo AI — Autonomous Agent Loop (Plan → Execute → Observe → Verify → Replan)
  *
- * Uses the Universal Tool Engine and Qwen 3.8 27B native function-calling
- * (via `complete()` / injected planner) to actually execute authorized tools,
- * inspect results, verify outcomes, recover from failures, pause on approval
- * gates, and deliver evidence-grounded completions.
+ * Uses the Universal Tool Engine and native function-calling (via `complete()` /
+ * injected planner) to execute authorized tools, inspect verified observations,
+ * recover from failures, pause on approval gates with durable remaining-step
+ * capture, prevent duplicate/looping calls, and deliver evidence-grounded results.
  */
 
 import { createWorkingMemory, type TaskWorkingMemory } from "../lib/memory.ts";
@@ -12,12 +12,14 @@ import type {
   AgentPlanStep,
   AgentTaskEventPayload,
   ToolCallRequest,
+  ToolCapabilityTag,
   ToolDescriptor,
   ToolExecutionEvidence,
   ToolExecutionResult,
   ToolPendingApproval,
   ToolPermissionPolicy,
 } from "../lib/tools.ts";
+import { canonicalJson } from "./persistence.ts";
 import { createToolApproval, recordToolAudit } from "./tool-governance-store.ts";
 import type { UniversalToolEngine } from "./tool-engine.ts";
 
@@ -69,6 +71,8 @@ export interface AgentLoopOutcome {
   results: ToolExecutionResult[];
   evidence: ToolExecutionEvidence[];
   pendingApprovals: ToolPendingApproval[];
+  /** Unexecuted calls remaining when paused at an approval gate (for durable resume). */
+  remainingCalls: ToolCallRequest[];
   workingMemory: TaskWorkingMemory;
   clarificationQuestion?: string;
   blockers: string[];
@@ -100,6 +104,10 @@ function defaultVerify(
   return { ok: issues.length === 0, issues, recoverable };
 }
 
+function callFingerprint(call: ToolCallRequest): string {
+  return `${call.toolName}:${canonicalJson(call.args ?? {})}`;
+}
+
 export async function runAutonomousAgentLoop(
   opts: AgentLoopOptions,
 ): Promise<AgentLoopOutcome> {
@@ -108,6 +116,9 @@ export async function runAutonomousAgentLoop(
   const allResults: ToolExecutionResult[] = [];
   const allEvidence: ToolExecutionEvidence[] = [];
   const pendingApprovals: ToolPendingApproval[] = [];
+  const executedFingerprints = new Set<string>();
+  const nonRetryableFailedFingerprints = new Set<string>();
+  let remainingCalls: ToolCallRequest[] = [];
   let currentPlan: AgentPlanStep[] = [];
   let blockers: string[] = [];
   let replanReason: string | undefined;
@@ -129,6 +140,7 @@ export async function runAutonomousAgentLoop(
         results: allResults,
         evidence: allEvidence,
         pendingApprovals,
+        remainingCalls,
         workingMemory,
         blockers: ["Cancelled by user."],
         rounds,
@@ -172,6 +184,7 @@ export async function runAutonomousAgentLoop(
         results: allResults,
         evidence: allEvidence,
         pendingApprovals,
+        remainingCalls,
         workingMemory,
         clarificationQuestion: decision.clarificationQuestion,
         blockers: [decision.clarificationQuestion],
@@ -196,21 +209,44 @@ export async function runAutonomousAgentLoop(
       break;
     }
 
+    // Deduplicate identical calls within the same batch AND skip previously succeeded
+    // or non-retryably failed identical calls to prevent loops and wasted latency.
+    const roundSeen = new Set<string>();
+    const filteredCalls: ToolCallRequest[] = [];
+    for (const call of decision.calls) {
+      const fp = callFingerprint(call);
+      if (roundSeen.has(fp)) continue;
+      if (executedFingerprints.has(fp) && round > 0) continue;
+      if (nonRetryableFailedFingerprints.has(fp)) continue;
+      roundSeen.add(fp);
+      filteredCalls.push(call);
+    }
+
+    if (filteredCalls.length === 0) {
+      blockers = blockers.length
+        ? blockers
+        : ["Stopped duplicate tool loop (no new executable actions)."];
+      break;
+    }
+
     emit({
       lifecycle: "executing",
-      stage: `Executing ${decision.calls.length} authorized action(s)`,
+      stage: `Executing ${filteredCalls.length} authorized action(s)`,
       plan: currentPlan,
     });
 
-    const dagOutcome = await opts.engine.executeDag(decision.calls, {
+    const dagOutcome = await opts.engine.executeDag(filteredCalls, {
       userId: opts.userId,
       taskId: opts.taskId,
       conversationId: opts.conversationId,
       signal: opts.signal,
       permissions: opts.permissions,
       approvedCallKeys: opts.approvedCallKeys,
-      onApprovalRequired: async (approval, rawArgs) => {
-        await createToolApproval(opts.userId, opts.taskId, approval, rawArgs);
+      onApprovalRequired: async (approval, rawArgs, inputDigest) => {
+        await createToolApproval(opts.userId, opts.taskId, approval, rawArgs, {
+          inputDigest,
+          conversationId: opts.conversationId,
+        });
       },
       onAudit: async (evidence) => {
         allEvidence.push(evidence);
@@ -245,6 +281,7 @@ export async function runAutonomousAgentLoop(
         results: allResults,
         evidence: allEvidence,
         pendingApprovals,
+        remainingCalls,
         workingMemory,
         blockers,
         rounds,
@@ -258,6 +295,15 @@ export async function runAutonomousAgentLoop(
     allResults.push(...roundResults);
 
     for (const r of roundResults) {
+      const matchedCall = filteredCalls.find((c) => c.callId === r.callId);
+      if (matchedCall) {
+        const fp = callFingerprint(matchedCall);
+        if (r.status === "ok") {
+          executedFingerprints.add(fp);
+        } else if (!r.retryable && r.status !== "timeout" && r.status !== "approval_required") {
+          nonRetryableFailedFingerprints.add(fp);
+        }
+      }
       workingMemory.observations.push({
         step: r.toolName,
         summary: r.evidence.summary,
@@ -269,7 +315,10 @@ export async function runAutonomousAgentLoop(
       } else if (r.error) {
         workingMemory.blockers.push(`${r.toolName}: ${r.error}`);
       }
-      const planStep = currentPlan.find((p) => p.id === r.callId || p.toolName === r.toolName);
+      // Match strictly by callId first to avoid clobbering sibling steps sharing the same toolName.
+      const planStep =
+        currentPlan.find((p) => p.id === r.callId) ??
+        currentPlan.find((p) => p.toolName === r.toolName && p.status === "pending");
       if (planStep) {
         planStep.status =
           r.status === "ok"
@@ -287,6 +336,12 @@ export async function runAutonomousAgentLoop(
 
     if (dagOutcome.pendingApprovals.length > 0) {
       pendingApprovals.push(...dagOutcome.pendingApprovals);
+      const approvalCallIds = new Set(
+        roundResults
+          .filter((r) => r.status === "approval_required" && r.errorCode === "dependency_failed")
+          .map((r) => r.callId),
+      );
+      remainingCalls = filteredCalls.filter((c) => approvalCallIds.has(c.callId));
       emit({
         lifecycle: "awaiting_approval",
         stage: `Waiting for approval (${dagOutcome.pendingApprovals[0]!.toolName})`,
@@ -299,6 +354,7 @@ export async function runAutonomousAgentLoop(
         results: allResults,
         evidence: allEvidence,
         pendingApprovals,
+        remainingCalls,
         workingMemory,
         blockers: [`Approval required for ${dagOutcome.pendingApprovals.map((a) => a.toolName).join(", ")}.`],
         rounds,
@@ -308,7 +364,6 @@ export async function runAutonomousAgentLoop(
       };
     }
 
-    // Verify step outputs independently
     emit({ lifecycle: "verifying", stage: "Verifying tool results", plan: currentPlan });
     const verification = (opts.verifier ?? (({ results }) => defaultVerify(results)))({
       goal: opts.goal,
@@ -324,6 +379,7 @@ export async function runAutonomousAgentLoop(
         results: allResults,
         evidence: allEvidence,
         pendingApprovals,
+        remainingCalls: [],
         workingMemory,
         blockers: [],
         rounds,
@@ -357,6 +413,7 @@ export async function runAutonomousAgentLoop(
     results: allResults,
     evidence: allEvidence,
     pendingApprovals,
+    remainingCalls: [],
     workingMemory,
     blockers,
     rounds,
@@ -383,10 +440,119 @@ export function formatEvidenceDigest(results: ToolExecutionResult[]): string {
   return sections.join("\n\n");
 }
 
+const TRIVIAL_GREETING_RE =
+  /^(?:(?:hi+|hello+|hey+|yo|hola|bonjour|hallo|olá|namaste|namaskar|salam|salaam|assalam(?:u|o)?\s*alaikum|thanks?(?:\s+you)?|thank\s+you|thx|ok(?:ay)?|got\s+it|cool|great|nice|bye|good\s+(?:morning|afternoon|evening|night)|नमस्ते|नमस्कार|धन्यवाद|शुक्रिया|ठीक\s+है|gracias|merci|danke|你好|谢谢|こんにちは|ありがとう|مرحبا|شكرا)(?:[,\s]+(?:hi+|hello+|hey+|thanks?(?:\s+you)?|thank\s+you|got\s+it|ok(?:ay)?|great|cool|nice))?)[!.?,\s]*$/iu;
+
+// Detects code supplied inline or pasted WITHOUT Markdown code fences.
+const UNFENCED_CODE_RE =
+  /(?:```[\s\S]+```|\b(?:function|const|let|var|class|interface|type|export\s+(?:default|async|function|const|class)|import\s+(?:[\w{*]|\{)|async\s+function)\b[\s\S]{0,160}(?:[=({;]|=>)|\bdef\s+\w+\s*\(|\bfrom\s+[\w.]+\s+import\s+|\bSELECT\b[\s\S]{0,80}\bFROM\b|\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE)\b|\b(?:eval|execSync|innerHTML|outerHTML|dangerouslySetInnerHTML|subprocess\.Popen|pickle\.loads?|cursor\.execute|console\.log|document\.getElementById|req\.query|res\.send)\s*\(|\b(?:Traceback\s*\(most\s+recent\s+call\s+last\)|TypeError:|SyntaxError:|ReferenceError:)|\bpackage\s+\w+[\s\S]{0,80}\bfunc\s+|\bfn\s+\w+\s*\(|\$\{[^}]+\}|[{};]\s*\n[\s\S]{0,120}[{};])/i;
+
+// Multilingual analysis/audit/review/security/debug intent
+const CODE_AUDIT_INTENT_RE =
+  /(?:\b(?:analyz|analyse|audit|review|scan|security|vuln\w*|bugs?|cycle|inspect|check|debug|fix|lint|static|refactor|exploit|injection|xss|sqli|leak|hardcoded|secret)\w*\b|\b(?:check\s+karo|audit\s+karo|review\s+karo|debug\s+karo|fix\s+karo|dekho|galti|bug\s+dhundo|suraksha|jaanch|janch)\b|जांच|समीक्षा|विश्लेषण|सुरक्षा|बग|त्रुटि|गलती|डिबग|ठीक\s*कर|\b(?:analizar|revisar|auditar|depurar|seguridad|vulnerabilidad|corregir|errores)\b|\b(?:analyser|vérifier|auditer|déboguer|sécurité|vulnérabilité|corriger)\b|\b(?:prüfen|analysieren|sicherheit|fehler|schwachstelle|überprüfen)\b|\b(?:analisar|revisar|segurança|corrigir|verificar)\b|анализ|провер|безопасност|ошибк|уязвимост|审查|分析|检查|安全|漏洞|调试|監査|確認|セキュリティ|バグ|مراجعة|تحليل|فحص|أمان|ثغرة|تصحيح)/iu;
+
+// Multilingual document/report/artifact generation intent
+const DOC_GEN_INTENT_RE =
+  /(?:\b(?:generate|create|export|save|build|produce|make|write|prepare|download)\b[^.\n]{0,50}\b(?:downloadable|csv|json|markdown|md|report|artifact|spreadsheet|file|table|summary\s+file)\b|\b(?:csv|json|markdown|report|file)\s+(?:banao|banaye|export\s+karo|generate\s+karo|download)\b|रिपोर्ट|फ़ाइल|फाइल|बनाओ|बनाएं|निर्यात|डाउनलोड|\b(?:generar|crear|exportar|descargar)\b[^.\n]{0,40}\b(?:csv|json|markdown|informe|reporte|archivo)\b|\b(?:générer|créer|exporter|télécharger)\b[^.\n]{0,40}\b(?:csv|json|markdown|rapport|fichier)\b|\b(?:erstellen|generieren|exportieren)\b[^.\n]{0,40}\b(?:csv|json|markdown|bericht|datei)\b|生成|导出|下载|报告|文件|作成|出力|レポート|تقرير|ملف|تصدير)/iu;
+
+// Multilingual comparison intent
+const COMPARE_INTENT_RE =
+  /(?:\b(?:compare|diff|difference|overlap|versus|vs\.?|mismatch|changes?\s+between)\b|\b(?:compare\s+karo|antar|tulna|fark)\b|तुलना|अंतर|फर्क|\b(?:comparar|diferencia|comparer|différence|vergleichen|unterschied)\b|对比|比较|差異|比較|مقارنة|الفرق)/iu;
+
+// Multilingual persistent memory intent
+const MEMORY_INTENT_RE =
+  /(?:\b(?:remember\s+(?:this|that|my|i\b)|save\s+(?:this\s+)?(?:to\s+)?memory|store\s+(?:this\s+)?(?:in\s+)?memory|recall|what\s+do\s+you\s+remember|forget\s+(?:this|that)|from\s+memory|yaad\s+rakh\w*|memory\s+me\s+(?:save|daal|rakh))\b|याद\s+रख|स्मृति|\b(?:recuerda|recordar|guardar\s+en\s+memoria|souviens|mémorise|merk\s+dir|speichere)\b|记住|记忆|覚えて|記憶|تذكر|ذاكرة)/iu;
+
+// Explicit external web search/extract intent
+const WEB_EXTRACT_INTENT_RE = /https:\/\/[^\s]+/i;
+
+export interface AgentToolIntentClassification {
+  shouldLoop: boolean;
+  candidateCapabilities: ToolCapabilityTag[];
+  reason: string;
+}
+
+/**
+ * Semantic, multilingual tool-routing classifier used by Agent mode to engage
+ * the Universal Tool Engine only when tools are genuinely useful.
+ * - Handles code pasted WITHOUT Markdown fences (JS/TS/Python/SQL/Go/Rust/traces)
+ * - Handles multilingual requests (English, Hindi/Hinglish, ES, FR, DE, PT, RU, ZH, JA, AR)
+ * - Skips unnecessary planner LLM calls on trivial greetings even with MCP/plugins connected
+ */
+export function classifyAgentToolIntent(params: {
+  kind: "assistant" | "agent";
+  prompt: string;
+  structured: boolean;
+  hasExternalTools: boolean;
+  hasFiles: boolean;
+  useAutonomousBrowserFlow?: boolean;
+}): AgentToolIntentClassification {
+  if (params.kind !== "agent" || params.structured) {
+    return { shouldLoop: false, candidateCapabilities: [], reason: "non_agent_or_structured" };
+  }
+  if (params.useAutonomousBrowserFlow) {
+    return { shouldLoop: false, candidateCapabilities: [], reason: "autonomous_browser_flow" };
+  }
+  const p = params.prompt.trim();
+  if (!p) {
+    return { shouldLoop: false, candidateCapabilities: [], reason: "empty_prompt" };
+  }
+  if (TRIVIAL_GREETING_RE.test(p) && !params.hasFiles) {
+    return { shouldLoop: false, candidateCapabilities: [], reason: "trivial_greeting" };
+  }
+
+  const capabilities = new Set<ToolCapabilityTag>();
+  const reasons: string[] = [];
+
+  if (UNFENCED_CODE_RE.test(p) && CODE_AUDIT_INTENT_RE.test(p)) {
+    capabilities.add("analysis");
+    capabilities.add("read");
+    reasons.push("static_code_analysis");
+  }
+  if (DOC_GEN_INTENT_RE.test(p)) {
+    capabilities.add("document");
+    capabilities.add("write");
+    reasons.push("document_generation");
+  }
+  if (params.hasFiles && COMPARE_INTENT_RE.test(p)) {
+    capabilities.add("file");
+    capabilities.add("analysis");
+    reasons.push("document_comparison");
+  }
+  if (MEMORY_INTENT_RE.test(p)) {
+    capabilities.add("memory");
+    reasons.push("memory_operation");
+  }
+  if (params.hasExternalTools) {
+    capabilities.add("external");
+    capabilities.add("network");
+    reasons.push("external_tools_available");
+  }
+  if (params.hasFiles && CODE_AUDIT_INTENT_RE.test(p)) {
+    capabilities.add("analysis");
+    capabilities.add("file");
+    reasons.push("attachment_analysis");
+  }
+  if (WEB_EXTRACT_INTENT_RE.test(p) && !params.useAutonomousBrowserFlow) {
+    capabilities.add("network");
+    capabilities.add("read");
+    reasons.push("url_extract");
+  }
+
+  if (reasons.length === 0) {
+    return { shouldLoop: false, candidateCapabilities: [], reason: "direct_response_fast_path" };
+  }
+
+  return {
+    shouldLoop: true,
+    candidateCapabilities: [...capabilities],
+    reason: reasons.join(","),
+  };
+}
+
 /**
  * Decides whether a request should enter the autonomous tool-calling Agent loop
- * or stay on the fast direct response path (minimizing model calls & free neuron usage).
- * Works for BOTH built-in tools AND user-connected MCP/plugin tools.
+ * or stay on the fast direct response path (minimizing model calls & latency).
  */
 export function shouldUseAgentToolLoop(params: {
   kind: "assistant" | "agent";
@@ -396,24 +562,5 @@ export function shouldUseAgentToolLoop(params: {
   hasFiles: boolean;
   useAutonomousBrowserFlow?: boolean;
 }): boolean {
-  if (params.kind !== "agent" || params.structured) return false;
-  if (params.useAutonomousBrowserFlow) return false;
-  if (params.hasExternalTools) return true;
-  const p = params.prompt.trim();
-  if (!p) return false;
-  // Built-in tool intent triggers (zero false positives on greetings or simple Q&A)
-  const wantsStaticCode =
-    /```[\s\S]+```/.test(p) &&
-    /\b(?:analyz|audit|review|scan|security|vuln|bug|cycle|inspect|check)\w*\b/i.test(p);
-  const wantsDocumentGen =
-    /\b(?:generate|create|export|save|build|produce)\b[^.\n]{0,40}\b(?:downloadable|csv|json|markdown|report|artifact|spreadsheet)\b/i.test(
-      p,
-    );
-  const wantsCompare =
-    params.hasFiles && /\b(?:compare|diff|difference|overlap|versus|vs)\b/i.test(p);
-  const wantsMemory =
-    /\b(?:remember (?:this|that)|save (?:this )?(?:to )?memory|recall|what do you remember)\b/i.test(
-      p,
-    );
-  return wantsStaticCode || wantsDocumentGen || wantsCompare || wantsMemory;
+  return classifyAgentToolIntent(params).shouldLoop;
 }

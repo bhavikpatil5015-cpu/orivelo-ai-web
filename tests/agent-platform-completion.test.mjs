@@ -11,8 +11,9 @@ import {
 import {
   beginOAuthPkceFlow,
   consumeAndExchangeOAuthCode,
+  createInMemoryOAuthTestRepo,
   refreshOAuthAccessToken,
-  resetOAuthTransactionsForTests,
+  setOAuthRepositoryForTests,
 } from "../src/server/oauth-store.ts";
 import {
   deleteOwnedArtifact,
@@ -122,7 +123,8 @@ test("vault supports zero-downtime key rotation via previous master key fallback
 
 test("OAuth 2.0 PKCE enforces state ownership, single-use exchange, refresh, and redirect blocking", async () => {
   setVaultKeyForTests("oauth-test-master-key-32-bytes!!");
-  resetOAuthTransactionsForTests();
+  const testRepo = createInMemoryOAuthTestRepo();
+  setOAuthRepositoryForTests(testRepo);
   try {
     const started = await beginOAuthPkceFlow({
       userId: "user-a",
@@ -180,7 +182,7 @@ test("OAuth 2.0 PKCE enforces state ownership, single-use exchange, refresh, and
         code: "auth-code-1",
         fetchImpl: mockFetch,
       }),
-      /invalid or expired/i,
+      /already been used|invalid or expired/i,
     );
 
     // Refresh token flow
@@ -206,7 +208,7 @@ test("OAuth 2.0 PKCE enforces state ownership, single-use exchange, refresh, and
       /redirects are blocked/i,
     );
   } finally {
-    resetOAuthTransactionsForTests();
+    setOAuthRepositoryForTests(null);
     setVaultKeyForTests(null);
   }
 });

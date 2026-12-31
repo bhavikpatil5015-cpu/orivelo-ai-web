@@ -6,6 +6,7 @@ import {
   BrowserLivePanel,
 } from "./browser/browser-activity-card";
 import { AgentApprovalCard } from "./agent-approval-card";
+import { ArtifactCard } from "./artifact-card";
 import {
   Paperclip,
   Copy,
@@ -123,6 +124,7 @@ const CodeBlock = memo(function CodeBlock({
     if (
       language === "orivelo-browser" ||
       language === "orivelo-approval" ||
+      language === "orivelo-artifact" ||
       !rawCode ||
       rawCode.length > limit
     ) {
@@ -153,6 +155,12 @@ const CodeBlock = memo(function CodeBlock({
   if (language === "orivelo-approval" && rawCode.trim()) {
     return (
       <AgentApprovalCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
+    );
+  }
+
+  if (language === "orivelo-artifact" && rawCode.trim()) {
+    return (
+      <ArtifactCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
   }
 

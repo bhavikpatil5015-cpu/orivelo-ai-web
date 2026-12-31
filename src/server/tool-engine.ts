@@ -27,6 +27,7 @@ import type {
   ToolResultStatus,
 } from "../lib/tools.ts";
 import { redactSensitiveText } from "./diagnostics.ts";
+import { canonicalJson } from "./persistence.ts";
 import { fenceUntrustedText, sha256Hex } from "./ssrf.ts";
 
 export interface ToolExecutionContext {
@@ -36,9 +37,13 @@ export interface ToolExecutionContext {
   signal: AbortSignal;
   /** Server-resolved permission override map (toolName -> allow/ask/deny). */
   permissions?: Record<string, ToolPermissionPolicy>;
-  /** Single-use approved call IDs or toolNames explicitly authorized by the user. */
+  /** Single-use approved keys bound to exact callId/approvalId + optional `toolName:inputDigest`. */
   approvedCallKeys?: ReadonlySet<string>;
-  onApprovalRequired?: (approval: ToolPendingApproval, args: Record<string, unknown>) => Promise<void> | void;
+  onApprovalRequired?: (
+    approval: ToolPendingApproval,
+    rawArgs: Record<string, unknown>,
+    inputDigest: string,
+  ) => Promise<void> | void;
   onAudit?: (evidence: ToolExecutionEvidence) => Promise<void> | void;
   onProgress?: (event: { callId: string; toolName: string; status: ToolResultStatus | "started"; durationMs?: number; summary?: string }) => void;
 }
@@ -129,6 +134,33 @@ export function validateAgainstJsonSchema(
       }
       if (typeof propSchema.maximum === "number" && val > propSchema.maximum) {
         errors.push(`Field "${key}" exceeds maximum.`);
+      }
+    }
+    if (Array.isArray(val)) {
+      if (typeof propSchema.minItems === "number" && val.length < propSchema.minItems) {
+        errors.push(`Field "${key}" has fewer items than required.`);
+      }
+      if (typeof propSchema.maxItems === "number" && val.length > propSchema.maxItems) {
+        errors.push(`Field "${key}" exceeds maxItems.`);
+      }
+      if (propSchema.items && typeof propSchema.items === "object" && !Array.isArray(propSchema.items)) {
+        const itemSchema = propSchema.items as Record<string, unknown>;
+        if (typeof itemSchema.type === "string") {
+          for (let i = 0; i < Math.min(val.length, 32); i++) {
+            if (!matchesJsonType(val[i], itemSchema.type)) {
+              errors.push(`Field "${key}[${i}]" must be ${itemSchema.type}.`);
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (val !== null && typeof val === "object" && !Array.isArray(val) && propSchema.type === "object" && propSchema.properties) {
+      const nested = validateAgainstJsonSchema(val, propSchema as JsonSchemaObject);
+      if (!nested.ok) {
+        for (const ne of nested.errors.slice(0, 3)) {
+          errors.push(`${key}.${ne}`);
+        }
       }
     }
   }
@@ -286,7 +318,7 @@ export class UniversalToolEngine {
   ): Promise<ToolExecutionResult> {
     const started = Date.now();
     const budget = state?.budget ?? DEFAULT_TOOL_BUDGET;
-    const inputDigest = await sha256Hex(JSON.stringify(request.args ?? {}));
+    const inputDigest = await sha256Hex(canonicalJson(request.args ?? {}));
 
     const finish = async (
       status: ToolResultStatus,
@@ -412,9 +444,10 @@ export class UniversalToolEngine {
         summary: "Blocked by tool permission policy.",
       });
     }
+    const approvalKeyExact = `${desc.name}:${inputDigest}`;
     const approvalSatisfied =
       Boolean(ctx.approvedCallKeys?.has(request.callId)) ||
-      Boolean(ctx.approvedCallKeys?.has(desc.name)) ||
+      Boolean(ctx.approvedCallKeys?.has(approvalKeyExact)) ||
       Boolean(request.idempotencyKey && ctx.approvedCallKeys?.has(request.idempotencyKey));
     if (policy === "ask" && !approvalSatisfied) {
       const pendingApproval: ToolPendingApproval = {
@@ -428,7 +461,7 @@ export class UniversalToolEngine {
         expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       };
       if (ctx.onApprovalRequired) {
-        await Promise.resolve(ctx.onApprovalRequired(pendingApproval, request.args ?? {}));
+        await Promise.resolve(ctx.onApprovalRequired(pendingApproval, request.args ?? {}, inputDigest));
       }
       return finish("approval_required", {
         source: desc.source,

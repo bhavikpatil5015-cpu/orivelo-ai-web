@@ -21,13 +21,14 @@ import {
   type Turn,
 } from "@/server/intelligence";
 import { job, orchestrate } from "@/server/agent";
-import { runAutonomousAgentLoop, shouldUseAgentToolLoop } from "@/server/agent-loop";
+import { classifyAgentToolIntent, runAutonomousAgentLoop } from "@/server/agent-loop";
 import { registerBuiltinTools } from "@/server/builtin-tools";
 import { documentText } from "@/server/files";
 import { registerUserMcpTools } from "@/server/mcp-store";
 import { searchUserMemories } from "@/server/memory-store";
 import { registerUserPluginTools } from "@/server/plugin-store";
 import { UniversalToolEngine } from "@/server/tool-engine";
+import { savePendingTask } from "@/server/tool-governance-store";
 import {
   reserve,
   finish,
@@ -151,9 +152,9 @@ export const POST = route(async (req) => {
     { catalog: catalogModels, signal: req.signal },
   );
   const routeDecision = routePlanInitial.decision;
-  // Load user-specific dynamic memory & external tool registries in parallel.
+  // Load user-specific dynamic memory, external tool registries, and attachment text in parallel.
   const toolEngine = new UniversalToolEngine();
-  const [relevantMemories, mcpReg, pluginReg] = await Promise.all([
+  const [relevantMemories, mcpReg, pluginReg, preloadedDocs] = await Promise.all([
     runPrefs.shareContext !== false
       ? searchUserMemories(id, input.prompt, { maxItems: 6, maxChars: 1400 }).catch(() => [])
       : Promise.resolve([]),
@@ -167,6 +168,16 @@ export const POST = route(async (req) => {
       toolCount: 0,
       permissions: {},
     })),
+    input.files.length > 0
+      ? Promise.all(
+          input.files.map(async (file) =>
+            (await documentText(client, id, file)).slice(
+              0,
+              Math.floor(10000 / input.files.length),
+            ),
+          ),
+        )
+      : Promise.resolve([] as string[]),
   ]);
   const memoryBlock = relevantMemories.length
     ? formatMemoriesForPrompt(relevantMemories)
@@ -195,15 +206,14 @@ export const POST = route(async (req) => {
     staticAnalysisAvailable: true,
     documentGenerationAvailable: true,
   };
-  const useAgentToolLoop =
-    Boolean(workersAiReady) &&
-    shouldUseAgentToolLoop({
-      kind: input.kind,
-      prompt: input.prompt,
-      structured: input.structured,
-      hasExternalTools,
-      hasFiles: input.files.length > 0,
-    });
+  const toolIntent = classifyAgentToolIntent({
+    kind: input.kind,
+    prompt: input.prompt,
+    structured: input.structured,
+    hasExternalTools,
+    hasFiles: input.files.length > 0,
+  });
+  const useAgentToolLoop = Boolean(workersAiReady) && toolIntent.shouldLoop;
   const pipeline = orchestrate(input, history, {
     classification: routeDecision.classification,
     toolStatus,
@@ -288,18 +298,22 @@ export const POST = route(async (req) => {
               turns: history.length,
             });
           }
-          if (input.files.length) send({ stage: "Reading attachments" });
-          const docs = await Promise.all(
-            input.files.map(async (file) =>
-              (await documentText(client, id, file)).slice(
-                0,
-                Math.floor(10000 / input.files.length),
-              ),
-            ),
-          );
-          const docsWithMemory = memoryBlock ? [memoryBlock, ...docs] : docs;
+          if (preloadedDocs.length) {
+            send({ stage: "Attachments loaded", count: preloadedDocs.length });
+          }
+          const docs = preloadedDocs;
+          const docsWithMemory = memoryBlock ? [memoryBlock, ...docs] : [...docs];
+          const generatedArtifactCards: string[] = [];
           let verifiedToolNames: string[] = [];
           if (useAgentToolLoop) {
+            const compactHistory = history.slice(-6).map((t) => ({
+              role: t.role,
+              content: t.content.slice(0, 600),
+            }));
+            const compactAttachments = docs.map((d, i) => ({
+              index: i + 1,
+              preview: d.slice(0, 1200),
+            }));
             const loopOutcome = await runAutonomousAgentLoop({
               taskId: key,
               userId: id,
@@ -311,7 +325,14 @@ export const POST = route(async (req) => {
               signal,
               onEvent: (ev) => send({ event: "agent_lifecycle", ...ev }),
               planner: async ({ goal, availableTools, workingMemory, previousResults, replanReason }) => {
-                const toolDefs: ToolDefinition[] = availableTools.slice(0, 16).map((t) => ({
+                // Prioritize capability-matched tools while preserving connected MCP/plugin tools.
+                const matched = toolIntent.candidateCapabilities.length
+                  ? toolEngine.selectForCapabilities(toolIntent.candidateCapabilities, {
+                      permissions: mergedPermissions,
+                    })
+                  : availableTools;
+                const candidatePool = matched.length ? matched : availableTools;
+                const toolDefs: ToolDefinition[] = candidatePool.slice(0, 16).map((t) => ({
                   type: "function",
                   function: {
                     name: t.name,
@@ -323,12 +344,15 @@ export const POST = route(async (req) => {
                   {
                     role: "system",
                     content:
-                      "You are Orivelo Agent tool selector. Decide which authorized tools to call to fulfill the user goal, or return no tool calls if you already have sufficient verified evidence.",
+                      "You are Orivelo Agent tool selector. Choose the minimal set of authorized tools needed to fulfill the user goal, using attachment content, memory, and previous results accurately. Do not repeat completed tool calls. Return no tool calls when verified evidence is sufficient or no tool applies. Never claim code execution.",
                   },
                   {
                     role: "user",
                     content: JSON.stringify({
                       goal,
+                      ...(compactHistory.length ? { recentHistory: compactHistory } : {}),
+                      ...(compactAttachments.length ? { attachments: compactAttachments } : {}),
+                      ...(memoryBlock ? { relevantMemory: memoryBlock.slice(0, 1200) } : {}),
                       ...(replanReason ? { replanReason } : {}),
                       completedSteps: workingMemory.completedStepIds,
                       previousResults: previousResults.map((r) => ({
@@ -374,8 +398,41 @@ export const POST = route(async (req) => {
             verifiedToolNames = loopOutcome.evidence
               .filter((e) => e.status === "ok" && e.verified)
               .map((e) => e.toolName);
+            for (const r of loopOutcome.results) {
+              if (
+                r.status === "ok" &&
+                r.toolName === "document.generate" &&
+                r.data &&
+                typeof r.data === "object" &&
+                "artifactId" in r.data
+              ) {
+                generatedArtifactCards.push(
+                  `\n\n\`\`\`orivelo-artifact\n${JSON.stringify(r.data)}\n\`\`\`\n`,
+                );
+              }
+            }
             if (loopOutcome.status === "awaiting_approval" && loopOutcome.pendingApprovals.length > 0) {
               const ap = loopOutcome.pendingApprovals[0]!;
+              await savePendingTask({
+                id: `${key}:ap:${ap.approvalId.slice(0, 8)}`,
+                userId: id,
+                conversationId: input.conversation,
+                promptId: input.promptId,
+                goal: input.prompt,
+                approvalId: ap.approvalId,
+                plan: loopOutcome.plan,
+                remainingCalls: loopOutcome.remainingCalls,
+                completedResults: loopOutcome.results
+                  .filter((r) => r.status === "ok")
+                  .map((r) => ({
+                    callId: r.callId,
+                    toolName: r.toolName,
+                    status: r.status,
+                    summary: r.evidence.summary,
+                  })),
+                status: "awaiting_approval",
+                expiresAt: ap.expiresAt,
+              }).catch(() => {});
               send({
                 event: "approval_required",
                 lifecycle: "awaiting_approval",
@@ -596,6 +653,11 @@ export const POST = route(async (req) => {
           );
           signal.throwIfAborted();
           if (result) send({ delta: result });
+          if (generatedArtifactCards.length > 0 && !input.structured) {
+            for (const cardBlock of generatedArtifactCards) {
+              send({ delta: cardBlock });
+            }
+          }
           await finish(id, key, "done");
           logDiagnosticEvent("info", {
             scope: "run",

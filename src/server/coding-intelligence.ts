@@ -68,7 +68,24 @@ export function detectLanguageFromHint(filenameOrLang: string, code: string): st
   if (/\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE TABLE|ALTER TABLE)\b/i.test(code)) {
     return "sql";
   }
-  if (/^\s*(?:def |class |import |from .+ import )/m.test(code)) return "python";
+  if (/^\s*def\s+\w+\s*\(|^\s*from\s+[\w.]+\s+import\s+/m.test(code)) return "python";
+  if (
+    /\b(?:interface\s+[A-Z]\w*|type\s+[A-Z]\w*\s*=|:\s*(?:string|number|boolean|unknown|any)\b|as\s+const\b)/.test(
+      code,
+    )
+  ) {
+    return "typescript";
+  }
+  if (
+    /\b(?:const|let|var)\s+\w+\s*=|\bfunction\s+\w*\s*\(|\bexport\s+(?:default|async|function|const|class)\b|\bimport\s+[\w{*]|\bconsole\.\w+\(|\beval\s*\(|\binnerHTML\b|=>/.test(
+      code,
+    )
+  ) {
+    return "javascript";
+  }
+  if (/^\s*package\s+\w+\b/m.test(code) && /\bfunc\s+/.test(code)) return "go";
+  if (/\bfn\s+\w+\s*\(/.test(code) && /\blet\s+(?:mut\s+)?\w+/.test(code)) return "rust";
+  if (/^\s*(?:def |class |import )/m.test(code)) return "python";
   return "text";
 }
 

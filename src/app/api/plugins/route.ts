@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { validatePluginManifest } from "@/lib/plugins";
 import { identity } from "@/server/auth";
-import { buildOAuthPkceAuthorizationUrl } from "@/server/plugin-engine";
+import { beginOAuthPkceFlow } from "@/server/oauth-store";
 import {
   deletePlugin,
+  getOwnedPlugin,
   installPlugin,
   listUserPlugins,
   updatePlugin,
@@ -27,9 +28,11 @@ const validateSchema = z.object({
 
 const oauthUrlSchema = z.object({
   action: z.literal("oauth_url"),
+  targetId: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,63}$/),
   authorizationUrl: z.string().url().max(500),
+  tokenUrl: z.string().url().max(500),
   clientId: z.string().min(1).max(256),
-  redirectUri: z.string().url().max(500),
+  clientSecret: z.string().max(512).optional(),
   scopes: z.array(z.string().max(128)).max(16).default([]),
 });
 
@@ -71,15 +74,27 @@ export const POST = route(async (req) => {
     return validatePluginManifest(payload.manifest);
   }
   if (payload.action === "oauth_url") {
-    const state = crypto.randomUUID();
-    const pkce = await buildOAuthPkceAuthorizationUrl({
+    const owned = await getOwnedPlugin(id, payload.targetId);
+    if (!owned) throw new Problem(404, "Plugin not found.");
+    const origin = process.env.APP_ORIGIN?.trim();
+    if (!origin) {
+      throw new Problem(503, "APP_ORIGIN is not configured for OAuth callbacks.", {
+        code: "oauth_unconfigured",
+      });
+    }
+    const redirectUri = `${origin.replace(/\/+$/, "")}/api/oauth/callback`;
+    const started = await beginOAuthPkceFlow({
+      userId: id,
+      targetType: "plugin",
+      targetId: payload.targetId,
       authorizationUrl: payload.authorizationUrl,
+      tokenUrl: payload.tokenUrl,
       clientId: payload.clientId,
-      redirectUri: payload.redirectUri,
+      clientSecret: payload.clientSecret,
+      redirectUri,
       scopes: payload.scopes,
-      state,
     });
-    return { ok: true, authorizationUrl: pkce.url, state, codeChallenge: pkce.codeChallenge };
+    return { ok: true, ...started, redirectUri };
   }
   const installed = await installPlugin(id, payload.manifest, {
     credential: payload.credential,

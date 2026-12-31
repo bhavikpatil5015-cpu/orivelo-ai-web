@@ -312,6 +312,78 @@ export async function api(
   }
   return result as Awaited<ReturnType<Response["json"]>>;
 }
+
+/**
+ * Authenticated private artifact download using account-consistency header
+ * (`x-forge-user`). Never exposes unrestricted public download URLs.
+ */
+export async function downloadArtifact(
+  user: string,
+  artifactId: string,
+  fallbackName = "artifact",
+): Promise<{ filename: string; bytes: number }> {
+  if (!user || !artifactId) {
+    throw new Error("Sign in to download this artifact.");
+  }
+  const response = await fetch(
+    `/api/artifacts?id=${encodeURIComponent(artifactId)}&download=1`,
+    {
+      method: "GET",
+      cache: "no-store",
+      headers: {
+        "x-forge-user": user,
+      },
+    },
+  );
+  if (!response.ok) {
+    if (response.status === 412 && typeof window !== "undefined") {
+      throw new Error("Your signed-in account changed. Reload the page to download.");
+    }
+    if (response.status === 401) {
+      throw new Error("Your session expired. Sign in again to download this file.");
+    }
+    if (response.status === 404 || response.status === 410) {
+      throw new Error("This artifact is no longer available or has expired.");
+    }
+    let message = `Download failed (HTTP ${response.status}).`;
+    try {
+      const errJson = (await response.json()) as { error?: unknown };
+      if (typeof errJson?.error === "string" && errJson.error.trim()) {
+        message = errJson.error;
+      }
+    } catch {
+      /* keep fallback message */
+    }
+    throw new Error(message);
+  }
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  let filename = fallbackName;
+  if (match?.[1]) {
+    try {
+      filename = decodeURIComponent(match[1]);
+    } catch {
+      filename = fallbackName;
+    }
+  }
+  const blob = await response.blob();
+  if (typeof document !== "undefined" && typeof URL.createObjectURL === "function") {
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      anchor.rel = "noopener";
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    }
+  }
+  return { filename, bytes: blob.size };
+}
 type Edit = (state: OriveloState) => OriveloState;
 type Remote = { state: OriveloState; revision: number; imported: boolean };
 export class CloudStore {

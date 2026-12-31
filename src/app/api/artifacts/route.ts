@@ -38,6 +38,9 @@ export const GET = route(async (req) => {
         ...privateHeaders,
         "Content-Type": art.mimeType,
         "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(art.name)}`,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+        "X-Orivelo-Artifact-Sha256": art.sha256,
       },
     });
   }
@@ -47,6 +50,7 @@ export const GET = route(async (req) => {
     mimeType: art.mimeType,
     bytes: art.bytes,
     sha256: art.sha256,
+    expiresAt: art.expiresAt ?? null,
     content: art.contentText,
     createdAt: art.createdAt,
   };

@@ -41,7 +41,23 @@ export function IntegrationsSection({ user }: { user: string }) {
   const [audit, setAudit] = useState<ToolExecutionEvidence[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(() => {
+    if (typeof window === "undefined") return null;
+    const oauth = new URLSearchParams(window.location.search).get("oauth");
+    if (!oauth) return null;
+    const map: Record<string, { kind: "ok" | "error"; text: string }> = {
+      connected: { kind: "ok", text: "OAuth authorization connected and encrypted securely." },
+      denied: { kind: "error", text: "OAuth authorization was denied by the provider." },
+      invalid: { kind: "error", text: "Invalid or missing OAuth callback parameters." },
+      expired: { kind: "error", text: "OAuth authorization session expired. Please try again." },
+      replayed: { kind: "error", text: "OAuth callback state was already consumed." },
+      mismatch: { kind: "error", text: "OAuth session did not belong to the signed-in account." },
+      unauthenticated: { kind: "error", text: "Sign in again to complete OAuth connection." },
+      unavailable: { kind: "error", text: "Durable OAuth storage is temporarily unavailable." },
+      failed: { kind: "error", text: "OAuth token exchange failed. Check client credentials and retry." },
+    };
+    return map[oauth] ?? null;
+  });
 
   // Add MCP form state
   const [showAddMcp, setShowAddMcp] = useState(false);
@@ -314,6 +330,8 @@ export function IntegrationsSection({ user }: { user: string }) {
                     </div>
                     <div className="file-row-size">
                       {s.url} · {s.tools.length} tool(s) · default: {s.defaultPermission}
+                      {s.oauthScopes?.length ? ` · scopes: ${s.oauthScopes.join(", ")}` : ""}
+                      {s.oauthExpiresAt ? ` · token expires: ${new Date(s.oauthExpiresAt).toLocaleString()}` : ""}
                     </div>
                   </div>
                 </div>
@@ -415,6 +433,8 @@ export function IntegrationsSection({ user }: { user: string }) {
                     <div className="file-row-size">
                       {p.manifest.actions.length} action(s) · {p.usageCount} call(s)
                       {p.hasCredential ? " · secret saved" : ""}
+                      {p.oauthScopes?.length ? ` · scopes: ${p.oauthScopes.join(", ")}` : ""}
+                      {p.oauthExpiresAt ? ` · expires: ${new Date(p.oauthExpiresAt).toLocaleString()}` : ""}
                     </div>
                   </div>
                 </div>

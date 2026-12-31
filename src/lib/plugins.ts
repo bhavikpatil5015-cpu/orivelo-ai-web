@@ -99,6 +99,8 @@ export interface PluginPublicRecord {
   hasCredential: boolean;
   credentialPreview: string | null;
   oauthExpiresAt: string | null;
+  oauthScopes?: string[];
+  oauthConnected?: boolean;
   actionPermissions: Record<string, ToolPermissionPolicy>;
   usageCount: number;
   lastUsedAt?: string;
