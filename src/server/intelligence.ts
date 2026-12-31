@@ -27,6 +27,8 @@ export type Turn = {
 
 import { DEFAULT_WORKERS_AI_MODEL } from "../lib/models.ts";
 import { resolveModel } from "./providers.ts";
+import { completeVelona, isVelonaSelection } from "./velona-provider.ts";
+import { ProviderUnavailable } from "./velona-adapter.ts";
 import { runWorkersAiCompletion, type AdaptiveBudgetTask } from "./workers-ai.ts";
 
 const CONTEXT_STOPWORDS = new Set([
@@ -172,7 +174,17 @@ export async function complete(
   },
 ) {
   void userId;
-  const model = resolveModel(requestedModel ?? DEFAULT_WORKERS_AI_MODEL);
+  if (isVelonaSelection(requestedModel)) {
+    try {
+      const paid = await completeVelona(requestedModel!, messages, signal, delta, { ...options, structured });
+      return { ...paid, partial: false, providerUsed: "velona", modelUsed: requestedModel! };
+    } catch (err) {
+      if (!(err instanceof ProviderUnavailable) || signal.aborted) throw err;
+      // Only known pre-stream rejection or local budget refusal can fall back.
+      // Never repeat a paid call or overwrite a partial response.
+    }
+  }
+  const model = resolveModel(isVelonaSelection(requestedModel) ? DEFAULT_WORKERS_AI_MODEL : requestedModel ?? DEFAULT_WORKERS_AI_MODEL);
   const out = await runWorkersAiCompletion(model, messages, signal, delta, {
     ...options,
     structured,
@@ -180,6 +192,8 @@ export async function complete(
   });
   return {
     text: out.text,
+    providerUsed: "cloudflare-workers-ai",
+    modelUsed: model,
     input: out.input,
     output: out.output,
     ...(out.input === null && typeof out.estimatedInput === "number"
