@@ -192,8 +192,7 @@ export async function complete(
   });
   return {
     text: out.text,
-    providerUsed: "cloudflare-workers-ai",
-    modelUsed: model,
+    ...(isVelonaSelection(requestedModel) ? { providerUsed: "cloudflare-workers-ai", modelUsed: model } : {}),
     input: out.input,
     output: out.output,
     ...(out.input === null && typeof out.estimatedInput === "number"
