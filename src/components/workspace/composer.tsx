@@ -206,7 +206,7 @@ export function Composer({
               </div>
             )}
 
-            <ModelPickerButton />
+            <ModelPickerButton selectedModel={chat.selectedModel} onSelect={chat.setSelectedModel} />
           </div>
 
           <div className="cmp-right">
