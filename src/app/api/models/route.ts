@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
 import { discoverModels } from "@/server/model-registry";
 import { isFreeOnlyMode, providerCapabilities } from "@/server/providers";
+import { velonaModels } from "@/server/velona-provider";
 import { isWorkersAiAvailable, workersAiQuota } from "@/server/workers-ai";
 
 export const dynamic = "force-dynamic";
@@ -12,6 +13,7 @@ export async function GET(req: Request) {
   const active = providers.find((p) => p.configured);
   const freeOnly = isFreeOnlyMode();
   const discovery = await discoverModels(freeOnly, req.signal);
+  const paidModels = await velonaModels(req.signal).catch(() => []);
   const quotaSnapshot = workersAiQuota.snapshot({ freeOnly });
 
   // Return minimal public model availability without exposing internal
@@ -23,7 +25,8 @@ export async function GET(req: Request) {
       source: discovery.source,
       fetchedAt: discovery.fetchedAt,
       defaultModel: active ? DEFAULT_WORKERS_AI_MODEL : null,
-      models: discovery.models,
+      models: [...discovery.models, ...paidModels],
+      velonaAvailable: paidModels.length > 0,
       workersAi: {
         configured: workersAiConfigured,
         model: DEFAULT_WORKERS_AI_MODEL,

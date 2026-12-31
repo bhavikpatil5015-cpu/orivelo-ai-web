@@ -68,6 +68,8 @@ export async function generateText(
   report: (progress: Progress) => void,
   options?: GenerateOptions,
 ) {
+  // A disconnected paid request may already have incurred a charge. Never replay automatically.
+  const maxRetries = input.model?.startsWith("velona:") ? 0 : MAX_TRANSIENT_RETRIES;
   signal = AbortSignal.any([signal, AbortSignal.timeout(165000)]);
   const browserTimezone = (() => {
     try {
@@ -102,9 +104,9 @@ export async function generateText(
         }),
       });
     } catch (fetchErr) {
-      if (signal.aborted || attempt >= MAX_TRANSIENT_RETRIES) throw fetchErr;
+      if (signal.aborted || attempt >= maxRetries) throw fetchErr;
       report({
-        stage: `Reconnecting… (${attempt + 1}/${MAX_TRANSIENT_RETRIES})`,
+        stage: `Reconnecting… (${attempt + 1}/${maxRetries})`,
         content: "",
       });
       await sleepWithAbort(nextReconnectDelayMs(attempt, { baseMs: 600, maxMs: 4000 }), signal);
@@ -140,7 +142,7 @@ export async function generateText(
         // Non-JSON gateway body (e.g. HTML 502/504 page); keep clean status message.
       }
       if (
-        attempt < MAX_TRANSIENT_RETRIES &&
+        attempt < maxRetries &&
         isRetryableHttpFailure(
           response.status,
           errorCode,
@@ -152,7 +154,7 @@ export async function generateText(
             ? Math.min(10_000, Math.ceil(retryAfterSec * 1000))
             : nextReconnectDelayMs(attempt, { baseMs: 600, maxMs: 4000 });
         report({
-          stage: `Temporary error — retrying… (${attempt + 1}/${MAX_TRANSIENT_RETRIES})`,
+          stage: `Temporary error — retrying… (${attempt + 1}/${maxRetries})`,
           content: "",
         });
         await sleepWithAbort(delayMs, signal);
@@ -240,10 +242,10 @@ export async function generateText(
         !content.trim() &&
         !errObj?.partialContent &&
         errObj?.retryable !== false &&
-        attempt < MAX_TRANSIENT_RETRIES;
+        attempt < maxRetries;
       if (canRetryEmpty) {
         report({
-          stage: `Stream interrupted — retrying… (${attempt + 1}/${MAX_TRANSIENT_RETRIES})`,
+          stage: `Stream interrupted — retrying… (${attempt + 1}/${maxRetries})`,
           content: "",
         });
         await sleepWithAbort(nextReconnectDelayMs(attempt, { baseMs: 600, maxMs: 4000 }), signal);
@@ -253,9 +255,9 @@ export async function generateText(
       const msg = err instanceof Error ? err.message : "Stream interrupted. Retry the request.";
       throw makeStreamError(msg);
     }
-    if (!content.trim() && attempt < MAX_TRANSIENT_RETRIES) {
+    if (!content.trim() && attempt < maxRetries) {
       report({
-        stage: `Stream interrupted — retrying… (${attempt + 1}/${MAX_TRANSIENT_RETRIES})`,
+        stage: `Stream interrupted — retrying… (${attempt + 1}/${maxRetries})`,
         content: "",
       });
       await sleepWithAbort(nextReconnectDelayMs(attempt, { baseMs: 600, maxMs: 4000 }), signal);
