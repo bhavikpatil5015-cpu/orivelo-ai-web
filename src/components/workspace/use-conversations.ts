@@ -38,7 +38,7 @@ export function useConversations(
   select: (id: string) => void,
 ) {
   const [streams, setStreams] = useState<Record<string, ChatProgress>>({});
-  const selectedModel = DEFAULT_WORKERS_AI_MODEL;
+  const [selectedModel, setSelectedModel] = useState(DEFAULT_WORKERS_AI_MODEL);
   const [pending] = useState(() => new Pending());
   const buffersRef = useRef<Map<string, AdaptiveStreamBuffer>>(new Map());
   const streamMetaRef = useRef<Map<string, ChatProgress>>(new Map());
@@ -583,6 +583,7 @@ export function useConversations(
     stop,
     retry,
     selectedModel,
+    setSelectedModel,
     draft,
     edit,
     discard,
