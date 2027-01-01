@@ -1,3 +1,4 @@
+import { canVerifyOwnedTotp, ownedTotpFactors } from "@/server/admin/mfa-factors";
 import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { requireAdmin } from "@/server/admin/rbac";
 import { captureSecurityEvent } from "@/server/admin/telemetry";
@@ -26,7 +27,8 @@ export const GET = route(async (req) => {
   const ctx = await requireAdmin(req, undefined, { allowMfaPending: true });
   const { data, error } = await ctx.client.auth.mfa.listFactors();
   if (error) throw new Problem(503, "Unable to read MFA factors.");
-  const totp = (data?.totp ?? []).map((f) => ({
+  if (!Array.isArray(data?.all)) throw new Problem(503, "Unable to read MFA factors.");
+  const totp = ownedTotpFactors(data.all).map((f) => ({
     id: f.id,
     friendlyName: f.friendly_name ?? "Authenticator",
     status: f.status,
@@ -62,6 +64,41 @@ export const POST = route(async (req) => {
         "Verify your existing MFA factor before enrolling an additional authenticator.",
         { code: "mfa_required" },
       );
+    }
+
+    // A new first enrollment replaces only this caller's unfinished TOTP setup.
+    // Never remove a verified factor during enrollment.
+    if (!ctx.mfa.hasVerifiedFactor && ctx.mfa.currentLevel === "aal1") {
+      const { data: listed, error: listErr } = await ctx.client.auth.mfa.listFactors();
+      if (listErr || !Array.isArray(listed?.all)) {
+        throw new Problem(503, "Unable to read pending MFA factors.");
+      }
+      const owned = ownedTotpFactors(listed.all);
+      if (owned.some((f) => f.status === "verified")) {
+        throw new Problem(403, "Verify your existing authenticator before enrolling again.", { code: "mfa_required" });
+      }
+      for (const factor of owned.filter((f) => f.status === "unverified")) {
+        await writeMandatoryAuditLog({
+          actorId: ctx.userId,
+          actorRole: ctx.role,
+          action: "mfa.pending_reset_requested",
+          targetType: "mfa_factor",
+          targetId: factor.id,
+          severity: "warn",
+          requestId: ctx.requestId,
+        });
+        const { error: removeErr } = await ctx.client.auth.mfa.unenroll({ factorId: factor.id });
+        if (removeErr) throw new Problem(409, "Unable to replace the pending authenticator. Reload and retry.");
+        await writeMandatoryAuditLog({
+          actorId: ctx.userId,
+          actorRole: ctx.role,
+          action: "mfa.pending_reset",
+          targetType: "mfa_factor",
+          targetId: factor.id,
+          severity: "warn",
+          requestId: ctx.requestId,
+        });
+      }
     }
 
     const { data, error } = await ctx.client.auth.mfa.enroll({
@@ -114,10 +151,11 @@ export const POST = route(async (req) => {
 
     // Verify the factor belongs to the authenticated admin before creating a challenge.
     const { data: ownedFactors, error: ownErr } = await ctx.client.auth.mfa.listFactors();
-    if (ownErr || !Array.isArray(ownedFactors?.totp)) {
+    if (ownErr || !Array.isArray(ownedFactors?.all)) {
       throw new Problem(503, "Unable to verify MFA factor ownership.");
     }
-    const ownsFactor = ownedFactors.totp.some((f) => f.id === payload.factorId);
+    const owned = ownedTotpFactors(ownedFactors.all);
+    const ownsFactor = owned.some((f) => f.id === payload.factorId);
     if (!ownsFactor) {
       void captureSecurityEvent({
         eventType: "mfa_factor_ownership_mismatch",
@@ -129,6 +167,13 @@ export const POST = route(async (req) => {
         detail: "Blocked MFA verification referencing a factor not owned by caller.",
       });
       throw new Problem(403, "Invalid MFA factor for this account.");
+    }
+
+    // A stale pending setup must not become a substitute for an existing verified factor.
+    if (!canVerifyOwnedTotp(owned, payload.factorId, ctx.mfa.currentLevel)) {
+      throw new Problem(403, "Verify your existing authenticator before completing an additional enrollment.", {
+        code: "mfa_required",
+      });
     }
 
     const { data: challenge, error: chErr } = await ctx.client.auth.mfa.challenge({
@@ -173,10 +218,11 @@ export const POST = route(async (req) => {
     }
     // Never allow privileged accounts to remove their last verified TOTP factor.
     const { data: listed, error: listErr } = await ctx.client.auth.mfa.listFactors();
-    if (listErr) throw new Problem(503, "Unable to verify enrolled MFA factors.");
-    const verifiedTotp = (listed?.totp ?? []).filter((f) => f.status === "verified");
+    if (listErr || !Array.isArray(listed?.all)) throw new Problem(503, "Unable to verify enrolled MFA factors.");
+    const owned = ownedTotpFactors(listed.all);
+    const verifiedTotp = owned.filter((f) => f.status === "verified");
     const targetIsVerified = verifiedTotp.some((f) => f.id === payload.factorId);
-    if (!verifiedTotp.some((f) => f.id === payload.factorId) && !(listed?.totp ?? []).some((f) => f.id === payload.factorId)) {
+    if (!owned.some((f) => f.id === payload.factorId)) {
       throw new Problem(403, "Invalid MFA factor for this account.");
     }
     if (ctx.mfa.requiredForRole && targetIsVerified && verifiedTotp.length <= 1) {

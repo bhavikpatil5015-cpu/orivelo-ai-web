@@ -56,6 +56,9 @@ export function AdminMfaGate({
   async function startEnroll() {
     setBusy(true);
     setError("");
+    setEnrolling(null);
+    setSelectedFactorId("");
+    setCode("");
     try {
       const res = (await api(
         session.userId,
@@ -144,6 +147,9 @@ export function AdminMfaGate({
               <span>Manual key</span>
               <code>{enrolling.secret}</code>
             </div>
+            <Button type="button" variant="accent" disabled={busy} onClick={() => void startEnroll()}>
+              Generate new authenticator key
+            </Button>
           </div>
         )}
 
