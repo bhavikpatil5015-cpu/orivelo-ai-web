@@ -558,7 +558,7 @@ export async function testCatalogPlugin(userId: string, id: string, signal: Abor
   if (!rec || !entry || !catalogConnectionMatches(rec.manifest, entry)) throw new Problem(404, "Catalog connection not found.");
   if (await isIntegrationBlockedByAdmin("plugin", id, new URL(entry.manifest.baseUrl).hostname)) throw new Problem(403, "Integration blocked by administrator.");
   const credential = await resolvePluginCredential(rec, { fetchImpl });
-  if (!credential) throw new Problem(401, "Save a restricted access token before testing.");
+  if (!credential) throw new Problem(422, "Save a restricted access token before testing.", { code: "plugin_credential_missing" });
   const action = entry.manifest.actions.find(a => a.id === entry.testActionId)!;
   const started = Date.now();
   try {
@@ -566,7 +566,7 @@ export async function testCatalogPlugin(userId: string, id: string, signal: Abor
     if (!Array.isArray(result.data)) throw new Problem(502, "Provider returned an unexpected response.");
     return { ok: true, latencyMs: Date.now() - started, status: result.status };
   } catch (err) {
-    if (err instanceof Problem && (err.status === 401 || err.status === 403)) throw new Problem(err.status, "Provider rejected this credential or its permissions.");
+    if (err instanceof Problem && (err.status === 401 || err.status === 403)) throw new Problem(422, "Provider rejected this credential or its permissions.", { code: "plugin_provider_auth_rejected" });
     throw new Problem(502, "Connection test failed. Verify provider status and token scope.");
   }
 }
