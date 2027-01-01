@@ -118,26 +118,18 @@ export const POST = route(async (req) => {
       .from("admin_roles")
       .select("user_id,role");
     if (roleErr) throw new Problem(503, "Unable to list privileged accounts.");
-    const targets = (Array.isArray(roleRows) ? roleRows : [])
-      .map((r) => String((r as { user_id?: unknown }).user_id ?? ""))
-      .filter((uid) => uid && uid !== ctx.userId);
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "security.emergency_admin_session_revoke",
-      targetType: "admin_sessions",
-      targetId: "all_other_admins",
-      severity: "critical",
-      reason: raw.reason,
-      metadata: { targetCount: targets.length },
-      requestId: ctx.requestId,
+    const envIds = (process.env.ORIVELO_ADMIN_IDS ?? process.env.FORGE_ADMIN_IDS ?? "").split(",").map((id) => id.trim());
+    const targets = [...new Set([
+      ...(Array.isArray(roleRows) ? roleRows : []).map((r) => String((r as { user_id?: unknown }).user_id ?? "")),
+      ...envIds,
+    ])].filter((uid) => uid && uid !== ctx.userId);
+    const revoked = await db.rpc("admin_revoke_app_sessions_audited", {
+      p_actor_id: ctx.userId, p_actor_role: ctx.role, p_user_ids: targets,
+      p_reason: raw.reason, p_request_id: ctx.requestId,
     });
-    let revoked = 0;
-    for (const uid of targets) {
-      const { error } = await db.auth.admin.signOut(uid, "global");
-      if (!error) revoked += 1;
-    }
-    return { ok: true, revoked, targeted: targets.length };
+    if (revoked.error || revoked.data !== targets.length) throw new Problem(503, "Unable to confirm application session revocation.");
+    return { ok: true, revoked: revoked.data, targeted: targets.length };
+
   }
 
   const payload = raw as z.infer<typeof addRuleSchema>;
