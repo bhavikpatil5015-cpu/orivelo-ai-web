@@ -16,7 +16,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/cloud";
 import type { McpAuthType, McpServerPublic } from "@/lib/mcp";
-import type { PluginPublicRecord } from "@/lib/plugins";
+import { catalogConnectionMatches, type IntegrationCatalogEntry } from "@/lib/integration-catalog";
+import type { OriveloPluginManifest, PluginPublicRecord } from "@/lib/plugins";
 import type { ToolExecutionEvidence, ToolPermissionPolicy } from "@/lib/tools";
 
 const SAMPLE_PLUGIN_MANIFEST = JSON.stringify(
@@ -60,6 +61,11 @@ const OAUTH_STATUS_MAP: Record<string, { kind: "ok" | "error"; text: string }> =
 
 export function IntegrationsSection({ user }: { user: string }) {
   const [mcpServers, setMcpServers] = useState<McpServerPublic[]>([]);
+  const [catalog, setCatalog] = useState<IntegrationCatalogEntry[]>([]);
+  const [catalogQuery, setCatalogQuery] = useState("");
+  const [reviewInstall, setReviewInstall] = useState(false);
+  const [tokenTarget, setTokenTarget] = useState<string | null>(null);
+  const [tokenValue, setTokenValue] = useState("");
   const [plugins, setPlugins] = useState<PluginPublicRecord[]>([]);
   const [audit, setAudit] = useState<ToolExecutionEvidence[]>([]);
   const [loading, setLoading] = useState(true);
@@ -112,6 +118,7 @@ export function IntegrationsSection({ user }: { user: string }) {
     ].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
     return {
       servers: (Array.isArray(mcpRes?.servers) ? mcpRes.servers : []) as McpServerPublic[],
+      catalog: (Array.isArray(pluginRes?.catalog) ? pluginRes.catalog : []) as IntegrationCatalogEntry[],
       plugins: (Array.isArray(pluginRes?.plugins) ? pluginRes.plugins : []) as PluginPublicRecord[],
       audit: combined.slice(0, 12) as ToolExecutionEvidence[],
     };
@@ -122,6 +129,7 @@ export function IntegrationsSection({ user }: { user: string }) {
       const next = await fetchData();
       setMcpServers(next.servers);
       setPlugins(next.plugins);
+      setCatalog(next.catalog);
       setAudit(next.audit);
     } catch {
       setStatus({ kind: "error", text: "Unable to load integrations right now." });
@@ -137,6 +145,7 @@ export function IntegrationsSection({ user }: { user: string }) {
         if (!active) return;
         setMcpServers(next.servers);
         setPlugins(next.plugins);
+        setCatalog(next.catalog);
         setAudit(next.audit);
       })
       .catch(() => {
@@ -249,12 +258,22 @@ export function IntegrationsSection({ user }: { user: string }) {
       const res = await api(user, "plugins", "POST", {
         action: "install",
         manifest: parsed,
+        ...(reviewInstall ? { enabled: false } : {}),
         ...(pluginCred.trim() ? { credential: pluginCred.trim() } : {}),
       });
       setPluginCred("");
       setShowAddPlugin(false);
+      setReviewInstall(false);
       return `Installed plugin "${res.plugin.manifest.name}".`;
     });
+  }
+
+  function reviewManifest(manifest: OriveloPluginManifest) {
+    setPluginJson(JSON.stringify({ ...manifest, visibility: "private",
+      actions: manifest.actions.map(a => ({ ...a, defaultPermission: "ask" })) }, null, 2));
+    setPluginCred("");
+    setReviewInstall(true);
+    setShowAddPlugin(true);
   }
 
   async function startOAuthConnect() {
@@ -657,6 +676,24 @@ export function IntegrationsSection({ user }: { user: string }) {
         )}
       </div>
 
+      <div className="card task-panel" style={{ display: "grid", gap: 12 }}>
+        <h3>Integration Marketplace</h3>
+        <input className="field" aria-label="Search integrations" placeholder="Search integrations" value={catalogQuery} onChange={e => setCatalogQuery(e.target.value)} />
+        {catalog.filter(entry => [entry.manifest.name, entry.category, entry.manifest.description].join(" ").toLowerCase().includes(catalogQuery.trim().toLowerCase())).map(entry => {
+          const installed = plugins.some(p => p.isOwner && p.id === entry.id);
+          return <div key={entry.id} className="file-row" style={{flexWrap:"wrap", gap:8}}>
+            <div className="settings-row-info">
+              <strong>{entry.manifest.name} · {entry.category}</strong>
+              <span>{entry.manifest.description} {entry.credentialHelp}</span>
+              <a href={entry.documentationUrl} target="_blank" rel="noreferrer">Provider documentation</a>
+            </div>
+            <Button variant="outline" size="sm" disabled={installed} onClick={() => reviewManifest(entry.manifest)}>{installed ? "Installed" : "Review & install"}</Button>
+          </div>;
+        })}
+        {catalog.length === 0 && !loading && <p className="muted">Catalog unavailable.</p>}
+        <p className="muted">Catalog recipes install disabled with approval required for each action by default. Saving a token does not verify connectivity.</p>
+      </div>
+
       {/* Plugins & Custom API Integrations */}
       <div className="card task-panel" style={{ display: "grid", gap: 12 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -666,7 +703,7 @@ export function IntegrationsSection({ user }: { user: string }) {
             </strong>
             <span>Manifest-driven HTTPS integrations with granular action permissions.</span>
           </div>
-          <Button variant="outline" size="sm" onClick={() => setShowAddPlugin((v) => !v)}>
+          <Button variant="outline" size="sm" onClick={() => { setShowAddPlugin((v) => !v); setReviewInstall(false); setPluginJson(SAMPLE_PLUGIN_MANIFEST); setPluginCred(""); }}>
             <Plus size={13} /> {showAddPlugin ? "Close" : "Install JSON"}
           </Button>
         </div>
@@ -701,6 +738,7 @@ export function IntegrationsSection({ user }: { user: string }) {
         ) : (
           <div className="file-list">
             {plugins.map((p) => {
+              const catalogEntry = catalog.find(e => catalogConnectionMatches(p.manifest, e));
               const oauthCfg = p.manifest.auth.type === "oauth2" ? p.manifest.auth : null;
               return (
                 <div key={`${p.ownerId}-${p.id}`} style={{ display: "grid", gap: 6 }}>
@@ -715,7 +753,8 @@ export function IntegrationsSection({ user }: { user: string }) {
                         </div>
                         <div className="file-row-size">
                           {p.manifest.actions.length} action(s) · {p.usageCount} call(s)
-                          {p.hasCredential ? " · secret saved" : ""}
+                          {p.isOwner ? (p.enabled ? " · enabled" : " · disabled") : " · published recipe"}
+                          {p.hasCredential ? " · secret saved (not verified)" : ""}
                           {oauthCfg
                             ? p.oauthConnected
                               ? " · OAuth connected"
@@ -728,8 +767,15 @@ export function IntegrationsSection({ user }: { user: string }) {
                         </div>
                       </div>
                     </div>
+                    {!p.isOwner && <Button size="sm" variant="outline" onClick={() => reviewManifest(p.manifest)}>Review private copy</Button>}
                     {p.isOwner && (
                       <div className="file-row-actions">
+                        {catalogEntry && <Button size="sm" variant="outline" disabled={busyId !== null} onClick={() => void runAction(`plugin:test:${p.id}`, async () => {
+                          const res = await api(user, "plugins", "POST", {action:"test_catalog", id:p.id});
+                          if (res?.ok !== true) throw new Error("Connection not verified.");
+                          return `Provider access verified (HTTP ${res.status}, ${res.latencyMs} ms).`;
+                        })}>Test connection</Button>}
+                        {(p.manifest.auth.type === "bearer" || p.manifest.auth.type === "api_key") && <Button size="sm" variant="outline" onClick={() => {setTokenTarget(p.id); setTokenValue("");}}>Save token</Button>}
                         {oauthCfg && (
                           <button
                             type="button"
@@ -818,6 +864,14 @@ export function IntegrationsSection({ user }: { user: string }) {
                       </div>
                     )}
                   </div>
+                  {p.isOwner && tokenTarget === p.id && <div style={{display:"grid",gap:6}}>
+                    <input className="field" type="password" autoComplete="off" aria-label="New restricted access token" value={tokenValue} onChange={e => setTokenValue(e.target.value)} />
+                    <Button size="sm" disabled={!tokenValue.trim() || busyId !== null} onClick={() => void runAction(`plugin:token:${p.id}`, async () => {
+                      await api(user, "plugins", "PATCH", {id:p.id, credential:tokenValue.trim()});
+                      setTokenValue(""); setTokenTarget(null); return "Credential saved. Use Test connection to verify catalog access.";
+                    })}>Save credential</Button>
+                    <Button size="sm" variant="outline" onClick={() => {setTokenTarget(null); setTokenValue("");}}>Cancel</Button>
+                  </div>}
                   {p.isOwner && p.manifest.actions.length > 0 && (
                     <details style={{ fontSize: 12, paddingLeft: 8 }}>
                       <summary className="muted" style={{ cursor: "pointer" }}>
@@ -895,3 +949,4 @@ export function IntegrationsSection({ user }: { user: string }) {
     </div>
   );
 }
+
