@@ -38,6 +38,7 @@ import {
   isDurableStorageRequired,
   isSupabaseConfigured,
 } from "./persistence.ts";
+import { isIntegrationBlockedByAdmin } from "./admin/platform.ts";
 import { Problem } from "./security.ts";
 import type { RegisteredTool, UniversalToolEngine } from "./tool-engine.ts";
 import { decryptSecret, encryptSecret, maskSecret } from "./vault.ts";
@@ -601,6 +602,7 @@ export async function registerUserMcpTools(
 
   for (const internal of internals) {
     if (!internal.enabled) continue;
+    if (await isIntegrationBlockedByAdmin("mcp", internal.id)) continue;
     serverCount += 1;
     for (const tool of internal.tools) {
       const fullName = sanitizeMcpToolName(internal.id, tool.name);

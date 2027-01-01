@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { authClient, identity } from "@/server/auth";
+import { captureSecurityEvent } from "@/server/admin/telemetry";
 import {
   body,
   checkDistributedRateLimit,
@@ -43,6 +44,13 @@ export const POST = route(async (req) => {
     Math.ceil(limitConfig.windowMs / 1000),
   );
   if (!rl.ok) {
+    void captureSecurityEvent({
+      eventType: "auth_rate_limit",
+      severity: "medium",
+      sourceIp: ip,
+      path: "/api/auth",
+      detail: `Rate limit hit on auth action "${form.action}".`,
+    });
     throw new Problem(
       429,
       "Too many authentication attempts. Please wait and try again.",
@@ -136,7 +144,16 @@ export const POST = route(async (req) => {
     });
     if (error?.code === "email_not_confirmed")
       throw new Problem(403, "Verify your email before signing in.");
-    if (error || !data.user?.email_confirmed_at) throw failed;
+    if (error || !data.user?.email_confirmed_at) {
+      void captureSecurityEvent({
+        eventType: "auth_login_failed",
+        severity: "low",
+        sourceIp: ip,
+        path: "/api/auth",
+        detail: "Failed email/password sign-in attempt.",
+      });
+      throw failed;
+    }
     return { url: "/workspace" };
   }
 

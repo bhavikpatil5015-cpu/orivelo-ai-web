@@ -2,7 +2,8 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { identity } from "@/server/auth";
-import { admin, Problem } from "@/server/security";
+import { isAnyAdmin } from "@/server/admin/rbac";
+import { Problem } from "@/server/security";
 import { Workspace } from "@/components/workspace/layout";
 async function Protected() {
   await connection();
@@ -30,11 +31,12 @@ async function Protected() {
       </main>
     );
   }
+  const hasAdminAccess = await isAnyAdmin(session.id).catch(() => false);
   return (
     <Workspace
       key={session.id}
       userId={session.id}
-      isAdmin={admin(session.id)}
+      isAdmin={hasAdminAccess}
       email={session.profile.email}
       avatarUrl={session.profile.avatarUrl}
     />

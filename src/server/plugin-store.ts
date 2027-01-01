@@ -29,6 +29,7 @@ import {
   isDurableStorageRequired,
   isSupabaseConfigured,
 } from "./persistence.ts";
+import { isIntegrationBlockedByAdmin } from "./admin/platform.ts";
 import { buildPluginRegisteredTools } from "./plugin-engine.ts";
 import { Problem } from "./security.ts";
 import type { UniversalToolEngine } from "./tool-engine.ts";
@@ -496,6 +497,7 @@ export async function registerUserPluginTools(
 
   for (const internal of internals) {
     if (!internal.enabled) continue;
+    if (await isIntegrationBlockedByAdmin("plugin", internal.id)) continue;
     pluginCount += 1;
     const built = buildPluginRegisteredTools({
       manifest: internal.manifest,

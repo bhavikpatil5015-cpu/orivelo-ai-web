@@ -5,8 +5,16 @@ import { checkResearchAccess } from "@/server/research";
 import { verify } from "@/server/verification";
 import { identity } from "@/server/auth";
 import {
+  checkIpRestriction,
+  getPlatformSettings,
+  isUserSuspendedByAdmin,
+} from "@/server/admin/platform";
+import { isAnyAdmin } from "@/server/admin/rbac";
+import { captureServerIncident } from "@/server/admin/telemetry";
+import {
   body,
   checkDistributedRateLimit,
+  getClientIp,
   route,
   Problem,
   privateHeaders,
@@ -54,6 +62,31 @@ import { type VerifiedToolStatus } from "@/lib/system-context";
 
 export const POST = route(async (req) => {
   const { id, client } = await identity(req);
+  const [platformCfg, suspension, ipCheck] = await Promise.all([
+    getPlatformSettings(),
+    isUserSuspendedByAdmin(id),
+    checkIpRestriction(getClientIp(req)),
+  ]);
+  if (ipCheck.action === "block") {
+    throw new Problem(403, ipCheck.reason || "Access restricted.", {
+      code: "ip_restricted",
+    });
+  }
+  if (suspension.suspended) {
+    throw new Problem(
+      403,
+      suspension.reason
+        ? `Account suspended: ${suspension.reason}`
+        : "Your account is currently suspended. Contact support.",
+      { code: "account_suspended" },
+    );
+  }
+  if (platformCfg.maintenanceMode && !(await isAnyAdmin(id).catch(() => false))) {
+    throw new Problem(503, platformCfg.maintenanceMessage, {
+      code: "maintenance_mode",
+      retryAfterSeconds: 120,
+    });
+  }
   // Allow up to 160 KiB JSON so multi-byte UTF-8 prompts up to 48K chars reach
   // our byte-aware context budget check instead of failing with a raw HTTP 413.
   const input = await body(req, job, 160 * 1024);
@@ -711,6 +744,18 @@ export const POST = route(async (req) => {
             stopped,
             detail: sanitizeErrorMessage(err),
           });
+          if (!stopped) {
+            void captureServerIncident({
+              title: err instanceof Problem ? `Run failed (${err.code || err.status})` : "Run execution failure",
+              errorMessage: sanitizeErrorMessage(err),
+              errorCode: err instanceof Problem ? (err.code ?? String(err.status)) : null,
+              stackTrace: err instanceof Error ? (err.stack ?? null) : null,
+              component: `api/run:${input.kind}`,
+              category: "ai",
+              severity: err instanceof Problem && err.status < 500 ? "medium" : "high",
+              requestId: key,
+            });
+          }
           await finish(id, key, stopped ? "cancelled" : "failed").catch(
             () => {},
           );

@@ -1,35 +1,24 @@
 import { getBloodRuntimeStatus } from "@/lib/blood/runtime";
-import { identity } from "@/server/auth";
+import { writeAuditLog } from "@/server/admin/audit";
+import { requireAdmin } from "@/server/admin/rbac";
+import { checked, database } from "@/server/database";
 import { logDiagnosticEvent } from "@/server/diagnostics";
-import {
-  route,
-  body,
-  admin,
-  checkDistributedRateLimit,
-  Problem,
-} from "@/server/security";
-import { database, checked } from "@/server/database";
+import { body, Problem, route } from "@/server/security";
 import { isWorkersAiAvailable } from "@/server/workers-ai";
 import { z } from "zod";
-async function authorize(req: Request) {
-  const { id } = await identity(req);
-  if (!admin(id)) throw new Problem(403, "Administrator access required.");
-  const rl = await checkDistributedRateLimit("admin", id, 30, 60);
-  if (!rl.ok) {
-    throw new Problem(429, `Rate limited. Retry in ${rl.retryAfterSeconds}s.`, {
-      code: "rate_limit",
-      retryAfterSeconds: rl.retryAfterSeconds,
-    });
-  }
-  return { db: database(), id };
-}
+
+export const dynamic = "force-dynamic";
+
 export const GET = route(async (req) => {
-  const { db } = await authorize(req);
+  await requireAdmin(req, "overview:read");
+  const db = database();
   const stats = checked(await db.rpc("forge_stats"));
   const users = await db.auth.admin.listUsers({ page: 1, perPage: 1 });
   if (users.error) throw new Problem(503, "Unable to count accounts.");
   const workersAiReady = await isWorkersAiAvailable();
-  const ai = workersAiReady ? "Workers AI (AI) bound · connectivity unverified" : "Not configured";
+  const ai = workersAiReady
+    ? "Workers AI (AI) bound · connectivity unverified"
+    : "Not configured";
   const runtime = getBloodRuntimeStatus();
   return {
     ...stats,
@@ -47,11 +36,13 @@ export const GET = route(async (req) => {
     },
   };
 });
+
 export const PUT = route(async (req) => {
-  const { db, id } = await authorize(req);
+  const ctx = await requireAdmin(req, "limits:write");
+  const db = database();
   const limits = await body(
     req,
-    z.object({
+    z.strictObject({
       daily: z.int().min(1).max(500),
       concurrent: z.int().min(1).max(4),
     }),
@@ -69,7 +60,17 @@ export const PUT = route(async (req) => {
     scope: "route",
     event: "admin_limits_updated",
     errorCode: `daily=${limits.daily},concurrent=${limits.concurrent}`,
-    sessionId: id,
+    sessionId: ctx.userId,
+  });
+  await writeAuditLog({
+    actorId: ctx.userId,
+    actorRole: ctx.role,
+    action: "limits.update",
+    targetType: "usage_limits",
+    targetId: "singleton",
+    severity: "warn",
+    metadata: limits,
+    requestId: ctx.requestId,
   });
   return { ok: true };
 });

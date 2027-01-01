@@ -1,8 +1,29 @@
 import { serverConfig } from "@/server/supabase-config";
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+
+function getAdminHost(): string | null {
+  const raw =
+    process.env.ORIVELO_ADMIN_HOST?.trim() ||
+    process.env.NEXT_PUBLIC_ADMIN_HOST?.trim() ||
+    "";
+  if (!raw) return null;
+  return raw.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
+}
+
 export async function proxy(request: NextRequest) {
-  let response = NextResponse.next({ request });
+  const host = (request.headers.get("host") ?? "").toLowerCase();
+  const hostname = host.split(":")[0] ?? "";
+  const configuredAdminHost = getAdminHost();
+  const isAdminSubdomain = Boolean(configuredAdminHost && hostname === configuredAdminHost);
+  const pathname = request.nextUrl.pathname;
+
+  // Rewrite root requests on the dedicated admin subdomain directly into the private portal.
+  let response =
+    isAdminSubdomain && pathname === "/"
+      ? NextResponse.rewrite(new URL("/admin", request.url), { request })
+      : NextResponse.next({ request });
+
   const settings = serverConfig();
   if (settings) {
     const client = createServerClient(settings.url, settings.key, {
@@ -12,7 +33,10 @@ export async function proxy(request: NextRequest) {
           for (const { name, value } of items) request.cookies.set(name, value);
           const previousHeaders = new Headers(response.headers);
           const previousCookies = response.cookies.getAll();
-          response = NextResponse.next({ request });
+          response =
+            isAdminSubdomain && pathname === "/"
+              ? NextResponse.rewrite(new URL("/admin", request.url), { request })
+              : NextResponse.next({ request });
           for (const [key, value] of previousHeaders.entries()) {
             if (key.toLowerCase() !== "set-cookie") {
               response.headers.set(key, value);
@@ -40,9 +64,14 @@ export async function proxy(request: NextRequest) {
       /* Preserve existing cookies on transient refresh failures; page handles retry. */
     }
   }
+
   response.headers.set("Cache-Control", "private, no-store");
+  if (isAdminSubdomain || pathname.startsWith("/admin")) {
+    response.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+    response.headers.set("X-Frame-Options", "DENY");
+  }
   return response;
 }
 export const config = {
-  matcher: ["/workspace/:path*", "/admin/:path*", "/auth"],
+  matcher: ["/", "/workspace/:path*", "/admin/:path*", "/auth"],
 };

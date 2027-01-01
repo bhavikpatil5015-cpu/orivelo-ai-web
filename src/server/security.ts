@@ -359,6 +359,21 @@ export function route(handler: (req: Request) => Promise<unknown>) {
           errorCategory: err instanceof Error ? err.name : "UnknownError",
           errorCode: err instanceof Error ? err.message : "unhandled",
         });
+        if (process.env.SUPABASE_SECRET_KEY?.trim()) {
+          void import("./admin/telemetry.ts")
+            .then(({ captureServerIncident }) =>
+              captureServerIncident({
+                title: err instanceof Error ? err.name : "Unhandled route error",
+                errorMessage: err instanceof Error ? err.message : "Unhandled server error",
+                stackTrace: err instanceof Error ? (err.stack ?? null) : null,
+                component: new URL(req.url).pathname,
+                category: "api",
+                severity: "high",
+                requestId,
+              }),
+            )
+            .catch(() => {});
+        }
       }
       const error =
         err instanceof Problem
