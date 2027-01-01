@@ -57,7 +57,8 @@ export function verify(
     (!options?.allowBrowserMentions && unsupportedBrowser.test(s)) ||
     (!options?.allowSearchMentions && unsupportedWithSearch.test(s));
 
-  if (!text.trim() || forbidden(text)) throw reject();
+  // Reserved research blocks are produced only by the server after synthesis.
+  if (!text.trim() || forbidden(text) || /(?:`{3,}|~{3,})\s*orivelo-sources\b/i.test(text)) throw reject();
   try {
     if (structured) {
       const value = JSON.parse(text);

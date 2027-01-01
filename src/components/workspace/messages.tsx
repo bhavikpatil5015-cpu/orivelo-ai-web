@@ -1,3 +1,4 @@
+import { parseSourceCards } from "@/lib/grounded-response";
 import { memo, useRef, useEffect, useMemo, useState, createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -125,6 +126,7 @@ const CodeBlock = memo(function CodeBlock({
       language === "orivelo-browser" ||
       language === "orivelo-approval" ||
       language === "orivelo-artifact" ||
+      language === "orivelo-sources" ||
       !rawCode ||
       rawCode.length > limit
     ) {
@@ -144,6 +146,25 @@ const CodeBlock = memo(function CodeBlock({
     } catch {
       setCopied(false);
     }
+  }
+
+  if (language === "orivelo-sources") {
+    const payload = streaming ? null : parseSourceCards(rawCode.trim());
+    if (!payload) return null;
+    return (
+      <section aria-label="Source excerpts" className="source-cards" style={{display:"grid",gap:8,marginTop:12}}>
+        <strong>Sources</strong>
+        {payload.sources.map((source,index)=>(
+          <div key={source.url} className="source-card" style={{border:"1px solid currentColor",borderRadius:12,padding:12,overflowWrap:"anywhere"}}>
+            <a href={source.url} target="_blank" rel="noopener noreferrer" style={{fontWeight:600}}>
+              {index+1}. {source.title}
+            </a>
+            <div style={{fontSize:12,opacity:0.75}}>{new URL(source.url).hostname}</div>
+            {source.excerpt && <p style={{margin:"8px 0 0",fontSize:13}}>{source.excerpt}</p>}
+          </div>
+        ))}
+      </section>
+    );
   }
 
   if (language === "orivelo-browser" && rawCode.trim()) {
@@ -294,7 +315,7 @@ const Markdown = memo(function Markdown({
   return (
     <>
       {stableBlocks.map((block, i) => (
-        <MarkdownBlock key={i} content={block} />
+        <MarkdownBlock key={i} content={block} streaming={streaming && /^(?:\s*)(?:`{3,}|~{3,})\s*orivelo-sources\b/i.test(block)} />
       ))}
       {safeActive && (
         <div

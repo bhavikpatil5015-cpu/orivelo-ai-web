@@ -44,7 +44,7 @@ export function researchPlan(input: Job) {
       503,
       "No authorized MCP server or executable external skill is configured.",
     );
-  const route = researchIntent(p);
+  const route = researchIntent(p, { allowImplicit: input.files.length === 0 });
   if (!route) return;
   const { urls, browser } = route;
   if (
