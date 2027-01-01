@@ -334,7 +334,7 @@ test("marketplace verifies provider responses, protects ownership and existing c
       const manifest = entry.manifest;
       assert.equal(validatePluginManifest(manifest).ok, true);
       await installPlugin("market-owner", manifest, { enabled: false });
-      await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal), /restricted access token/i);
+      await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal), err => err.status === 422 && /restricted access token/i.test(err.message));
       await assert.rejects(testCatalogPlugin("other-user", entry.id, signal), /not found/i);
       await updatePlugin("market-owner", { id: entry.id, credential: "fixture-token" });
       await assert.rejects(installPlugin("market-owner", manifest, { credential: "different-fixture-token" }), /already installed/i);
@@ -347,7 +347,7 @@ test("marketplace verifies provider responses, protects ownership and existing c
       assert.equal(result.ok, true);
       assert.equal(result.status, 200);
       assert.deepEqual(Object.keys(result).sort(), ["latencyMs", "ok", "status"]);
-      await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal, async () => new Response("", {status: 401})), /rejected/i);
+      await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal, async () => new Response("", {status: 401})), err => err.status === 422 && /rejected/i.test(err.message));
       await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal, async () => Response.json({unexpected: true})), /Connection test failed/i);
     }
     const engine = new UniversalToolEngine();
