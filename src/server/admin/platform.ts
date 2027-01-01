@@ -50,10 +50,20 @@ export function invalidatePlatformCaches(): void {
   blockedIpsCache = null;
 }
 
+function policyBackendConfigured(): boolean {
+  if (process.env.SUPABASE_SECRET_KEY?.trim()) return true;
+  if (process.env.NODE_ENV === "production" || process.env.APP_ORIGIN?.startsWith("https://")) {
+    throw new Problem(503, "Security policy service unavailable. Please retry.", {
+      code: "security_policy_unavailable", retryAfterSeconds: 15,
+    });
+  }
+  return false;
+}
+
 export async function getPlatformSettings(force = false): Promise<PlatformSettingsSnapshot> {
   const now = Date.now();
+  if (!policyBackendConfigured()) return { ...DEFAULT_PLATFORM_SETTINGS };
   if (!force && settingsCache && settingsCache.until > now) return settingsCache.value;
-  if (!process.env.SUPABASE_SECRET_KEY?.trim()) return { ...DEFAULT_PLATFORM_SETTINGS };
   try {
     const { database } = await import("../database.ts");
     const { data, error } = await database()
@@ -68,7 +78,7 @@ export async function getPlatformSettings(force = false): Promise<PlatformSettin
         { code: "security_policy_unavailable", retryAfterSeconds: 15 },
       );
     }
-    if (!data) return { ...DEFAULT_PLATFORM_SETTINGS };
+    if (!data) throw new Problem(503, "Security policy settings missing.", { code: "security_policy_unavailable" });
     const r = data as Record<string, unknown>;
     const rawFlags =
       r.feature_flags_json && typeof r.feature_flags_json === "object"
@@ -118,7 +128,7 @@ export async function isIntegrationBlockedByAdmin(
   targetKey: string,
   targetHost?: string | null,
 ): Promise<boolean> {
-  if (!process.env.SUPABASE_SECRET_KEY?.trim()) return false;
+  if (!policyBackendConfigured()) return false;
   const now = Date.now();
   if (!blockedIntegrationsCache || blockedIntegrationsCache.until <= now) {
     try {
@@ -173,7 +183,7 @@ export async function isUserSuspendedByAdmin(userId: string): Promise<{
   suspended: boolean;
   reason: string | null;
 }> {
-  if (!userId || !process.env.SUPABASE_SECRET_KEY?.trim()) {
+  if (!policyBackendConfigured() || !userId) {
     return { suspended: false, reason: null };
   }
   try {
@@ -239,8 +249,9 @@ export async function checkIpRestriction(ip: string): Promise<{
   action: "allow" | "block" | "throttle";
   reason?: string;
 }> {
-  if (!ip || ip === "unknown" || !process.env.SUPABASE_SECRET_KEY?.trim()) {
-    return { action: "allow" };
+  if (!policyBackendConfigured()) return { action: "allow" };
+  if (!ip || ip === "unknown") {
+    throw new Problem(503, "Network identity unavailable.", { code: "ip_policy_unavailable" });
   }
   const now = Date.now();
   if (!blockedIpsCache || blockedIpsCache.until <= now) {
