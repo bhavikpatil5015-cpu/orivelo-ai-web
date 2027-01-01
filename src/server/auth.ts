@@ -86,5 +86,18 @@ export async function identity(req?: Request) {
       412,
       "The signed-in account changed. Reload to continue.",
     );
+  // Verify the signed session identifier against the authoritative database.
+  // A refreshed JWT cannot revive an application-revoked session.
+  const claims = await client.auth.getClaims();
+  const sid = claims.data?.claims?.session_id;
+  if (claims.error || typeof sid !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)) {
+    throw new Problem(401, "Sign in again to continue.", { code: "invalid_session" });
+  }
+  const { database } = await import("./database");
+  const active = await database().rpc("admin_session_is_active", {
+    p_user_id: user.id, p_session_id: sid,
+  });
+  if (active.error) throw new Problem(503, "Session verification unavailable.", { code: "session_verification_unavailable" });
+  if (active.data !== true) throw new Problem(401, "Your session has expired or been revoked. Sign in again.", { code: "session_revoked" });
   return { client, user, id: user.id, profile: profileFromUser(user) };
 }
