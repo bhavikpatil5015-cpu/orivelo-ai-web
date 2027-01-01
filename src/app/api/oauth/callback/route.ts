@@ -1,8 +1,9 @@
+import { checkIpRestriction, isUserSuspendedByAdmin } from "@/server/admin/platform";
 import { identity } from "@/server/auth";
 import { saveMcpOAuthTokens } from "@/server/mcp-store";
 import { consumeAndExchangeOAuthCode } from "@/server/oauth-store";
 import { savePluginOAuthTokens } from "@/server/plugin-store";
-import { privateHeaders, Problem } from "@/server/security";
+import { getClientIp, privateHeaders, Problem } from "@/server/security";
 
 export const dynamic = "force-dynamic";
 
@@ -31,6 +32,10 @@ export async function GET(request: Request) {
     // External OAuth redirects are top-level GET navigations (no custom headers).
     // Cookie-authenticated user ID is verified against the durable transaction owner.
     const { id } = await identity();
+    const ipCheck = await checkIpRestriction(getClientIp(request));
+    if (ipCheck.action === "block") return redirectSettings("denied");
+    const suspension = await isUserSuspendedByAdmin(id);
+    if (suspension.suspended) return redirectSettings("denied");
     const exchanged = await consumeAndExchangeOAuthCode({
       userId: id,
       state,

@@ -25,7 +25,7 @@ export const GET = route(async (req) => {
 
   if (severity !== "all") query = query.eq("severity", severity);
   if (action) {
-    const safe = action.replace(/[%_,()]/g, "");
+    const safe = action.replace(/[%_,()."'\\]/g, "");
     if (safe) query = query.ilike("action", `%${safe}%`);
   }
 
@@ -35,15 +35,49 @@ export const GET = route(async (req) => {
 
   let integrity: { intact: boolean; checked: number; brokenAtId: string | null } | null = null;
   if (verify && !migrationPending) {
-    const { data: chainRows } = await db
-      .from("admin_audit_logs")
-      .select("*")
-      .order("created_at", { ascending: true })
-      .order("id", { ascending: true })
-      .limit(500);
-    integrity = await verifyAuditChain(
-      Array.isArray(chainRows) ? (chainRows as AuditLogEntry[]) : [],
-    );
+    const rpcRes = await db.rpc("admin_verify_audit_chain", { p_limit: 2000 });
+    if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === "object") {
+      const sqlVerify = rpcRes.data as {
+        intact?: boolean;
+        checked?: number;
+        brokenAtId?: string | null;
+      };
+      const { data: v1Rows, error: v1Err } = await db
+        .from("admin_audit_logs")
+        .select("*")
+        .order("seq", { ascending: true })
+        .limit(2000);
+      const orderedRows =
+        !v1Err && Array.isArray(v1Rows)
+          ? (v1Rows as AuditLogEntry[])
+          : (((
+              await db
+                .from("admin_audit_logs")
+                .select("*")
+                .order("created_at", { ascending: true })
+                .order("id", { ascending: true })
+                .limit(2000)
+            ).data ?? []) as AuditLogEntry[]);
+      const tsVerify = await verifyAuditChain(orderedRows);
+      integrity =
+        sqlVerify.intact === false
+          ? {
+              intact: false,
+              checked: Number(sqlVerify.checked ?? 0),
+              brokenAtId: sqlVerify.brokenAtId ?? null,
+            }
+          : tsVerify;
+    } else {
+      const { data: chainRows } = await db
+        .from("admin_audit_logs")
+        .select("*")
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true })
+        .limit(2000);
+      integrity = await verifyAuditChain(
+        Array.isArray(chainRows) ? (chainRows as AuditLogEntry[]) : [],
+      );
+    }
   }
 
   return {

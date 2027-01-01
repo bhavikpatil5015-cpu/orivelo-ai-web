@@ -1,5 +1,6 @@
 import { identity } from "@/server/auth";
-import { route } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { getClientIp, route } from "@/server/security";
 import { getQuotaStatus } from "@/server/usage";
 import { isFreeOnlyMode } from "@/server/providers";
 import { DEFAULT_WORKERS_AI_MODEL } from "@/lib/models";
@@ -14,6 +15,7 @@ export const dynamic = "force-dynamic";
 
 export const GET = route(async (req) => {
   const { id, client } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const freeOnly = isFreeOnlyMode();
   const [recentUsage, exactCount, account, workersAiBound, accountQuota] =
     await Promise.all([

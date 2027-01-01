@@ -1,9 +1,15 @@
 /**
  * Orivelo AI — Tamper-Resistant Hash-Chained Audit Log Writer & Verifier
+ *
+ * Uses transactional PostgreSQL advisory locking (`public.admin_append_audit_log`)
+ * and unique `prev_hash` constraints to prevent concurrent hash-chain forks.
+ * Privileged mutations MUST call `writeMandatoryAuditLog`, which fails closed
+ * (HTTP 503) if audit recording fails or is unavailable.
  */
 
-import { canonicalJson, isMissingRelationError } from "../persistence.ts";
+import { canonicalJson } from "../persistence.ts";
 import { redactSensitiveText } from "../diagnostics.ts";
+import { Problem } from "../security.ts";
 import { sha256Hex } from "../ssrf.ts";
 
 export type AuditSeverity = "info" | "warn" | "critical";
@@ -22,6 +28,8 @@ export interface AuditLogInput {
 
 export interface AuditLogEntry {
   id: string;
+  seq?: number;
+  chain_version?: number;
   actor_id: string | null;
   actor_role: string;
   action: string;
@@ -92,8 +100,9 @@ export async function computeAuditEntryHash(payload: {
 
 /**
  * Verifies a chronologically ascending array of audit log entries.
- * Reports whether every entry's hash matches its canonical payload and links
- * cleanly to the preceding entry's hash.
+ * Enforces GENESIS anchor on entry 0, unbroken `prev_hash` links, and exact
+ * hash verification for chain_version 1 entries (chain_version 2 entries are
+ * verified authoritatively by `public.admin_verify_audit_chain` in PostgreSQL).
  */
 export async function verifyAuditChain(
   entriesAsc: AuditLogEntry[],
@@ -101,83 +110,115 @@ export async function verifyAuditChain(
   if (entriesAsc.length === 0) return { intact: true, checked: 0, brokenAtId: null };
   for (let i = 0; i < entriesAsc.length; i++) {
     const row = entriesAsc[i]!;
+    if (i === 0 && row.prev_hash !== "GENESIS") {
+      return { intact: false, checked: 1, brokenAtId: row.id };
+    }
     if (i > 0) {
       const prev = entriesAsc[i - 1]!;
       if (row.prev_hash !== prev.entry_hash) {
         return { intact: false, checked: i + 1, brokenAtId: row.id };
       }
     }
-    const expected = await computeAuditEntryHash({
-      prevHash: row.prev_hash,
-      actorId: row.actor_id,
-      actorRole: row.actor_role,
-      action: row.action,
-      targetType: row.target_type,
-      targetId: row.target_id,
-      severity: row.severity,
-      reason: row.reason,
-      metadata: row.metadata_json ?? {},
-      requestId: row.request_id,
-    });
-    if (expected !== row.entry_hash) {
-      return { intact: false, checked: i + 1, brokenAtId: row.id };
+    if ((row.chain_version ?? 1) === 1) {
+      const expected = await computeAuditEntryHash({
+        prevHash: row.prev_hash,
+        actorId: row.actor_id,
+        actorRole: row.actor_role,
+        action: row.action,
+        targetType: row.target_type,
+        targetId: row.target_id,
+        severity: row.severity,
+        reason: row.reason,
+        metadata: row.metadata_json ?? {},
+        requestId: row.request_id,
+      });
+      if (expected !== row.entry_hash) {
+        return { intact: false, checked: i + 1, brokenAtId: row.id };
+      }
     }
   }
   return { intact: true, checked: entriesAsc.length, brokenAtId: null };
 }
 
-export async function writeAuditLog(input: AuditLogInput): Promise<void> {
-  if (!process.env.SUPABASE_SECRET_KEY?.trim()) return;
+function normalizeAuditInput(input: AuditLogInput) {
+  return {
+    actorId: input.actorId,
+    actorRole: input.actorRole.slice(0, 40),
+    action: input.action.slice(0, 120),
+    targetType: input.targetType.slice(0, 64),
+    targetId: input.targetId ? redactSensitiveText(input.targetId, 160) : null,
+    severity: (input.severity ?? "info") as AuditSeverity,
+    reason: input.reason ? redactSensitiveText(input.reason, 480) : null,
+    metadata: (sanitizeAuditMetadata(input.metadata ?? {}) as Record<string, unknown>) ?? {},
+    requestId: input.requestId ? input.requestId.slice(0, 128) : null,
+  };
+}
+
+/**
+ * Concurrency-safe, fail-closed audit log writer for privileged mutations.
+ * Calls `public.admin_append_audit_log` (advisory-locked + unique prev_hash).
+ * Throws HTTP 503 if audit logging cannot be verified/persisted.
+ */
+export async function writeMandatoryAuditLog(input: AuditLogInput): Promise<{
+  id: string;
+  seq: number | null;
+  entryHash: string;
+}> {
+  if (!process.env.SUPABASE_SECRET_KEY?.trim()) {
+    throw new Problem(
+      503,
+      "Mandatory audit logging is unavailable; privileged operation denied.",
+      { code: "audit_unavailable" },
+    );
+  }
+  const clean = normalizeAuditInput(input);
   try {
     const { database } = await import("../database.ts");
     const db = database();
-    const { data: latest, error: latestErr } = await db
-      .from("admin_audit_logs")
-      .select("entry_hash")
-      .order("created_at", { ascending: false })
-      .order("id", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (latestErr && isMissingRelationError(latestErr)) return;
-
-    const prevHash =
-      latest && typeof (latest as { entry_hash?: unknown }).entry_hash === "string"
-        ? (latest as { entry_hash: string }).entry_hash
-        : "GENESIS";
-    const severity: AuditSeverity = input.severity ?? "info";
-    const reason = input.reason ? redactSensitiveText(input.reason, 480) : null;
-    const metadata = (sanitizeAuditMetadata(input.metadata ?? {}) as Record<string, unknown>) ?? {};
-    const targetId = input.targetId ? redactSensitiveText(input.targetId, 160) : null;
-    const requestId = input.requestId ? input.requestId.slice(0, 128) : null;
-
-    const entryHash = await computeAuditEntryHash({
-      prevHash,
-      actorId: input.actorId,
-      actorRole: input.actorRole,
-      action: input.action.slice(0, 120),
-      targetType: input.targetType.slice(0, 64),
-      targetId,
-      severity,
-      reason,
-      metadata,
-      requestId,
+    const { data, error } = await db.rpc("admin_append_audit_log", {
+      p_actor_id: clean.actorId,
+      p_actor_role: clean.actorRole,
+      p_action: clean.action,
+      p_target_type: clean.targetType,
+      p_target_id: clean.targetId,
+      p_severity: clean.severity,
+      p_reason: clean.reason,
+      p_metadata_json: clean.metadata,
+      p_request_id: clean.requestId,
     });
-
-    await db.from("admin_audit_logs").insert({
-      actor_id: input.actorId,
-      actor_role: input.actorRole.slice(0, 40),
-      action: input.action.slice(0, 120),
-      target_type: input.targetType.slice(0, 64),
-      target_id: targetId,
-      severity,
-      reason,
-      metadata_json: metadata,
-      request_id: requestId,
-      prev_hash: prevHash,
-      entry_hash: entryHash,
-    });
-  } catch {
-    // Audit logging should never crash an unrelated request path,
-    // though admin mutations record synchronously when DB is reachable.
+    if (error || !data || typeof data !== "object") {
+      throw new Problem(
+        503,
+        "Mandatory audit recording failed; privileged operation refused.",
+        { code: "audit_unavailable" },
+      );
+    }
+    const row = data as { id?: unknown; seq?: unknown; entry_hash?: unknown };
+    if (typeof row.id !== "string" || typeof row.entry_hash !== "string") {
+      throw new Problem(
+        503,
+        "Mandatory audit recording returned invalid confirmation.",
+        { code: "audit_unavailable" },
+      );
+    }
+    return {
+      id: row.id,
+      seq: typeof row.seq === "number" ? row.seq : null,
+      entryHash: row.entry_hash,
+    };
+  } catch (err) {
+    if (err instanceof Problem) throw err;
+    throw new Problem(
+      503,
+      "Mandatory audit logging failed; privileged operation refused.",
+      { code: "audit_unavailable" },
+    );
   }
+}
+
+/**
+ * Compatibility alias that enforces mandatory fail-closed audit logging.
+ */
+export async function writeAuditLog(input: AuditLogInput): Promise<void> {
+  await writeMandatoryAuditLog(input);
 }

@@ -8,7 +8,8 @@ import {
   refreshMcpServerHealth,
   updateMcpServer,
 } from "@/server/mcp-store";
-import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 import { listToolAudit } from "@/server/tool-governance-store";
 
 export const dynamic = "force-dynamic";
@@ -20,6 +21,7 @@ const testActionSchema = z.object({
 
 export const GET = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const url = new URL(req.url);
   const includeAudit = url.searchParams.get("audit") === "1";
   const [servers, audit] = await Promise.all([
@@ -34,6 +36,7 @@ export const GET = route(async (req) => {
 
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("mcp-write", id, 25, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many MCP requests. Wait ${rl.retryAfterSeconds}s.`, {
@@ -52,6 +55,7 @@ export const POST = route(async (req) => {
 
 export const PATCH = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("mcp-write", id, 30, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many MCP updates. Wait ${rl.retryAfterSeconds}s.`, {
@@ -66,6 +70,7 @@ export const PATCH = route(async (req) => {
 
 export const DELETE = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const payload = await body(req, z.strictObject({ id: z.string().min(1).max(64) }));
   const deleted = await deleteMcpServer(id, payload.id);
   if (!deleted) throw new Problem(404, "MCP server not found.");

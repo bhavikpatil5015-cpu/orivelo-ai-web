@@ -68,15 +68,40 @@ export function sameOrigin(req: Request, origin: string) {
     throw new Problem(403, "Untrusted request origin.");
   }
 
+  // Allow dedicated admin subdomain origin strictly when explicitly configured via ORIVELO_ADMIN_HOST.
+  const allowedOrigins = new Set<string>([expected]);
+  const rawAdminHost =
+    process.env.ORIVELO_ADMIN_HOST?.trim() ||
+    process.env.NEXT_PUBLIC_ADMIN_HOST?.trim() ||
+    "";
+  if (rawAdminHost) {
+    const cleanAdminHost = rawAdminHost.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
+    const expectedProto = new URL(expected).protocol;
+    const adminOrigin = normalizeOrigin(`${expectedProto}//${cleanAdminHost}`);
+    if (adminOrigin) {
+      let pathname = "";
+      try {
+        pathname = new URL(req.url).pathname;
+      } catch {
+        pathname = "";
+      }
+      if (pathname.startsWith("/api/admin") || pathname === "/api/auth") {
+        allowedOrigins.add(adminOrigin);
+      }
+    }
+  }
+
   const requestOriginHeader = req.headers.get("origin");
   if (requestOriginHeader !== null) {
     const actual = normalizeOrigin(requestOriginHeader);
-    if (actual !== expected) throw new Problem(403, "Untrusted request origin.");
+    if (!actual || !allowedOrigins.has(actual)) {
+      throw new Problem(403, "Untrusted request origin.");
+    }
     return;
   }
 
   const referer = normalizeOrigin(req.headers.get("referer"));
-  if (referer === expected) return;
+  if (referer && allowedOrigins.has(referer)) return;
 
   throw new Problem(403, "Untrusted request origin.");
 }
@@ -86,11 +111,13 @@ export function sameOrigin(req: Request, origin: string) {
 const RATE_BUCKETS = new Map<string, number[]>();
 const MAX_RATE_BUCKETS = 2048;
 
+const IPV4_OR_V6_RE = /^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]{2,45}$/;
+
 export function getClientIp(req: Request): string {
   const cf = req.headers.get("cf-connecting-ip")?.trim();
-  if (cf && cf.length <= 64) return cf;
+  if (cf && cf.length <= 64 && IPV4_OR_V6_RE.test(cf)) return cf;
   const xff = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  if (xff && xff.length <= 64) return xff;
+  if (xff && xff.length <= 64 && IPV4_OR_V6_RE.test(xff)) return xff;
   return "unknown";
 }
 
@@ -181,6 +208,7 @@ export async function checkDistributedRateLimit(
   windowSeconds: number,
   deps?: {
     now?: number;
+    failClosed?: boolean;
     rpc?: (
       bucketHash: string,
       maxHits: number,
@@ -222,6 +250,13 @@ export async function checkDistributedRateLimit(
     return { ok: true, source: "isolate-fallback" };
   }
   if (rpcUnavailableUntil > now) {
+    if (deps?.failClosed) {
+      throw new Problem(
+        503,
+        "Rate limit verification is temporarily unavailable. Please retry.",
+        { code: "rate_limit_unavailable", retryAfterSeconds: 15 },
+      );
+    }
     return { ok: true, source: "isolate-fallback" };
   }
 
@@ -248,9 +283,23 @@ export async function checkDistributedRateLimit(
         /function.*does not exist|could not find the function/i.test(error.message ?? "");
       rpcUnavailableUntil =
         now + (missingRpc ? RPC_MISSING_COOLDOWN_MS : RPC_TRANSIENT_COOLDOWN_MS);
+      if (deps?.failClosed) {
+        throw new Problem(
+          503,
+          "Rate limit verification is temporarily unavailable. Please retry.",
+          { code: "rate_limit_unavailable", retryAfterSeconds: 15 },
+        );
+      }
       return { ok: true, source: "isolate-fallback" };
     }
     if (!data || typeof data !== "object") {
+      if (deps?.failClosed) {
+        throw new Problem(
+          503,
+          "Rate limit verification is temporarily unavailable. Please retry.",
+          { code: "rate_limit_unavailable", retryAfterSeconds: 15 },
+        );
+      }
       return { ok: true, source: "isolate-fallback" };
     }
     const res = data as { ok?: unknown; retry_after?: unknown };
@@ -263,8 +312,16 @@ export async function checkDistributedRateLimit(
       return { ok: false, retryAfterSeconds, source: "distributed" };
     }
     return { ok: true, source: "distributed" };
-  } catch {
+  } catch (err) {
+    if (err instanceof Problem) throw err;
     rpcUnavailableUntil = now + RPC_TRANSIENT_COOLDOWN_MS;
+    if (deps?.failClosed) {
+      throw new Problem(
+        503,
+        "Rate limit verification is temporarily unavailable. Please retry.",
+        { code: "rate_limit_unavailable", retryAfterSeconds: 15 },
+      );
+    }
     return { ok: true, source: "isolate-fallback" };
   } finally {
     if (timer) clearTimeout(timer);
@@ -300,6 +357,22 @@ export async function bytes(req: Request | Response, max: number) {
   return result;
 }
 
+const PROTO_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function assertNoPrototypePollution(value: unknown, depth = 0): void {
+  if (depth > 24 || value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoPrototypePollution(item, depth + 1);
+    return;
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) {
+      throw new Problem(400, "Malformed JSON payload.");
+    }
+    assertNoPrototypePollution((value as Record<string, unknown>)[key], depth + 1);
+  }
+}
+
 export async function body<T>(req: Request, schema: z.ZodType<T>, max = 65536) {
   const contentType = req.headers
     .get("content-type")
@@ -315,6 +388,7 @@ export async function body<T>(req: Request, schema: z.ZodType<T>, max = 65536) {
   } catch {
     throw new Problem(400, "Invalid JSON payload.");
   }
+  assertNoPrototypePollution(parsed);
   try {
     return schema.parse(parsed);
   } catch {

@@ -1,11 +1,13 @@
 import { serverConfig } from "@/server/supabase-config";
 import { identity } from "@/server/auth";
-import { route, Problem } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { getClientIp, route, Problem } from "@/server/security";
 
 // Only the current user's short-lived access token is needed by Realtime.
 // Refresh credentials remain in HttpOnly cookies managed by Supabase SSR.
 export const POST = route(async (request) => {
   const { client, id } = await identity(request);
+  await enforceAccessPolicies(getClientIp(request), id);
   if (serverConfig()?.local)
     throw new Problem(503, "Local Realtime is disabled.");
   const { data, error } = await client.auth.getSession();

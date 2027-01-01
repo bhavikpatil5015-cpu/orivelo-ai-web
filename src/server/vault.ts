@@ -50,19 +50,40 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+function isProductionRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === "production" ||
+    Boolean(process.env.APP_ORIGIN?.startsWith("https://"))
+  );
+}
+
+/**
+ * Resolves the primary encryption key for new vault envelopes.
+ * In production, a dedicated `ORIVELO_VAULT_KEY` (>= 16 chars; >= 32 recommended)
+ * is required so credential encryption is decoupled from `SUPABASE_SECRET_KEY`.
+ */
 function resolveMasterSecret(): string {
   const explicit = process.env.ORIVELO_VAULT_KEY?.trim();
   if (explicit && explicit.length >= 16) return explicit;
-  const supabaseSecret = process.env.SUPABASE_SECRET_KEY?.trim();
-  if (supabaseSecret && supabaseSecret.length >= 16) return supabaseSecret;
   if (cachedTestKeyMaterial && cachedTestKeyMaterial.length >= 16) {
     return cachedTestKeyMaterial;
   }
+  const allowSharedFallback =
+    !isProductionRuntime() || process.env.ORIVELO_VAULT_ALLOW_SHARED_KEY === "1";
+  const supabaseSecret = process.env.SUPABASE_SECRET_KEY?.trim();
+  if (allowSharedFallback && supabaseSecret && supabaseSecret.length >= 16) {
+    return supabaseSecret;
+  }
   throw new Problem(
     503,
-    "Encrypted credential storage is not configured (set ORIVELO_VAULT_KEY or SUPABASE_SECRET_KEY).",
+    "Dedicated encrypted credential vault key is not configured (set ORIVELO_VAULT_KEY).",
     { code: "vault_unconfigured" },
   );
+}
+
+export function isDedicatedVaultKeyConfigured(): boolean {
+  const explicit = process.env.ORIVELO_VAULT_KEY?.trim();
+  return Boolean(explicit && explicit.length >= 32);
 }
 
 function resolvePreviousMasterSecrets(): string[] {
@@ -77,6 +98,14 @@ function resolvePreviousMasterSecrets(): string[] {
   const single = process.env.ORIVELO_VAULT_PREVIOUS_KEY?.trim();
   if (single && single.length >= 16 && !out.includes(single)) {
     out.push(single);
+  }
+  // Decrypt-only backward-compatible fallback for credentials originally encrypted
+  // under SUPABASE_SECRET_KEY prior to configuring a dedicated ORIVELO_VAULT_KEY.
+  if (process.env.ORIVELO_VAULT_ALLOW_LEGACY_SECRET_FALLBACK !== "0") {
+    const legacyShared = process.env.SUPABASE_SECRET_KEY?.trim();
+    if (legacyShared && legacyShared.length >= 16 && !out.includes(legacyShared)) {
+      out.push(legacyShared);
+    }
   }
   for (const t of cachedPreviousTestKeyMaterials) {
     if (t.length >= 16 && !out.includes(t)) out.push(t);

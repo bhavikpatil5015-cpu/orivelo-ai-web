@@ -51,7 +51,6 @@ export function SettingsView({
   const [confirmPrune, setConfirmPrune] = useState(false);
 
   const [subdomain, setSubdomain] = useState("");
-  const [mfaEnforced, setMfaEnforced] = useState(true);
   const [auditDays, setAuditDays] = useState("90");
   const [incidentDays, setIncidentDays] = useState("90");
   const [dailyLimit, setDailyLimit] = useState("200");
@@ -64,7 +63,6 @@ export function SettingsView({
       const res = (await api(userId, "admin/settings")) as SettingsPayload;
       setData(res);
       setSubdomain(res.settings.adminSubdomain ?? "");
-      setMfaEnforced(res.settings.mfaEnforced);
       setAuditDays(String(res.settings.auditRetentionDays));
       setIncidentDays(String(res.settings.incidentRetentionDays));
       setDailyLimit(String(res.globalLimits.daily));
@@ -84,7 +82,6 @@ export function SettingsView({
         const res = raw as SettingsPayload;
         setData(res);
         setSubdomain(res.settings.adminSubdomain ?? "");
-        setMfaEnforced(res.settings.mfaEnforced);
         setAuditDays(String(res.settings.auditRetentionDays));
         setIncidentDays(String(res.settings.incidentRetentionDays));
         setDailyLimit(String(res.globalLimits.daily));
@@ -110,7 +107,7 @@ export function SettingsView({
     try {
       await api(userId, "admin/settings", "PUT", {
         adminSubdomain: subdomain.trim() || null,
-        mfaEnforced,
+        mfaEnforced: true,
         auditRetentionDays: Number(auditDays),
         incidentRetentionDays: Number(incidentDays),
         globalDailyLimit: Number(dailyLimit),
@@ -187,11 +184,11 @@ export function SettingsView({
               <label className="adm-check">
                 <input
                   type="checkbox"
-                  checked={mfaEnforced}
-                  disabled={!can("settings:write")}
-                  onChange={(e) => setMfaEnforced(e.target.checked)}
+                  checked={true}
+                  disabled={true}
+                  readOnly
                 />
-                <span>Enforce MFA (TOTP AAL2) for Super Admin &amp; Admin roles</span>
+                <span>Mandatory MFA (TOTP AAL2) enforced for Super Admin &amp; Admin roles (cannot be disabled)</span>
               </label>
 
               <div className="adm-form-row">

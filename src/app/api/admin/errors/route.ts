@@ -1,8 +1,10 @@
+import { enforceAccessPolicies } from "@/server/admin/platform";
 import { captureServerIncident } from "@/server/admin/telemetry";
 import { identity } from "@/server/auth";
 import {
   body,
   checkDistributedRateLimit,
+  getClientIp,
   Problem,
   route,
 } from "@/server/security";
@@ -25,6 +27,7 @@ const clientErrorSchema = z.strictObject({
  */
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("client_err", id, 12, 60);
   if (!rl.ok) {
     throw new Problem(429, "Too many error reports.", {

@@ -163,6 +163,8 @@ export async function complete(
     imageDataUrl?: string;
     allowContinuation?: boolean;
     actionTurn?: boolean;
+    requestId?: string;
+    operationKey?: string;
     onUsage?: (usage: {
       input: number | null;
       output: number | null;
@@ -176,7 +178,14 @@ export async function complete(
   void userId;
   if (isVelonaSelection(requestedModel)) {
     try {
-      const paid = await completeVelona(requestedModel!, messages, signal, delta, { ...options, structured });
+      const paid = await completeVelona(
+        requestedModel!,
+        messages,
+        signal,
+        delta,
+        { ...options, structured },
+        { userId, requestId: options?.requestId, operationKey: options?.operationKey },
+      );
       return { ...paid, partial: false, providerUsed: "velona", modelUsed: requestedModel! };
     } catch (err) {
       if (!(err instanceof ProviderUnavailable) || signal.aborted) throw err;

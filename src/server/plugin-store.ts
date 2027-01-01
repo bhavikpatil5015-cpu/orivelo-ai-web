@@ -497,16 +497,27 @@ export async function registerUserPluginTools(
 
   for (const internal of internals) {
     if (!internal.enabled) continue;
-    if (await isIntegrationBlockedByAdmin("plugin", internal.id)) continue;
+    let host: string | null = null;
+    try { host = new URL(internal.manifest.baseUrl).hostname; } catch { host = null; }
+    if (await isIntegrationBlockedByAdmin("plugin", internal.id, host)) continue;
     pluginCount += 1;
     const built = buildPluginRegisteredTools({
       manifest: internal.manifest,
       actionPermissions: internal.actionPermissions,
-      resolveCredential: (opts) =>
-        resolvePluginCredential(internal, {
+      resolveCredential: async (opts) => {
+        // Re-verify administrator blocklist at actual execution time (not just discovery/registration).
+        let execHost: string | null = null;
+        try { execHost = new URL(internal.manifest.baseUrl).hostname; } catch { execHost = null; }
+        if (await isIntegrationBlockedByAdmin("plugin", internal.id, execHost)) {
+          throw new Problem(403, "This plugin is currently blocked by administrator policy.", {
+            code: "integration_blocked",
+          });
+        }
+        return resolvePluginCredential(internal, {
           forceRefresh: opts?.forceRefresh,
           fetchImpl: options.fetchImpl,
-        }),
+        });
+      },
       onUsed: async () => {
         internal.usageCount += 1;
         internal.lastUsedAt = new Date().toISOString();

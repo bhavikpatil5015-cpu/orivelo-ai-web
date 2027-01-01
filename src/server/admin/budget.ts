@@ -1,12 +1,15 @@
 /**
- * Orivelo AI — Atomic INR Budget Enforcement & Kill Switch Guards
+ * Orivelo AI — Authoritative Atomic INR Budget Enforcement & Kill Switch Guards
  *
- * Free inference remains available independently of paid budget caps.
- * Paid inference stays strictly DISABLED unless explicitly enabled by a
- * Super Admin AND the emergency kill switch is OFF.
+ * Single source of truth for ALL paid inference execution paths:
+ * - Free inference remains available independently of paid budget caps.
+ * - Paid inference stays strictly DISABLED unless explicitly enabled by a
+ *   Super Admin in `admin_budget_config` AND the emergency kill switch is OFF
+ *   AND a positive monthly INR limit is set.
+ * - Fails CLOSED whenever budget verification or database state is unavailable.
  */
 
-import { isMissingRelationError } from "../persistence.ts";
+import { Problem } from "../security.ts";
 
 export interface BudgetConfig {
   paidInferenceEnabled: boolean;
@@ -44,8 +47,19 @@ export function mapBudgetConfig(row: Record<string, unknown> | null | undefined)
   };
 }
 
-export async function getBudgetConfig(): Promise<BudgetConfig> {
-  if (!process.env.SUPABASE_SECRET_KEY?.trim()) return { ...DEFAULT_BUDGET_CONFIG };
+/**
+ * Loads the authoritative budget configuration.
+ * Pass `{ failClosed: true }` on execution paths so DB outages deny paid inference.
+ */
+export async function getBudgetConfig(options?: { failClosed?: boolean }): Promise<BudgetConfig> {
+  if (!process.env.SUPABASE_SECRET_KEY?.trim()) {
+    if (options?.failClosed) {
+      throw new Problem(503, "Paid inference budget verification unavailable.", {
+        code: "budget_unavailable",
+      });
+    }
+    return { ...DEFAULT_BUDGET_CONFIG };
+  }
   try {
     const { database } = await import("../database.ts");
     const { data, error } = await database()
@@ -53,10 +67,22 @@ export async function getBudgetConfig(): Promise<BudgetConfig> {
       .select("*")
       .eq("singleton", true)
       .maybeSingle();
-    if (error && isMissingRelationError(error)) return { ...DEFAULT_BUDGET_CONFIG };
-    if (error || !data) return { ...DEFAULT_BUDGET_CONFIG };
+    if (error || !data) {
+      if (options?.failClosed) {
+        throw new Problem(503, "Paid inference budget configuration unavailable.", {
+          code: "budget_unavailable",
+        });
+      }
+      return { ...DEFAULT_BUDGET_CONFIG };
+    }
     return mapBudgetConfig(data as Record<string, unknown>);
-  } catch {
+  } catch (err) {
+    if (options?.failClosed) {
+      if (err instanceof Problem) throw err;
+      throw new Problem(503, "Paid inference budget configuration unavailable.", {
+        code: "budget_unavailable",
+      });
+    }
     return { ...DEFAULT_BUDGET_CONFIG };
   }
 }
@@ -76,28 +102,35 @@ export async function reserveBudgetInr(params: {
   outputTokens?: number | null;
   source?: "provider" | "estimated" | "manual";
 }): Promise<{ ok: boolean; id?: string; reason?: string; duplicate?: boolean }> {
-  const { database } = await import("../database.ts");
-  const { data, error } = await database().rpc("admin_reserve_budget_inr", {
-    p_idempotency_key: params.idempotencyKey,
-    p_user_id: params.userId ?? null,
-    p_request_id: params.requestId ?? null,
-    p_provider_id: params.providerId,
-    p_model_id: params.modelId,
-    p_amount_inr: Math.max(0, params.amountInr),
-    p_input_tokens: params.inputTokens ?? null,
-    p_output_tokens: params.outputTokens ?? null,
-    p_source: params.source ?? "estimated",
-  });
-  if (error || !data || typeof data !== "object") {
+  if (!Number.isFinite(params.amountInr) || params.amountInr <= 0) {
+    return { ok: false, reason: "invalid_amount" };
+  }
+  try {
+    const { database } = await import("../database.ts");
+    const { data, error } = await database().rpc("admin_reserve_budget_inr", {
+      p_idempotency_key: params.idempotencyKey,
+      p_user_id: params.userId ?? null,
+      p_request_id: params.requestId ?? null,
+      p_provider_id: params.providerId,
+      p_model_id: params.modelId,
+      p_amount_inr: params.amountInr,
+      p_input_tokens: params.inputTokens ?? null,
+      p_output_tokens: params.outputTokens ?? null,
+      p_source: params.source ?? "estimated",
+    });
+    if (error || !data || typeof data !== "object") {
+      return { ok: false, reason: "budget_rpc_unavailable" };
+    }
+    const d = data as { ok?: unknown; id?: unknown; reason?: unknown; duplicate?: unknown };
+    return {
+      ok: d.ok === true,
+      id: typeof d.id === "string" ? d.id : undefined,
+      reason: typeof d.reason === "string" ? d.reason : undefined,
+      duplicate: d.duplicate === true,
+    };
+  } catch {
     return { ok: false, reason: "budget_rpc_unavailable" };
   }
-  const d = data as { ok?: unknown; id?: unknown; reason?: unknown; duplicate?: unknown };
-  return {
-    ok: d.ok === true,
-    id: typeof d.id === "string" ? d.id : undefined,
-    reason: typeof d.reason === "string" ? d.reason : undefined,
-    duplicate: d.duplicate === true,
-  };
 }
 
 export async function settleBudgetInr(params: {
@@ -108,15 +141,19 @@ export async function settleBudgetInr(params: {
   outputTokens?: number | null;
   source?: "provider" | "estimated" | "manual";
 }): Promise<boolean> {
-  const { database } = await import("../database.ts");
-  const { data, error } = await database().rpc("admin_settle_budget_inr", {
-    p_ledger_id: params.ledgerId,
-    p_next_state: params.nextState,
-    p_actual_amount_inr: params.actualAmountInr ?? null,
-    p_input_tokens: params.inputTokens ?? null,
-    p_output_tokens: params.outputTokens ?? null,
-    p_source: params.source ?? "provider",
-  });
-  if (error || !data || typeof data !== "object") return false;
-  return (data as { ok?: unknown }).ok === true;
+  try {
+    const { database } = await import("../database.ts");
+    const { data, error } = await database().rpc("admin_settle_budget_inr", {
+      p_ledger_id: params.ledgerId,
+      p_next_state: params.nextState,
+      p_actual_amount_inr: params.actualAmountInr ?? null,
+      p_input_tokens: params.inputTokens ?? null,
+      p_output_tokens: params.outputTokens ?? null,
+      p_source: params.source ?? "provider",
+    });
+    if (error || !data || typeof data !== "object") return false;
+    return (data as { ok?: unknown }).ok === true;
+  } catch {
+    return false;
+  }
 }

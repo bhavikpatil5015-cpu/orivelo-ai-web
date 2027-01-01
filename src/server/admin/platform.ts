@@ -1,12 +1,13 @@
 /**
- * Orivelo AI — Lightweight Cached Platform Flags & Controls
+ * Orivelo AI — Fail-Closed Platform Security Policies & Cached Settings
  *
- * Designed for near-zero overhead on public inference and API routes (10s TTL).
- * Fails open gracefully if the optional admin migration has not yet been applied
- * so the existing public application always remains operational.
+ * Security-critical policy lookups (account suspensions, IP restrictions,
+ * integration kill switches) FAIL CLOSED (throw HTTP 503) whenever the backend
+ * database is configured (`SUPABASE_SECRET_KEY` set) and a policy lookup fails.
+ * Database outages can NEVER bypass suspensions, IP blocks, or integration policies.
  */
 
-import { isMissingRelationError } from "../persistence.ts";
+import { Problem } from "../security.ts";
 
 export interface PlatformSettingsSnapshot {
   maintenanceMode: boolean;
@@ -38,7 +39,10 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettingsSnapshot = {
 const CACHE_TTL_MS = 10_000;
 let settingsCache: { until: number; value: PlatformSettingsSnapshot } | null = null;
 let blockedIntegrationsCache: { until: number; keys: Set<string> } | null = null;
-let blockedIpsCache: { until: number; rules: Array<{ pattern: string; action: string; expiresAt: string | null }> } | null = null;
+let blockedIpsCache: {
+  until: number;
+  rules: Array<{ pattern: string; action: string; expiresAt: string | null }>;
+} | null = null;
 
 export function invalidatePlatformCaches(): void {
   settingsCache = null;
@@ -46,10 +50,20 @@ export function invalidatePlatformCaches(): void {
   blockedIpsCache = null;
 }
 
+function policyBackendConfigured(): boolean {
+  if (process.env.SUPABASE_SECRET_KEY?.trim()) return true;
+  if (process.env.NODE_ENV === "production" || process.env.APP_ORIGIN?.startsWith("https://")) {
+    throw new Problem(503, "Security policy service unavailable. Please retry.", {
+      code: "security_policy_unavailable", retryAfterSeconds: 15,
+    });
+  }
+  return false;
+}
+
 export async function getPlatformSettings(force = false): Promise<PlatformSettingsSnapshot> {
   const now = Date.now();
+  if (!policyBackendConfigured()) return { ...DEFAULT_PLATFORM_SETTINGS };
   if (!force && settingsCache && settingsCache.until > now) return settingsCache.value;
-  if (!process.env.SUPABASE_SECRET_KEY?.trim()) return { ...DEFAULT_PLATFORM_SETTINGS };
   try {
     const { database } = await import("../database.ts");
     const { data, error } = await database()
@@ -58,12 +72,13 @@ export async function getPlatformSettings(force = false): Promise<PlatformSettin
       .eq("singleton", true)
       .maybeSingle();
     if (error) {
-      if (isMissingRelationError(error)) {
-        settingsCache = { until: now + 60_000, value: { ...DEFAULT_PLATFORM_SETTINGS } };
-      }
-      return { ...DEFAULT_PLATFORM_SETTINGS };
+      throw new Problem(
+        503,
+        "Security policy service unavailable. Please retry.",
+        { code: "security_policy_unavailable", retryAfterSeconds: 15 },
+      );
     }
-    if (!data) return { ...DEFAULT_PLATFORM_SETTINGS };
+    if (!data) throw new Problem(503, "Security policy settings missing.", { code: "security_policy_unavailable" });
     const r = data as Record<string, unknown>;
     const rawFlags =
       r.feature_flags_json && typeof r.feature_flags_json === "object"
@@ -81,7 +96,8 @@ export async function getPlatformSettings(force = false): Promise<PlatformSettin
           : DEFAULT_PLATFORM_SETTINGS.maintenanceMessage,
       featureFlags,
       adminSubdomain: typeof r.admin_subdomain === "string" ? r.admin_subdomain : null,
-      mfaEnforced: r.mfa_enforced !== false,
+      // Mandatory MFA for privileged accounts can never be disabled.
+      mfaEnforced: true,
       auditRetentionDays: Number(r.audit_retention_days ?? 90),
       incidentRetentionDays: Number(r.incident_retention_days ?? 90),
       autoRoutingEnabled: r.auto_routing_enabled !== false,
@@ -93,16 +109,26 @@ export async function getPlatformSettings(force = false): Promise<PlatformSettin
     };
     settingsCache = { until: now + CACHE_TTL_MS, value: parsed };
     return parsed;
-  } catch {
-    return { ...DEFAULT_PLATFORM_SETTINGS };
+  } catch (err) {
+    if (err instanceof Problem) throw err;
+    throw new Problem(
+      503,
+      "Security policy service unavailable. Please retry.",
+      { code: "security_policy_unavailable", retryAfterSeconds: 15 },
+    );
   }
 }
 
+/**
+ * Checks whether an MCP server or plugin is blocked by administrator policy.
+ * Matches both target identifier and optional hostname. FAILS CLOSED on DB error.
+ */
 export async function isIntegrationBlockedByAdmin(
   targetType: "mcp" | "plugin",
   targetKey: string,
+  targetHost?: string | null,
 ): Promise<boolean> {
-  if (!process.env.SUPABASE_SECRET_KEY?.trim()) return false;
+  if (!policyBackendConfigured()) return false;
   const now = Date.now();
   if (!blockedIntegrationsCache || blockedIntegrationsCache.until <= now) {
     try {
@@ -112,32 +138,52 @@ export async function isIntegrationBlockedByAdmin(
         .select("target_type,target_key,blocked")
         .eq("blocked", true);
       if (error) {
-        blockedIntegrationsCache = {
-          until: now + (isMissingRelationError(error) ? 60_000 : CACHE_TTL_MS),
-          keys: new Set(),
-        };
-      } else {
-        const set = new Set<string>();
-        for (const row of Array.isArray(data) ? data : []) {
-          const r = row as { target_type?: unknown; target_key?: unknown };
-          if (typeof r.target_type === "string" && typeof r.target_key === "string") {
-            set.add(`${r.target_type}:${r.target_key.toLowerCase()}`);
-          }
-        }
-        blockedIntegrationsCache = { until: now + CACHE_TTL_MS, keys: set };
+        blockedIntegrationsCache = null;
+        throw new Problem(
+          503,
+          "Integration security policy verification unavailable.",
+          { code: "integration_policy_unavailable", retryAfterSeconds: 15 },
+        );
       }
-    } catch {
-      blockedIntegrationsCache = { until: now + CACHE_TTL_MS, keys: new Set() };
+      const set = new Set<string>();
+      for (const row of Array.isArray(data) ? data : []) {
+        const r = row as { target_type?: unknown; target_key?: unknown };
+        if (typeof r.target_type === "string" && typeof r.target_key === "string") {
+          set.add(`${r.target_type}:${r.target_key.toLowerCase()}`);
+        }
+      }
+      blockedIntegrationsCache = { until: now + CACHE_TTL_MS, keys: set };
+    } catch (err) {
+      blockedIntegrationsCache = null;
+      if (err instanceof Problem) throw err;
+      throw new Problem(
+        503,
+        "Integration security policy verification unavailable.",
+        { code: "integration_policy_unavailable", retryAfterSeconds: 15 },
+      );
     }
   }
-  return blockedIntegrationsCache.keys.has(`${targetType}:${targetKey.toLowerCase()}`);
+  if (blockedIntegrationsCache.keys.has(`${targetType}:${targetKey.toLowerCase()}`)) {
+    return true;
+  }
+  if (targetHost) {
+    const cleanHost = targetHost.trim().toLowerCase().replace(/\.+$/, "");
+    if (cleanHost && blockedIntegrationsCache.keys.has(`${targetType}:${cleanHost}`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
+/**
+ * Checks whether a user account is suspended by an administrator.
+ * FAILS CLOSED (throws HTTP 503) on database failures.
+ */
 export async function isUserSuspendedByAdmin(userId: string): Promise<{
   suspended: boolean;
   reason: string | null;
 }> {
-  if (!userId || !process.env.SUPABASE_SECRET_KEY?.trim()) {
+  if (!policyBackendConfigured() || !userId) {
     return { suspended: false, reason: null };
   }
   try {
@@ -147,23 +193,65 @@ export async function isUserSuspendedByAdmin(userId: string): Promise<{
       .select("suspended,suspended_reason")
       .eq("user_id", userId)
       .maybeSingle();
-    if (error || !data) return { suspended: false, reason: null };
+    if (error) {
+      throw new Problem(
+        503,
+        "Account authorization verification unavailable. Please retry.",
+        { code: "suspension_check_unavailable", retryAfterSeconds: 15 },
+      );
+    }
+    if (!data) return { suspended: false, reason: null };
     const r = data as { suspended?: unknown; suspended_reason?: unknown };
     return {
       suspended: r.suspended === true,
       reason: typeof r.suspended_reason === "string" ? r.suspended_reason : null,
     };
-  } catch {
-    return { suspended: false, reason: null };
+  } catch (err) {
+    if (err instanceof Problem) throw err;
+    throw new Problem(
+      503,
+      "Account authorization verification unavailable. Please retry.",
+      { code: "suspension_check_unavailable", retryAfterSeconds: 15 },
+    );
   }
 }
 
+function matchesIpRule(ip: string, pattern: string): boolean {
+  const cleanPattern = pattern.trim().toLowerCase();
+  const cleanIp = ip.trim().toLowerCase();
+  if (!cleanPattern || cleanPattern === "*") return false;
+  if (cleanPattern === cleanIp) return true;
+  if (cleanPattern.endsWith("*")) {
+    const prefix = cleanPattern.slice(0, -1);
+    return prefix.length >= 4 && cleanIp.startsWith(prefix);
+  }
+  // Support IPv4 CIDR /8 through /32 safely without external deps.
+  const cidrMatch = cleanPattern.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/(\d{1,2})$/);
+  const ipMatch = cleanIp.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (cidrMatch && ipMatch) {
+    const bits = Number(cidrMatch[2]);
+    if (bits < 8 || bits > 32) return false;
+    const baseParts = cidrMatch[1]!.split(".").map(Number);
+    if (baseParts.some((n) => n < 0 || n > 255)) return false;
+    const toU32 = (p: number[]) => (((p[0]! << 24) | (p[1]! << 16) | (p[2]! << 8) | p[3]!) >>> 0);
+    const mask = bits === 32 ? 0xffffffff : (~0 << (32 - bits)) >>> 0;
+    const ipNum = toU32([Number(ipMatch[1]), Number(ipMatch[2]), Number(ipMatch[3]), Number(ipMatch[4])]);
+    return (ipNum & mask) === (toU32(baseParts) & mask);
+  }
+  return false;
+}
+
+/**
+ * Checks whether an IP address is blocked or throttled by administrator rules.
+ * FAILS CLOSED (throws HTTP 503) on database failures.
+ */
 export async function checkIpRestriction(ip: string): Promise<{
   action: "allow" | "block" | "throttle";
   reason?: string;
 }> {
-  if (!ip || ip === "unknown" || !process.env.SUPABASE_SECRET_KEY?.trim()) {
-    return { action: "allow" };
+  if (!policyBackendConfigured()) return { action: "allow" };
+  if (!ip || ip === "unknown") {
+    throw new Problem(503, "Network identity unavailable.", { code: "ip_policy_unavailable" });
   }
   const now = Date.now();
   if (!blockedIpsCache || blockedIpsCache.until <= now) {
@@ -173,29 +261,36 @@ export async function checkIpRestriction(ip: string): Promise<{
         .from("admin_ip_restrictions")
         .select("ip_pattern,action,expires_at");
       if (error) {
-        blockedIpsCache = {
-          until: now + (isMissingRelationError(error) ? 60_000 : CACHE_TTL_MS),
-          rules: [],
-        };
-      } else {
-        const rules = (Array.isArray(data) ? data : []).map((row) => {
-          const r = row as { ip_pattern?: unknown; action?: unknown; expires_at?: unknown };
-          return {
-            pattern: String(r.ip_pattern ?? ""),
-            action: String(r.action ?? "block"),
-            expiresAt: typeof r.expires_at === "string" ? r.expires_at : null,
-          };
-        });
-        blockedIpsCache = { until: now + CACHE_TTL_MS, rules };
+        blockedIpsCache = null;
+        throw new Problem(
+          503,
+          "Network access policy verification unavailable. Please retry.",
+          { code: "ip_policy_unavailable", retryAfterSeconds: 15 },
+        );
       }
-    } catch {
-      blockedIpsCache = { until: now + CACHE_TTL_MS, rules: [] };
+      const rules = (Array.isArray(data) ? data : []).map((row) => {
+        const r = row as { ip_pattern?: unknown; action?: unknown; expires_at?: unknown };
+        return {
+          pattern: String(r.ip_pattern ?? ""),
+          action: String(r.action ?? "block"),
+          expiresAt: typeof r.expires_at === "string" ? r.expires_at : null,
+        };
+      });
+      blockedIpsCache = { until: now + CACHE_TTL_MS, rules };
+    } catch (err) {
+      blockedIpsCache = null;
+      if (err instanceof Problem) throw err;
+      throw new Problem(
+        503,
+        "Network access policy verification unavailable. Please retry.",
+        { code: "ip_policy_unavailable", retryAfterSeconds: 15 },
+      );
     }
   }
 
   for (const rule of blockedIpsCache.rules) {
     if (rule.expiresAt && Date.parse(rule.expiresAt) <= now) continue;
-    if (rule.pattern === ip || (rule.pattern.endsWith("*") && ip.startsWith(rule.pattern.slice(0, -1)))) {
+    if (matchesIpRule(ip, rule.pattern)) {
       return {
         action: rule.action === "throttle" ? "throttle" : "block",
         reason: "Access restricted by administrator policy.",
@@ -203,4 +298,45 @@ export async function checkIpRestriction(ip: string): Promise<{
     }
   }
   return { action: "allow" };
+}
+
+/**
+ * Centralized fail-closed enforcement guard for authenticated user API endpoints.
+ * Checks IP restriction, account suspension, and optional maintenance mode.
+ */
+export async function enforceAccessPolicies(
+  ip: string,
+  userId?: string,
+  options?: { checkMaintenance?: boolean; allowAdminDuringMaintenance?: boolean },
+): Promise<PlatformSettingsSnapshot | null> {
+  const [ipCheck, suspension, settings] = await Promise.all([
+    checkIpRestriction(ip),
+    userId ? isUserSuspendedByAdmin(userId) : Promise.resolve({ suspended: false, reason: null }),
+    options?.checkMaintenance ? getPlatformSettings() : Promise.resolve(null),
+  ]);
+  if (ipCheck.action === "block") {
+    throw new Problem(403, ipCheck.reason || "Access restricted.", {
+      code: "ip_restricted",
+    });
+  }
+  if (suspension.suspended) {
+    throw new Problem(
+      403,
+      suspension.reason
+        ? `Account suspended: ${suspension.reason}`
+        : "Your account is currently suspended. Contact support.",
+      { code: "account_suspended" },
+    );
+  }
+  if (settings?.maintenanceMode) {
+    if (options?.allowAdminDuringMaintenance && userId) {
+      const { isAnyAdmin } = await import("./rbac.ts");
+      if (await isAnyAdmin(userId)) return settings;
+    }
+    throw new Problem(503, settings.maintenanceMessage, {
+      code: "maintenance_mode",
+      retryAfterSeconds: 120,
+    });
+  }
+  return settings;
 }

@@ -3,7 +3,8 @@ import { identity } from "@/server/auth";
 import { getOwnedMcpServer } from "@/server/mcp-store";
 import { beginOAuthPkceFlow } from "@/server/oauth-store";
 import { getOwnedPlugin } from "@/server/plugin-store";
-import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +20,7 @@ const startSchema = z.strictObject({
 
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("oauth-start", id, 20, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many OAuth attempts. Wait ${rl.retryAfterSeconds}s.`, {

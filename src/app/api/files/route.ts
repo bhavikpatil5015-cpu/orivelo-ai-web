@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { identity } from "@/server/auth";
+import { enforceAccessPolicies } from "@/server/admin/platform";
 import {
   body,
   bytes,
   checkDistributedRateLimit,
+  getClientIp,
   route,
   Problem,
   privateHeaders,
@@ -16,6 +18,7 @@ import { privileged } from "@/server/privileged";
 import { saveGeneratedArtifact } from "@/server/tool-governance-store";
 export const POST = route(async (req) => {
   const { client, id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("upload", id, 15, 60);
   if (!rl.ok) {
     throw new Problem(
@@ -62,11 +65,13 @@ export const POST = route(async (req) => {
 });
 export const DELETE = route(async (req) => {
   const { client, id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const file = await body(req, z.strictObject({ id: z.uuid() }));
   return privileged(client, id, { action: "delete-file", id: file.id });
 });
 export const GET = route(async (req) => {
   const { client, id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const params = new URL(req.url).searchParams;
   const key = z.uuid().safeParse(params.get("id"));
   if (!key.success) throw new Problem(400, "Invalid file ID.");
