@@ -7,6 +7,7 @@
  * capture, prevent duplicate/looping calls, and deliver evidence-grounded results.
  */
 
+import { isReadOnlyRetrievalTool, needsCorrectiveLookup, planRetrieval } from "../lib/adaptive-rag.ts";
 import { createWorkingMemory, type TaskWorkingMemory } from "../lib/memory.ts";
 import type {
   AgentPlanStep,
@@ -40,6 +41,7 @@ export interface AgentLoopOptions {
   permissions?: Record<string, ToolPermissionPolicy>;
   approvedCallKeys?: ReadonlySet<string>;
   maxRounds?: number;
+  adaptiveRetrieval?: boolean;
   signal: AbortSignal;
   onEvent?: (event: AgentTaskEventPayload) => void;
   /**
@@ -124,6 +126,8 @@ export async function runAutonomousAgentLoop(
   let replanReason: string | undefined;
   let replans = 0;
   let rounds = 0;
+  let correctiveReadOnly = false;
+  const retrievalPlan = opts.adaptiveRetrieval ? planRetrieval(opts.goal) : null;
 
   const emit = (payload: AgentTaskEventPayload) => {
     opts.onEvent?.({ ...payload, executedCode: false, evidenceCount: allEvidence.length });
@@ -157,7 +161,7 @@ export async function runAutonomousAgentLoop(
       replanReason,
     });
 
-    const availableTools = opts.engine.list({ onlyAvailable: true });
+    const availableTools = opts.engine.list({ onlyAvailable: true }).filter(t=>!correctiveReadOnly||isReadOnlyRetrievalTool(t));
     emit({
       lifecycle: "selecting_tools",
       stage: `Selecting from ${availableTools.length} available tool(s)`,
@@ -214,6 +218,7 @@ export async function runAutonomousAgentLoop(
     const roundSeen = new Set<string>();
     const filteredCalls: ToolCallRequest[] = [];
     for (const call of decision.calls) {
+      if(correctiveReadOnly&&!availableTools.some(t=>t.name===call.toolName))continue;
       const fp = callFingerprint(call);
       if (roundSeen.has(fp)) continue;
       if (executedFingerprints.has(fp) && round > 0) continue;
@@ -371,6 +376,17 @@ export async function runAutonomousAgentLoop(
       workingMemory,
     });
 
+    if(verification.ok && retrievalPlan && !correctiveReadOnly && round+1<maxRounds && roundResults.length>0 && roundResults.every(r=>r.status==="ok"&&r.evidence.verified&&availableTools.some(t=>t.name===r.toolName&&isReadOnlyRetrievalTool(t))) && needsCorrectiveLookup(retrievalPlan,allResults.filter(r=>r.status==="ok"&&r.evidence.verified).map(r=>r.fencedText??r.evidence.summary)) && availableTools.some(isReadOnlyRetrievalTool)) {
+      correctiveReadOnly=true;
+      blockers=["Requested evidence coverage is incomplete."];
+      replans+=1;
+      replanReason="Some requested evidence is missing. Perform at most one targeted authorized read-only lookup; do not repeat calls or perform writes.";
+      continue;
+    }
+    if(verification.ok && correctiveReadOnly && retrievalPlan && needsCorrectiveLookup(retrievalPlan,allResults.filter(r=>r.status==="ok"&&r.evidence.verified).map(r=>r.fencedText??r.evidence.summary))) {
+      blockers=["Requested evidence coverage is incomplete after one corrective lookup."];
+      break;
+    }
     if (verification.ok) {
       emit({ lifecycle: "completed", stage: "Verification passed", plan: currentPlan });
       return {
@@ -564,3 +580,4 @@ export function shouldUseAgentToolLoop(params: {
 }): boolean {
   return classifyAgentToolIntent(params).shouldLoop;
 }
+
