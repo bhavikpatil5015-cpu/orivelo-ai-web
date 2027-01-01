@@ -315,7 +315,8 @@ export const PATCH = route(async (req) => {
     );
     if (error) throw new Problem(503, "Unable to suspend user. Verify admin migration.");
     await db.auth.admin.updateUserById(payload.userId, { ban_duration: "87600h" }).catch(() => {});
-    await db.auth.admin.signOut(payload.userId, "global").catch(() => {});
+    const revoked = await db.rpc("admin_revoke_app_sessions_audited", { p_actor_id: ctx.userId, p_actor_role: ctx.role, p_user_ids: [payload.userId], p_reason: payload.reason, p_request_id: ctx.requestId });
+    if (revoked.error) throw new Problem(503, "Account suspended; application session revocation could not be confirmed.");
     void captureSecurityEvent({
       eventType: "user_suspended",
       severity: "high",
@@ -385,18 +386,11 @@ export const PATCH = route(async (req) => {
   }
 
   if (payload.action === "revoke_sessions") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "user.sessions_revoked",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "critical",
-      reason: payload.reason,
-      requestId: ctx.requestId,
+    const revoked = await db.rpc("admin_revoke_app_sessions_audited", {
+      p_actor_id: ctx.userId, p_actor_role: ctx.role,
+      p_user_ids: [payload.userId], p_reason: payload.reason, p_request_id: ctx.requestId,
     });
-    const { error } = await db.auth.admin.signOut(payload.userId, "global");
-    if (error) throw new Problem(503, "Unable to revoke user sessions via Supabase Auth.");
+    if (revoked.error || revoked.data !== 1) throw new Problem(503, "Unable to revoke application sessions.");
     return { ok: true };
   }
 
@@ -445,7 +439,8 @@ export const PATCH = route(async (req) => {
       payload.role === "none" ||
       (targetResolved && ADMIN_ROLE_RANK[payload.role] < ADMIN_ROLE_RANK[targetResolved.role]);
     if (downgraded) {
-      await db.auth.admin.signOut(payload.userId, "global").catch(() => {});
+      const revoked = await db.rpc("admin_revoke_app_sessions_audited", { p_actor_id: ctx.userId, p_actor_role: ctx.role, p_user_ids: [payload.userId], p_reason: payload.reason, p_request_id: ctx.requestId });
+      if (revoked.error) throw new Problem(503, "Role changed; application session revocation could not be confirmed.");
     }
     void captureSecurityEvent({
       eventType: "admin_role_change",
