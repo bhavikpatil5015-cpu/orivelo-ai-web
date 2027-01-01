@@ -565,3 +565,31 @@ test("production policy checks deny when the privileged backend key is missing",
     invalidatePlatformCaches();
   }
 });
+
+
+test("application session revocation is atomic, denies old sessions and preserves other users", async () => {
+  const db = await createHardenedDb();
+  try {
+    const active = async (uid, sid) => (await db.query(
+      "select public.admin_session_is_active($1,$2) as ok", [uid,sid]
+    )).rows[0].ok;
+    assert.equal(await active(ADMIN_ID, SESSION_FRESH), true);
+    assert.equal(await active(USER_A, SESSION_FRESH), false);
+    const count = (await db.query(
+      "select public.admin_revoke_app_sessions_audited($1,'super_admin',array[$2::uuid],'test revoke','test-session') as n",
+      [ADMIN_ID, ADMIN_ID]
+    )).rows[0].n;
+    assert.equal(count, 1);
+    assert.equal(await active(ADMIN_ID, SESSION_FRESH), false);
+    assert.equal(await active(ADMIN_ID, SESSION_OLD), false);
+    const fresh = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    await db.query("insert into auth.sessions(id,user_id,created_at) values ($1,$2,clock_timestamp()+interval '1 second')", [fresh, ADMIN_ID]);
+    assert.equal(await active(ADMIN_ID, fresh), true);
+    const logs = (await db.query("select count(*)::int as n from public.admin_audit_logs where action='security.app_sessions_revoked'")).rows[0].n;
+    assert.equal(logs, 1);
+    const grants = (await db.query("select has_function_privilege('authenticated','public.admin_revoke_app_sessions_audited(uuid,text,uuid[],text,text)','EXECUTE') as allowed")).rows[0].allowed;
+    assert.equal(grants, false);
+  } finally {
+    await db.close();
+  }
+});
