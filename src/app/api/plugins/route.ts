@@ -9,7 +9,8 @@ import {
   listUserPlugins,
   updatePlugin,
 } from "@/server/plugin-store";
-import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 import { listToolAudit } from "@/server/tool-governance-store";
 
 export const dynamic = "force-dynamic";
@@ -47,6 +48,7 @@ const patchSchema = z.object({
 
 export const GET = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const url = new URL(req.url);
   const includePublic = url.searchParams.get("marketplace") === "1";
   const includeAudit = url.searchParams.get("audit") === "1";
@@ -62,6 +64,7 @@ export const GET = route(async (req) => {
 
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("plugins-write", id, 25, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many plugin requests. Wait ${rl.retryAfterSeconds}s.`, {
@@ -105,6 +108,7 @@ export const POST = route(async (req) => {
 
 export const PATCH = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const patch = await body(req, patchSchema, 32 * 1024);
   const plugin = await updatePlugin(id, patch);
   return { ok: true, plugin };
@@ -112,6 +116,7 @@ export const PATCH = route(async (req) => {
 
 export const DELETE = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const payload = await body(req, z.strictObject({ id: z.string().min(1).max(64) }));
   const deleted = await deletePlugin(id, payload.id);
   if (!deleted) throw new Problem(404, "Plugin not found.");

@@ -3,7 +3,8 @@ import { identity } from "@/server/auth";
 import { registerBuiltinTools } from "@/server/builtin-tools";
 import { registerUserMcpTools } from "@/server/mcp-store";
 import { registerUserPluginTools } from "@/server/plugin-store";
-import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 import { UniversalToolEngine } from "@/server/tool-engine";
 import {
   consumeToolApproval,
@@ -24,6 +25,7 @@ const approvalSchema = z.strictObject({
 
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id, { checkMaintenance: true, allowAdminDuringMaintenance: true });
   const rl = await checkDistributedRateLimit("tool-approve", id, 30, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many approval requests. Wait ${rl.retryAfterSeconds}s.`, {

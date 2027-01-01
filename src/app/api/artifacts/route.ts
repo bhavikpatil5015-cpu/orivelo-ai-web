@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { identity } from "@/server/auth";
-import { body, privateHeaders, Problem, route } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { body, getClientIp, privateHeaders, Problem, route } from "@/server/security";
 import {
   deleteOwnedArtifact,
   getArtifactTtlMs,
@@ -12,6 +13,7 @@ export const dynamic = "force-dynamic";
 
 export const GET = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const url = new URL(req.url);
   const artifactId = url.searchParams.get("id");
   if (!artifactId) {
@@ -58,6 +60,7 @@ export const GET = route(async (req) => {
 
 export const DELETE = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const payload = await body(req, z.strictObject({ id: z.string().uuid() }));
   const deleted = await deleteOwnedArtifact(id, payload.id);
   if (!deleted) throw new Problem(404, "Artifact not found.");

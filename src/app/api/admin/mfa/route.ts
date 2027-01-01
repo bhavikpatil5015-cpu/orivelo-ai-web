@@ -1,6 +1,7 @@
-import { writeAuditLog } from "@/server/admin/audit";
+import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { requireAdmin } from "@/server/admin/rbac";
-import { body, Problem, route } from "@/server/security";
+import { captureSecurityEvent } from "@/server/admin/telemetry";
+import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -45,15 +46,33 @@ export const POST = route(async (req) => {
   const payload = await body(req, mfaSchema, 2048);
 
   if (payload.action === "enroll") {
+    // Prevent an AAL1 attacker from enrolling a rogue factor on an account that already has MFA.
+    if (ctx.mfa.hasVerifiedFactor && ctx.mfa.currentLevel !== "aal2") {
+      void captureSecurityEvent({
+        eventType: "mfa_unauthorized_enroll",
+        severity: "high",
+        sourceIp: ctx.ip,
+        userId: ctx.userId,
+        requestId: ctx.requestId,
+        path: "/api/admin/mfa",
+        detail: "Blocked MFA factor enrollment attempt without AAL2 verification.",
+      });
+      throw new Problem(
+        403,
+        "Verify your existing MFA factor before enrolling an additional authenticator.",
+        { code: "mfa_required" },
+      );
+    }
+
     const { data, error } = await ctx.client.auth.mfa.enroll({
       factorType: "totp",
       friendlyName: payload.friendlyName || "Orivelo Admin",
       issuer: "Orivelo AI",
     });
     if (error || !data) {
-      throw new Problem(400, error?.message || "Could not start MFA enrollment.");
+      throw new Problem(400, "Could not start MFA enrollment.");
     }
-    await writeAuditLog({
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: "mfa.enroll_started",
@@ -71,11 +90,33 @@ export const POST = route(async (req) => {
   }
 
   if (payload.action === "verify") {
+    // Strict fail-closed brute-force protection for 6-digit TOTP codes (per user & per IP).
+    const [userRl, ipRl] = await Promise.all([
+      checkDistributedRateLimit("mfa_verify_user", ctx.userId, 5, 300, { failClosed: true }),
+      checkDistributedRateLimit("mfa_verify_ip", ctx.ip, 10, 300, { failClosed: true }),
+    ]);
+    if (!userRl.ok || !ipRl.ok) {
+      const retry = !userRl.ok ? userRl.retryAfterSeconds : (!ipRl.ok ? ipRl.retryAfterSeconds : 300);
+      void captureSecurityEvent({
+        eventType: "mfa_brute_force_blocked",
+        severity: "high",
+        sourceIp: ctx.ip,
+        userId: ctx.userId,
+        requestId: ctx.requestId,
+        path: "/api/admin/mfa",
+        detail: "Blocked repeated TOTP verification attempts.",
+      });
+      throw new Problem(429, `Too many verification attempts. Retry in ${retry}s.`, {
+        code: "rate_limit",
+        retryAfterSeconds: retry,
+      });
+    }
+
     const { data: challenge, error: chErr } = await ctx.client.auth.mfa.challenge({
       factorId: payload.factorId,
     });
     if (chErr || !challenge) {
-      throw new Problem(400, chErr?.message || "Unable to create MFA challenge.");
+      throw new Problem(400, "Unable to create MFA challenge.");
     }
     const { error: verErr } = await ctx.client.auth.mfa.verify({
       factorId: payload.factorId,
@@ -83,9 +124,18 @@ export const POST = route(async (req) => {
       code: payload.code,
     });
     if (verErr) {
+      void captureSecurityEvent({
+        eventType: "mfa_verify_failed",
+        severity: "medium",
+        sourceIp: ctx.ip,
+        userId: ctx.userId,
+        requestId: ctx.requestId,
+        path: "/api/admin/mfa",
+        detail: "Invalid or expired TOTP verification code submitted.",
+      });
       throw new Problem(401, "Invalid or expired verification code.");
     }
-    await writeAuditLog({
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: "mfa.verified",
@@ -101,11 +151,23 @@ export const POST = route(async (req) => {
     if (ctx.mfa.requiredForRole && ctx.mfa.currentLevel !== "aal2") {
       throw new Problem(403, "Verify your current MFA factor before removing one.");
     }
+    // Never allow privileged accounts to remove their last verified TOTP factor.
+    const { data: listed, error: listErr } = await ctx.client.auth.mfa.listFactors();
+    if (listErr) throw new Problem(503, "Unable to verify enrolled MFA factors.");
+    const verifiedTotp = (listed?.totp ?? []).filter((f) => f.status === "verified");
+    const targetIsVerified = verifiedTotp.some((f) => f.id === payload.factorId);
+    if (ctx.mfa.requiredForRole && targetIsVerified && verifiedTotp.length <= 1) {
+      throw new Problem(
+        409,
+        "Cannot remove your last verified TOTP factor while MFA is mandatory. Enroll a replacement first.",
+        { code: "last_mfa_factor" },
+      );
+    }
     const { error } = await ctx.client.auth.mfa.unenroll({
       factorId: payload.factorId,
     });
-    if (error) throw new Problem(400, error.message || "Unable to remove MFA factor.");
-    await writeAuditLog({
+    if (error) throw new Problem(400, "Unable to remove MFA factor.");
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: "mfa.unenrolled",

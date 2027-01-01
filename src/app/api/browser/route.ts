@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { identity } from "@/server/auth";
+import { enforceAccessPolicies } from "@/server/admin/platform";
 import {
   body,
   checkDistributedRateLimit,
+  getClientIp,
   Problem,
   route,
 } from "@/server/security";
@@ -57,6 +59,7 @@ const controlSchema = z.discriminatedUnion("action", [
 
 export const GET = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const url = new URL(req.url);
   const taskId = url.searchParams.get("taskId");
   if (taskId) {
@@ -90,6 +93,7 @@ export const GET = route(async (req) => {
 
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("browser_control", id, 30, 60);
   if (!rl.ok) {
     throw new Problem(

@@ -1,10 +1,12 @@
 import { z } from "zod";
+import { checkIpRestriction, isUserSuspendedByAdmin } from "@/server/admin/platform";
 import { authClient, identity } from "@/server/auth";
 import { captureSecurityEvent } from "@/server/admin/telemetry";
 import {
   body,
   checkDistributedRateLimit,
   getClientIp,
+  hashRateLimitKey,
   normalizeOrigin,
   route,
   Problem,
@@ -30,18 +32,29 @@ export const POST = route(async (req) => {
   const form = await body(req, schema, 4096);
   const ip = getClientIp(req);
 
-  // Per-IP burst protection before calling Supabase Auth.
+  // Enforce IP block rules (fail closed) before calling Supabase Auth.
+  if (form.action !== "logout") {
+    const ipCheck = await checkIpRestriction(ip);
+    if (ipCheck.action === "block") {
+      throw new Problem(403, ipCheck.reason || "Access restricted.", {
+        code: "ip_restricted",
+      });
+    }
+  }
+
+  // Per-IP fail-closed distributed burst protection before calling Supabase Auth.
   const limitConfig =
     form.action === "login"
-      ? { max: 15, windowMs: 60_000 }
+      ? { max: 15, windowSec: 60 }
       : form.action === "register" || form.action === "forgot"
-        ? { max: 6, windowMs: 60_000 }
-        : { max: 20, windowMs: 60_000 };
+        ? { max: 6, windowSec: 60 }
+        : { max: 20, windowSec: 60 };
   const rl = await checkDistributedRateLimit(
     `auth:${form.action}`,
     ip,
     limitConfig.max,
-    Math.ceil(limitConfig.windowMs / 1000),
+    limitConfig.windowSec,
+    { failClosed: true },
   );
   if (!rl.ok) {
     void captureSecurityEvent({
@@ -60,6 +73,37 @@ export const POST = route(async (req) => {
         retryAfterSeconds: rl.retryAfterSeconds,
       },
     );
+  }
+
+  // Additional per-account-hash limit to stop distributed credential stuffing across IPs.
+  if (form.action === "login" || form.action === "forgot" || form.action === "register") {
+    const emailHash = await hashRateLimitKey(form.email.trim().toLowerCase());
+    const acctLimit = form.action === "login" ? { max: 8, windowSec: 300 } : { max: 4, windowSec: 300 };
+    const acctRl = await checkDistributedRateLimit(
+      `auth-acct:${form.action}`,
+      emailHash,
+      acctLimit.max,
+      acctLimit.windowSec,
+      { failClosed: true },
+    );
+    if (!acctRl.ok) {
+      void captureSecurityEvent({
+        eventType: "auth_account_rate_limit",
+        severity: "high",
+        sourceIp: ip,
+        path: "/api/auth",
+        detail: `Per-account rate limit hit on auth action "${form.action}".`,
+      });
+      throw new Problem(
+        429,
+        "Too many authentication attempts. Please wait and try again.",
+        {
+          code: "rate_limit",
+          scope: "auth",
+          retryAfterSeconds: acctRl.retryAfterSeconds,
+        },
+      );
+    }
   }
 
   const failed = new Problem(
@@ -123,17 +167,25 @@ export const POST = route(async (req) => {
         data: { full_name: form.name, display_name: form.name },
       },
     });
-    if (error)
-      throw new Problem(
-        error.status === 429 ? 429 : 400,
-        "Registration or confirmation email request failed. Please try again later.",
-        error.status === 429 ? { code: "rate_limit", retryAfterSeconds: 60 } : undefined,
-      );
+    if (error) {
+      if (error.status === 429) {
+        throw new Problem(
+          429,
+          "Registration or confirmation email request failed. Please try again later.",
+          { code: "rate_limit", retryAfterSeconds: 60 },
+        );
+      }
+      // Return generic non-enumerating message on duplicate/invalid signup failures.
+      return {
+        message:
+          "If this email is eligible, open the confirmation link in this browser. Email verification is required.",
+      };
+    }
     if (data.session && data.user?.email_confirmed_at)
       return { url: "/workspace" };
     return {
       message:
-        "Open the confirmation link in this browser if it arrives. Email verification is required.",
+        "If this email is eligible, open the confirmation link in this browser. Email verification is required.",
     };
   }
 
@@ -154,6 +206,22 @@ export const POST = route(async (req) => {
       });
       throw failed;
     }
+    // Fail-closed suspension check before granting access.
+    const suspension = await isUserSuspendedByAdmin(data.user.id);
+    if (suspension.suspended) {
+      await auth.signOut({ scope: "local" }).catch(() => {});
+      void captureSecurityEvent({
+        eventType: "auth_suspended_login",
+        severity: "high",
+        sourceIp: ip,
+        userId: data.user.id,
+        path: "/api/auth",
+        detail: "Suspended account attempted sign-in.",
+      });
+      throw new Problem(403, "This account is currently suspended. Contact support.", {
+        code: "account_suspended",
+      });
+    }
     return { url: "/workspace" };
   }
 
@@ -161,12 +229,13 @@ export const POST = route(async (req) => {
     const { error } = await auth.resetPasswordForEmail(form.email, {
       redirectTo: callback + "?recovery=1",
     });
-    if (error)
+    if (error && error.status === 429) {
       throw new Problem(
-        error.status === 429 ? 429 : 400,
+        429,
         "Recovery request failed. Please try again later.",
-        error.status === 429 ? { code: "rate_limit", retryAfterSeconds: 60 } : undefined,
+        { code: "rate_limit", retryAfterSeconds: 60 },
       );
+    }
     return {
       message:
         "If a recovery email arrives, open it in this browser to reset your password.",
@@ -185,6 +254,16 @@ export const POST = route(async (req) => {
       throw failed;
     if ((await auth.updateUser({ password: form.password })).error)
       throw failed;
+    // Revoke all other active sessions after password reset to contain compromised sessions.
+    await auth.signOut({ scope: "others" }).catch(() => {});
+    void captureSecurityEvent({
+      eventType: "auth_password_reset",
+      severity: "medium",
+      sourceIp: ip,
+      userId: data.user.id,
+      path: "/api/auth",
+      detail: "Password reset completed and other sessions revoked.",
+    });
     return { url: "/workspace" };
   }
 

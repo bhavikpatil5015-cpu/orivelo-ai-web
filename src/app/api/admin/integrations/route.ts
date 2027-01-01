@@ -1,4 +1,4 @@
-import { writeAuditLog } from "@/server/admin/audit";
+import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { invalidatePlatformCaches } from "@/server/admin/platform";
 import { requireAdmin } from "@/server/admin/rbac";
 import { captureSecurityEvent } from "@/server/admin/telemetry";
@@ -71,6 +71,17 @@ export const PATCH = route(async (req) => {
   const db = database();
   const policyId = `${payload.targetType}:${payload.targetKey.toLowerCase()}`;
 
+  await writeMandatoryAuditLog({
+    actorId: ctx.userId,
+    actorRole: ctx.role,
+    action: payload.blocked ? "integration.blocked" : "integration.unblocked",
+    targetType: payload.targetType,
+    targetId: payload.targetKey,
+    severity: payload.blocked ? "critical" : "warn",
+    reason: payload.reason,
+    requestId: ctx.requestId,
+  });
+
   const { error } = await db.from("admin_integration_policies").upsert(
     {
       id: policyId,
@@ -86,17 +97,6 @@ export const PATCH = route(async (req) => {
   if (error) throw new Problem(503, "Unable to update integration policy. Verify admin migration.");
 
   invalidatePlatformCaches();
-
-  await writeAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: payload.blocked ? "integration.blocked" : "integration.unblocked",
-    targetType: payload.targetType,
-    targetId: payload.targetKey,
-    severity: payload.blocked ? "critical" : "warn",
-    reason: payload.reason,
-    requestId: ctx.requestId,
-  });
   void captureSecurityEvent({
     eventType: payload.blocked ? "integration_disabled" : "integration_enabled",
     severity: payload.blocked ? "high" : "medium",

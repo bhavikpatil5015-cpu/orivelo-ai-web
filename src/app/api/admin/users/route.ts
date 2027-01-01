@@ -1,6 +1,6 @@
-import { ADMIN_ROLE_LABELS, type AdminRole } from "@/lib/admin";
-import { writeAuditLog } from "@/server/admin/audit";
-import { requireAdmin } from "@/server/admin/rbac";
+import { ADMIN_ROLE_LABELS, ADMIN_ROLE_RANK, type AdminRole } from "@/lib/admin";
+import { writeMandatoryAuditLog } from "@/server/admin/audit";
+import { requireAdmin, resolveAdminRole } from "@/server/admin/rbac";
 import { captureSecurityEvent } from "@/server/admin/telemetry";
 import { database } from "@/server/database";
 import { isMissingRelationError } from "@/server/persistence";
@@ -250,14 +250,58 @@ export const PATCH = route(async (req) => {
       : payload.action === "suspend" || payload.action === "restore" || payload.action === "revoke_sessions"
         ? "users:suspend"
         : "users:write";
-  const ctx = await requireAdmin(req, requiredPerm);
+  const requiresFreshAuth =
+    payload.action === "set_role" ||
+    payload.action === "suspend" ||
+    payload.action === "revoke_sessions";
+  const ctx = await requireAdmin(req, requiredPerm, {
+    requireRecentAuth: requiresFreshAuth,
+    maxAuthAgeSeconds: 900,
+  });
   const db = database();
   const nowIso = new Date().toISOString();
+
+  // Enforce strict role hierarchy & Super Admin protection against horizontal/vertical tampering.
+  const targetResolved = await resolveAdminRole(payload.userId);
+  if (targetResolved) {
+    const isEnvSuperAdmin =
+      targetResolved.source === "env" || targetResolved.source === "env+database";
+    if (isEnvSuperAdmin && payload.userId !== ctx.userId) {
+      throw new Problem(403, "Bootstrap Super Admin accounts cannot be modified via the console.", {
+        code: "super_admin_protected",
+      });
+    }
+    if (ADMIN_ROLE_RANK[targetResolved.role] > ADMIN_ROLE_RANK[ctx.role]) {
+      throw new Problem(403, "Cannot modify an account with a higher privilege level.", {
+        code: "privilege_escalation_blocked",
+      });
+    }
+    if (
+      targetResolved.role === ctx.role &&
+      ctx.role !== "super_admin" &&
+      payload.userId !== ctx.userId
+    ) {
+      throw new Problem(403, "Cannot modify a peer administrator account.", {
+        code: "privilege_escalation_blocked",
+      });
+    }
+  }
 
   if (payload.action === "suspend") {
     if (payload.userId === ctx.userId) {
       throw new Problem(400, "You cannot suspend your own administrator account.");
     }
+    // Fail-closed mandatory audit before mutating account state.
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: "user.suspend",
+      targetType: "user",
+      targetId: payload.userId,
+      severity: "critical",
+      reason: payload.reason,
+      requestId: ctx.requestId,
+    });
     const { error } = await db.from("admin_user_controls").upsert(
       {
         user_id: payload.userId,
@@ -271,16 +315,7 @@ export const PATCH = route(async (req) => {
     );
     if (error) throw new Problem(503, "Unable to suspend user. Verify admin migration.");
     await db.auth.admin.updateUserById(payload.userId, { ban_duration: "87600h" }).catch(() => {});
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "user.suspend",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "critical",
-      reason: payload.reason,
-      requestId: ctx.requestId,
-    });
+    await db.auth.admin.signOut(payload.userId, "global").catch(() => {});
     void captureSecurityEvent({
       eventType: "user_suspended",
       severity: "high",
@@ -293,6 +328,16 @@ export const PATCH = route(async (req) => {
   }
 
   if (payload.action === "restore") {
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: "user.restore",
+      targetType: "user",
+      targetId: payload.userId,
+      severity: "warn",
+      reason: payload.reason,
+      requestId: ctx.requestId,
+    });
     const { error } = await db.from("admin_user_controls").upsert(
       {
         user_id: payload.userId,
@@ -306,33 +351,11 @@ export const PATCH = route(async (req) => {
     );
     if (error) throw new Problem(503, "Unable to restore user.");
     await db.auth.admin.updateUserById(payload.userId, { ban_duration: "none" }).catch(() => {});
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "user.restore",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "warn",
-      reason: payload.reason,
-      requestId: ctx.requestId,
-    });
     return { ok: true };
   }
 
   if (payload.action === "update_limits") {
-    const { error } = await db.from("admin_user_controls").upsert(
-      {
-        user_id: payload.userId,
-        daily_limit_override: payload.dailyLimitOverride,
-        concurrent_limit_override: payload.concurrentLimitOverride,
-        monthly_budget_inr_override: payload.monthlyBudgetInrOverride,
-        ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
-        updated_at: nowIso,
-      },
-      { onConflict: "user_id" },
-    );
-    if (error) throw new Problem(503, "Unable to save per-user limits.");
-    await writeAuditLog({
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: "user.limits_updated",
@@ -346,13 +369,23 @@ export const PATCH = route(async (req) => {
       },
       requestId: ctx.requestId,
     });
+    const { error } = await db.from("admin_user_controls").upsert(
+      {
+        user_id: payload.userId,
+        daily_limit_override: payload.dailyLimitOverride,
+        concurrent_limit_override: payload.concurrentLimitOverride,
+        monthly_budget_inr_override: payload.monthlyBudgetInrOverride,
+        ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
+        updated_at: nowIso,
+      },
+      { onConflict: "user_id" },
+    );
+    if (error) throw new Problem(503, "Unable to save per-user limits.");
     return { ok: true };
   }
 
   if (payload.action === "revoke_sessions") {
-    const { error } = await db.auth.admin.signOut(payload.userId, "global");
-    if (error) throw new Problem(503, "Unable to revoke user sessions via Supabase Auth.");
-    await writeAuditLog({
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: "user.sessions_revoked",
@@ -362,6 +395,8 @@ export const PATCH = route(async (req) => {
       reason: payload.reason,
       requestId: ctx.requestId,
     });
+    const { error } = await db.auth.admin.signOut(payload.userId, "global");
+    if (error) throw new Problem(503, "Unable to revoke user sessions via Supabase Auth.");
     return { ok: true };
   }
 
@@ -369,6 +404,25 @@ export const PATCH = route(async (req) => {
     if (payload.userId === ctx.userId && payload.role !== "super_admin") {
       throw new Problem(400, "You cannot demote your own Super Admin account.");
     }
+    if (payload.role === "super_admin" && ctx.role !== "super_admin") {
+      throw new Problem(403, "Only a Super Admin can grant the Super Admin role.", {
+        code: "privilege_escalation_blocked",
+      });
+    }
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: "rbac.role_changed",
+      targetType: "user",
+      targetId: payload.userId,
+      severity: "critical",
+      reason: payload.reason,
+      metadata: {
+        previousRole: targetResolved?.role ?? "none",
+        newRole: payload.role,
+      },
+      requestId: ctx.requestId,
+    });
     if (payload.role === "none") {
       const { error } = await db.from("admin_roles").delete().eq("user_id", payload.userId);
       if (error) throw new Problem(503, "Unable to remove admin role.");
@@ -386,17 +440,13 @@ export const PATCH = route(async (req) => {
       );
       if (error) throw new Problem(503, "Unable to update admin role.");
     }
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "rbac.role_changed",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "critical",
-      reason: payload.reason,
-      metadata: { newRole: payload.role },
-      requestId: ctx.requestId,
-    });
+    // Revoke target's active sessions on role demotion or removal so old tokens lose access immediately.
+    const downgraded =
+      payload.role === "none" ||
+      (targetResolved && ADMIN_ROLE_RANK[payload.role] < ADMIN_ROLE_RANK[targetResolved.role]);
+    if (downgraded) {
+      await db.auth.admin.signOut(payload.userId, "global").catch(() => {});
+    }
     void captureSecurityEvent({
       eventType: "admin_role_change",
       severity: "high",

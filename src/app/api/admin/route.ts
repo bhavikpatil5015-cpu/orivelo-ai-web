@@ -1,5 +1,5 @@
 import { getBloodRuntimeStatus } from "@/lib/blood/runtime";
-import { writeAuditLog } from "@/server/admin/audit";
+import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { requireAdmin } from "@/server/admin/rbac";
 import { checked, database } from "@/server/database";
 import { logDiagnosticEvent } from "@/server/diagnostics";
@@ -47,6 +47,16 @@ export const PUT = route(async (req) => {
       concurrent: z.int().min(1).max(4),
     }),
   );
+  await writeMandatoryAuditLog({
+    actorId: ctx.userId,
+    actorRole: ctx.role,
+    action: "limits.update",
+    targetType: "usage_limits",
+    targetId: "singleton",
+    severity: "warn",
+    metadata: limits,
+    requestId: ctx.requestId,
+  });
   const updated = checked(
     await db
       .from("usage_limits")
@@ -61,16 +71,6 @@ export const PUT = route(async (req) => {
     event: "admin_limits_updated",
     errorCode: `daily=${limits.daily},concurrent=${limits.concurrent}`,
     sessionId: ctx.userId,
-  });
-  await writeAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: "limits.update",
-    targetType: "usage_limits",
-    targetId: "singleton",
-    severity: "warn",
-    metadata: limits,
-    requestId: ctx.requestId,
   });
   return { ok: true };
 });

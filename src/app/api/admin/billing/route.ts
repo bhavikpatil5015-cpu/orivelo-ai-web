@@ -1,4 +1,3 @@
-import { writeAuditLog } from "@/server/admin/audit";
 import { getBudgetConfig, mapBudgetConfig } from "@/server/admin/budget";
 import { requireAdmin } from "@/server/admin/rbac";
 import { captureSecurityEvent } from "@/server/admin/telemetry";
@@ -31,6 +30,39 @@ const billingActionSchema = z.discriminatedUnion("action", [
     confirm: z.enum(["ENABLE_PAID", "DISABLE_PAID"]),
   }),
 ]);
+
+async function applyBudgetPatchAtomic(params: {
+  actorId: string;
+  actorRole: string;
+  requestId: string;
+  action: string;
+  severity: "info" | "warn" | "critical";
+  reason: string | null;
+  patch: Record<string, unknown>;
+}) {
+  const db = database();
+  const { data, error } = await db.rpc("admin_update_budget_config_audited", {
+    p_actor_id: params.actorId,
+    p_actor_role: params.actorRole,
+    p_request_id: params.requestId,
+    p_action: params.action,
+    p_severity: params.severity,
+    p_reason: params.reason,
+    p_patch: params.patch,
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Problem(
+      503,
+      "Unable to atomically update budget configuration and audit log.",
+      { code: "budget_audit_atomic_failed" },
+    );
+  }
+  const configRow = (data as { config?: Record<string, unknown> }).config;
+  if (!configRow) {
+    throw new Problem(503, "Invalid response from atomic budget update.");
+  }
+  return mapBudgetConfig(configRow);
+}
 
 export const GET = route(async (req) => {
   await requireAdmin(req, "billing:read");
@@ -65,7 +97,6 @@ export const GET = route(async (req) => {
     monthEstimated: 0,
   };
 
-  // Compute real budget alert flags from configured limits & actual INR spend.
   const alerts: Array<{ level: "warn" | "critical"; message: string }> = [];
   if (config.emergencyKillSwitch) {
     alerts.push({
@@ -105,68 +136,44 @@ export const GET = route(async (req) => {
 export const PUT = route(async (req) => {
   const ctx = await requireAdmin(req, "billing:write");
   const payload = await body(req, updateLimitsSchema, 2048);
-  const db = database();
 
-  const { data, error } = await db
-    .from("admin_budget_config")
-    .update({
+  const config = await applyBudgetPatchAtomic({
+    actorId: ctx.userId,
+    actorRole: ctx.role,
+    requestId: ctx.requestId,
+    action: "billing.limits_updated",
+    severity: "warn",
+    reason: null,
+    patch: {
       inr_exchange_rate: payload.inrExchangeRate,
       daily_limit_inr: payload.dailyLimitInr,
       weekly_limit_inr: payload.weeklyLimitInr,
       monthly_limit_inr: payload.monthlyLimitInr,
       alert_threshold_pct: payload.alertThresholdPct,
-      updated_by: ctx.userId,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("singleton", true)
-    .select("*")
-    .maybeSingle();
-  if (error || !data) throw new Problem(503, "Unable to update INR spending limits.");
-
-  await writeAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: "billing.limits_updated",
-    targetType: "budget_config",
-    targetId: "singleton",
-    severity: "warn",
-    metadata: payload,
-    requestId: ctx.requestId,
+    },
   });
 
-  return { ok: true, config: mapBudgetConfig(data as Record<string, unknown>) };
+  return { ok: true, config };
 });
 
 export const POST = route(async (req) => {
   const payload = await body(req, billingActionSchema, 2048);
   const perm =
     payload.action === "set_paid_inference" ? "paid_inference:manage" : "kill_switch:toggle";
-  const ctx = await requireAdmin(req, perm);
-  const db = database();
+  const ctx = await requireAdmin(req, perm, { requireRecentAuth: true, maxAuthAgeSeconds: 900 });
 
   if (payload.action === "set_kill_switch") {
-    const { data, error } = await db
-      .from("admin_budget_config")
-      .update({
-        emergency_kill_switch: payload.enabled,
-        ...(payload.enabled ? { paid_inference_enabled: false } : {}),
-        updated_by: ctx.userId,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("singleton", true)
-      .select("*")
-      .maybeSingle();
-    if (error || !data) throw new Problem(503, "Unable to update emergency kill switch.");
-
-    await writeAuditLog({
+    const config = await applyBudgetPatchAtomic({
       actorId: ctx.userId,
       actorRole: ctx.role,
+      requestId: ctx.requestId,
       action: payload.enabled ? "billing.kill_switch_activated" : "billing.kill_switch_cleared",
-      targetType: "budget_config",
-      targetId: "singleton",
       severity: "critical",
       reason: payload.reason,
-      requestId: ctx.requestId,
+      patch: {
+        emergency_kill_switch: payload.enabled,
+        ...(payload.enabled ? { paid_inference_enabled: false } : {}),
+      },
     });
     void captureSecurityEvent({
       eventType: "kill_switch_changed",
@@ -176,7 +183,7 @@ export const POST = route(async (req) => {
       requestId: ctx.requestId,
       detail: `Emergency paid-inference kill switch set to ${payload.enabled ? "ACTIVE" : "OFF"}.`,
     });
-    return { ok: true, config: mapBudgetConfig(data as Record<string, unknown>) };
+    return { ok: true, config };
   }
 
   if (payload.action === "set_paid_inference") {
@@ -186,7 +193,7 @@ export const POST = route(async (req) => {
     if (!payload.enabled && payload.confirm !== "DISABLE_PAID") {
       throw new Problem(400, "Explicit DISABLE_PAID confirmation is required.");
     }
-    const current = await getBudgetConfig();
+    const current = await getBudgetConfig({ failClosed: true });
     if (payload.enabled && current.emergencyKillSwitch) {
       throw new Problem(409, "Clear the emergency kill switch before enabling paid inference.");
     }
@@ -196,29 +203,18 @@ export const POST = route(async (req) => {
         "Set a non-zero monthly INR spending limit before enabling paid inference.",
       );
     }
-    const { data, error } = await db
-      .from("admin_budget_config")
-      .update({
-        paid_inference_enabled: payload.enabled,
-        updated_by: ctx.userId,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("singleton", true)
-      .select("*")
-      .maybeSingle();
-    if (error || !data) throw new Problem(503, "Unable to update paid inference authorization.");
-
-    await writeAuditLog({
+    const config = await applyBudgetPatchAtomic({
       actorId: ctx.userId,
       actorRole: ctx.role,
+      requestId: ctx.requestId,
       action: payload.enabled ? "billing.paid_enabled" : "billing.paid_disabled",
-      targetType: "budget_config",
-      targetId: "singleton",
       severity: "critical",
       reason: payload.reason,
-      requestId: ctx.requestId,
+      patch: {
+        paid_inference_enabled: payload.enabled,
+      },
     });
-    return { ok: true, config: mapBudgetConfig(data as Record<string, unknown>) };
+    return { ok: true, config };
   }
 
   throw new Problem(400, "Unsupported billing action.");

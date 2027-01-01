@@ -1,11 +1,13 @@
 import { identity } from "@/server/auth";
-import { body, route, Problem } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { body, getClientIp, route, Problem } from "@/server/security";
 import { checked, rows, tables } from "@/server/database";
 import { readWorkspace } from "@/server/conversations";
 import { z } from "zod";
 
 export const GET = route(async (req) => {
   const { id, client } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const params = new URL(req.url).searchParams;
   const page = Number(params.get("page") || 0);
   if (!Number.isSafeInteger(page) || page < 0 || page > 100000)
@@ -51,6 +53,7 @@ export const GET = route(async (req) => {
 
 export const DELETE = route(async (req) => {
   const { id, client } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const params = new URL(req.url).searchParams;
   const scope = params.get("scope");
   if (scope === "artifacts" || params.get("table") === "history") {

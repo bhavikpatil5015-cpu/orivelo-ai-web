@@ -290,7 +290,11 @@ export async function checkSearchQuota(userId: string) {
       errorCode: firstErr?.code ?? null,
       errorCategory: firstErr?.message ?? "db_error",
     });
-    return;
+    throw new Problem(
+      503,
+      "Search quota verification is temporarily unavailable. Please retry.",
+      { code: "search_quota_unavailable", retryAfterSeconds: 30 },
+    );
   }
   if ((userHour.count ?? 0) >= SEARCH_HOURLY_PER_USER) {
     throw new Problem(

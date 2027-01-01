@@ -176,7 +176,14 @@ export async function complete(
   void userId;
   if (isVelonaSelection(requestedModel)) {
     try {
-      const paid = await completeVelona(requestedModel!, messages, signal, delta, { ...options, structured });
+      const paid = await completeVelona(
+        requestedModel!,
+        messages,
+        signal,
+        delta,
+        { ...options, structured },
+        { userId },
+      );
       return { ...paid, partial: false, providerUsed: "velona", modelUsed: requestedModel! };
     } catch (err) {
       if (!(err instanceof ProviderUnavailable) || signal.aborted) throw err;

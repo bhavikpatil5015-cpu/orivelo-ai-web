@@ -80,12 +80,36 @@ export function reserveEstimate(model: PaidModel, messages: unknown, tools: unkn
   if (!Number.isSafeInteger(paise)) throw new ProviderUnavailable("Unknown cost.");
   return { paise, estimatedInput, estimatedOutput: maxTokens };
 }
+export type VelonaReservationOutcome = boolean | { ok: boolean; ledgerId?: string; reason?: string };
+export type VelonaSettlementFn = (params: {
+  ledgerId: string;
+  nextState: "confirmed" | "released" | "estimated";
+  actualPaise?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  source: "provider" | "estimated";
+}) => Promise<boolean>;
+
 export class VelonaAdapter implements InferenceProvider {
   private readonly config: Config;
-  private readonly reserve: (paise: number, dailyCap: number) => Promise<boolean>;
+  private readonly reserve: (
+    paise: number,
+    dailyCap: number,
+    meta?: { modelId: string; estimatedInput: number; estimatedOutput: number },
+  ) => Promise<VelonaReservationOutcome>;
   private readonly transport: Fetcher;
-  constructor(config: Config, reserve: (paise: number, dailyCap: number) => Promise<boolean>, transport: Fetcher = fetch) {
-    this.config = config; this.reserve = reserve; this.transport = transport;
+  private readonly settle?: VelonaSettlementFn;
+  constructor(
+    config: Config,
+    reserve: (
+      paise: number,
+      dailyCap: number,
+      meta?: { modelId: string; estimatedInput: number; estimatedOutput: number },
+    ) => Promise<VelonaReservationOutcome>,
+    transport: Fetcher = fetch,
+    settle?: VelonaSettlementFn,
+  ) {
+    this.config = config; this.reserve = reserve; this.transport = transport; this.settle = settle;
   }
   private async request(path: string, signal: AbortSignal, payload?: unknown) {
     // Fixed HTTPS origin, no redirects or caller-supplied headers.
@@ -111,9 +135,23 @@ export class VelonaAdapter implements InferenceProvider {
     });
     const estimate = reserveEstimate(model, messages, tools);
     signal.throwIfAborted();
-    if (estimate.paise > this.config.dailyPaise || !await this.reserve(estimate.paise, this.config.dailyPaise))
+    if (estimate.paise > this.config.dailyPaise)
       throw new ProviderUnavailable("Velona daily budget unavailable or exhausted.");
-    signal.throwIfAborted();
+    const reservedRaw = await this.reserve(estimate.paise, this.config.dailyPaise, {
+      modelId: model.id,
+      estimatedInput: estimate.estimatedInput,
+      estimatedOutput: estimate.estimatedOutput,
+    });
+    const reservedOk = typeof reservedRaw === "boolean" ? reservedRaw : reservedRaw.ok === true;
+    const ledgerId = typeof reservedRaw === "object" && reservedRaw ? reservedRaw.ledgerId : undefined;
+    if (!reservedOk)
+      throw new ProviderUnavailable("Paid inference budget unavailable, disabled, or exhausted.");
+    if (signal.aborted) {
+      if (ledgerId && this.settle) {
+        await this.settle({ ledgerId, nextState: "released", actualPaise: 0, source: "estimated" }).catch(() => {});
+      }
+      signal.throwIfAborted();
+    }
     // No automatic charged retries; ambiguous failures retain the reservation.
     const response = await this.request("/v1/chat/completions", signal, {
       model: model.remoteId, messages, stream: true, max_tokens: MAX_OUTPUT,
@@ -122,7 +160,13 @@ export class VelonaAdapter implements InferenceProvider {
       ...(tools?.length ? { tools, tool_choice: options?.toolChoice ?? "auto" } : {}),
     });
     if (!response.ok) {
-      if ([401,402,403,404,422,429].includes(response.status)) throw new ProviderUnavailable("Velona request rejected (" + response.status + ").");
+      if ([401,402,403,404,422,429].includes(response.status)) {
+        // Explicit pre-inference rejection from provider: safe to release ledger reservation.
+        if (ledgerId && this.settle) {
+          await this.settle({ ledgerId, nextState: "released", actualPaise: 0, source: "provider" }).catch(() => {});
+        }
+        throw new ProviderUnavailable("Velona request rejected (" + response.status + ").");
+      }
       throw new Error("Velona inference failed; no automatic paid retry.");
     }
     if (!response.body) throw new Error("Velona response missing stream.");
@@ -177,6 +221,20 @@ export class VelonaAdapter implements InferenceProvider {
         if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Invalid tool arguments.");
         return {id:c.id || "call_"+i,type:"function",function:{name,arguments:JSON.stringify(args)}};
       });
+      if (ledgerId && this.settle) {
+        const hasAuthoritativeUsage = input !== null && output !== null;
+        const actualPaise = hasAuthoritativeUsage
+          ? Math.max(1, Math.ceil((input! * model.inputPaisePerMillion + output! * model.outputPaisePerMillion) / 1e6))
+          : estimate.paise;
+        await this.settle({
+          ledgerId,
+          nextState: hasAuthoritativeUsage ? "confirmed" : "estimated",
+          actualPaise,
+          inputTokens: input,
+          outputTokens: output,
+          source: hasAuthoritativeUsage ? "provider" : "estimated",
+        }).catch(() => {});
+      }
       return { text, input, output, estimatedInput: estimate.estimatedInput,
         estimatedOutput: estimate.estimatedOutput, ...(toolCalls.length ? {toolCalls} : {}) };
     } finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }

@@ -1,8 +1,10 @@
 import { identity } from "@/server/auth";
+import { enforceAccessPolicies } from "@/server/admin/platform";
 import {
   route,
   body,
   checkDistributedRateLimit,
+  getClientIp,
   Problem,
 } from "@/server/security";
 import { checked } from "@/server/database";
@@ -10,6 +12,7 @@ import { readWorkspace, saveSchema } from "@/server/conversations";
 import { validateUniqueWorkspaceIds } from "@/lib/storage";
 export const GET = route(async (req) => {
   const { id, user, client } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rawRevision = new URL(req.url).searchParams.get("revision");
   const known =
     rawRevision !== null && rawRevision.trim() !== ""
@@ -29,6 +32,7 @@ export const GET = route(async (req) => {
 });
 export const PUT = route(async (req) => {
   const { client, id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("workspace-write", id, 60, 60);
   if (!rl.ok) {
     throw new Problem(

@@ -1,4 +1,4 @@
-import { writeAuditLog } from "@/server/admin/audit";
+import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { requireAdmin } from "@/server/admin/rbac";
 import {
   analyzeIncidentRootCause,
@@ -67,7 +67,7 @@ export const GET = route(async (req) => {
   if (severity !== "all") query = query.eq("severity", severity);
   if (category !== "all") query = query.eq("category", category);
   if (q) {
-    const safeQ = q.replace(/[%_,()]/g, "");
+    const safeQ = q.replace(/[%_,()."'\\]/g, "");
     if (safeQ) {
       query = query.or(
         `title.ilike.%${safeQ}%,error_message.ilike.%${safeQ}%,component.ilike.%${safeQ}%,request_id.ilike.%${safeQ}%`,
@@ -122,15 +122,7 @@ export const PATCH = route(async (req) => {
       update.resolved_at = null;
       update.resolved_by = null;
     }
-    const { data, error } = await db
-      .from("admin_incidents")
-      .update(update)
-      .eq("id", payload.id)
-      .select("*")
-      .maybeSingle();
-    if (error || !data) throw new Problem(404, "Incident not found or unable to update.");
-
-    await writeAuditLog({
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: `incident.${payload.status}`,
@@ -140,6 +132,13 @@ export const PATCH = route(async (req) => {
       reason: payload.resolutionNote ?? null,
       requestId: ctx.requestId,
     });
+    const { data, error } = await db
+      .from("admin_incidents")
+      .update(update)
+      .eq("id", payload.id)
+      .select("*")
+      .maybeSingle();
+    if (error || !data) throw new Problem(404, "Incident not found or unable to update.");
     return { ok: true, incident: data };
   }
 
@@ -162,6 +161,15 @@ export const PATCH = route(async (req) => {
       errorMessage: r.error_message,
       component: r.component,
     });
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: "incident.analyze",
+      targetType: "incident",
+      targetId: payload.id,
+      severity: "info",
+      requestId: ctx.requestId,
+    });
     const { data: updated, error: updErr } = await db
       .from("admin_incidents")
       .update({
@@ -173,15 +181,6 @@ export const PATCH = route(async (req) => {
       .select("*")
       .maybeSingle();
     if (updErr || !updated) throw new Problem(503, "Unable to save root cause analysis.");
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "incident.analyze",
-      targetType: "incident",
-      targetId: payload.id,
-      severity: "info",
-      requestId: ctx.requestId,
-    });
     return { ok: true, incident: updated };
   }
 

@@ -9,12 +9,14 @@ import {
   searchUserMemories,
   updateUserMemory,
 } from "@/server/memory-store";
-import { body, checkDistributedRateLimit, Problem, route } from "@/server/security";
+import { enforceAccessPolicies } from "@/server/admin/platform";
+import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 
 export const dynamic = "force-dynamic";
 
 export const GET = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const url = new URL(req.url);
   const q = url.searchParams.get("q")?.trim();
   const isExport = url.searchParams.get("export") === "1";
@@ -38,6 +40,7 @@ export const GET = route(async (req) => {
 
 export const POST = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const rl = await checkDistributedRateLimit("memory-write", id, 40, 60);
   if (!rl.ok) {
     throw new Problem(429, `Too many memory updates. Wait ${rl.retryAfterSeconds}s.`, {
@@ -52,6 +55,7 @@ export const POST = route(async (req) => {
 
 export const PATCH = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const patch = await body(req, memoryUpdateSchema, 16 * 1024);
   const memory = await updateUserMemory(id, patch);
   return { ok: true, memory };
@@ -59,6 +63,7 @@ export const PATCH = route(async (req) => {
 
 export const DELETE = route(async (req) => {
   const { id } = await identity(req);
+  await enforceAccessPolicies(getClientIp(req), id);
   const payload = await body(
     req,
     z.union([

@@ -51,7 +51,12 @@ export async function proxy(request: NextRequest) {
               path: options?.path ?? "/",
               httpOnly: true,
               sameSite: "lax",
-              secure: Boolean(process.env.APP_ORIGIN?.startsWith("https:")),
+              secure:
+                Boolean(process.env.APP_ORIGIN?.startsWith("https:")) ||
+                (process.env.NODE_ENV === "production" &&
+                  !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?/.test(
+                    process.env.APP_ORIGIN ?? "",
+                  )),
             });
           for (const [key, value] of Object.entries(headers))
             response.headers.set(key, value);

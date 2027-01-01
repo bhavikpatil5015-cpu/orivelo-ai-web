@@ -1,5 +1,5 @@
 import { DEFAULT_WORKERS_AI_MODEL, ORIVELO_MODELS } from "@/lib/models";
-import { writeAuditLog } from "@/server/admin/audit";
+import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { getBudgetConfig } from "@/server/admin/budget";
 import { getPlatformSettings, invalidatePlatformCaches } from "@/server/admin/platform";
 import { requireAdmin } from "@/server/admin/rbac";
@@ -133,10 +133,22 @@ export const GET = route(async (req) => {
   };
 });
 
+const FORBIDDEN_CREDENTIAL_ENV_RE =
+  /^(?:SUPABASE_|ORIVELO_VAULT_|ORIVELO_ADMIN_|FORGE_ADMIN_|DATABASE_URL|POSTGRES_|CLOUDFLARE_|NODE_|AWS_|NEXT_PUBLIC_)/i;
+
 export const POST = route(async (req) => {
-  const ctx = await requireAdmin(req, "providers:write");
+  const ctx = await requireAdmin(req, "providers:write", {
+    requireRecentAuth: true,
+    maxAuthAgeSeconds: 900,
+  });
   const payload = await body(req, upsertProviderSchema, 8192);
   const db = database();
+
+  if (payload.credentialEnvKey && FORBIDDEN_CREDENTIAL_ENV_RE.test(payload.credentialEnvKey)) {
+    throw new Problem(403, "Disallowed credential environment variable reference.", {
+      code: "invalid_env_ref",
+    });
+  }
 
   if (payload.baseUrl) {
     const check = validateBrowserUrl(payload.baseUrl);
@@ -178,12 +190,7 @@ export const POST = route(async (req) => {
     upsertRow.masked_secret = maskedSecret;
   }
 
-  const { error } = await db
-    .from("admin_provider_registry")
-    .upsert(upsertRow, { onConflict: "id" });
-  if (error) throw new Problem(503, "Unable to save provider. Apply latest admin migration.");
-
-  await writeAuditLog({
+  await writeMandatoryAuditLog({
     actorId: ctx.userId,
     actorRole: ctx.role,
     action: "provider.upsert",
@@ -199,6 +206,11 @@ export const POST = route(async (req) => {
     },
     requestId: ctx.requestId,
   });
+
+  const { error } = await db
+    .from("admin_provider_registry")
+    .upsert(upsertRow, { onConflict: "id" });
+  if (error) throw new Problem(503, "Unable to save provider. Apply latest admin migration.");
   return { ok: true, id: payload.id, maskedSecret: maskedSecret ?? null };
 });
 
@@ -209,12 +221,7 @@ export const PATCH = route(async (req) => {
   const nowIso = new Date().toISOString();
 
   if (payload.action === "toggle_provider") {
-    const { error } = await db
-      .from("admin_provider_registry")
-      .update({ enabled: payload.enabled, updated_at: nowIso })
-      .eq("id", payload.id);
-    if (error) throw new Problem(503, "Unable to update provider state.");
-    await writeAuditLog({
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: payload.enabled ? "provider.enable" : "provider.disable",
@@ -223,10 +230,24 @@ export const PATCH = route(async (req) => {
       severity: "warn",
       requestId: ctx.requestId,
     });
+    const { error } = await db
+      .from("admin_provider_registry")
+      .update({ enabled: payload.enabled, updated_at: nowIso })
+      .eq("id", payload.id);
+    if (error) throw new Problem(503, "Unable to update provider state.");
     return { ok: true };
   }
 
   if (payload.action === "toggle_model") {
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: payload.enabled ? "model.enable" : "model.disable",
+      targetType: "model",
+      targetId: payload.id,
+      severity: "info",
+      requestId: ctx.requestId,
+    });
     const { error } = await db
       .from("admin_models")
       .update({
@@ -236,19 +257,20 @@ export const PATCH = route(async (req) => {
       })
       .eq("id", payload.id);
     if (error) throw new Problem(503, "Unable to update model state.");
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: payload.enabled ? "model.enable" : "model.disable",
-      targetType: "model",
-      targetId: payload.id,
-      severity: "info",
-      requestId: ctx.requestId,
-    });
     return { ok: true };
   }
 
   if (payload.action === "upsert_model") {
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: "model.upsert",
+      targetType: "model",
+      targetId: payload.id,
+      severity: "info",
+      metadata: { providerId: payload.providerId, isFree: payload.isFree },
+      requestId: ctx.requestId,
+    });
     const { error } = await db.from("admin_models").upsert(
       {
         id: payload.id,
@@ -263,33 +285,11 @@ export const PATCH = route(async (req) => {
       { onConflict: "id" },
     );
     if (error) throw new Problem(503, "Unable to save model descriptor.");
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "model.upsert",
-      targetType: "model",
-      targetId: payload.id,
-      severity: "info",
-      metadata: { providerId: payload.providerId, isFree: payload.isFree },
-      requestId: ctx.requestId,
-    });
     return { ok: true };
   }
 
   if (payload.action === "update_routing") {
-    const { error } = await db
-      .from("admin_platform_settings")
-      .update({
-        auto_routing_enabled: payload.autoRoutingEnabled,
-        default_model_id: payload.defaultModelId,
-        fallback_policy: payload.fallbackPolicy,
-        updated_by: ctx.userId,
-        updated_at: nowIso,
-      })
-      .eq("singleton", true);
-    if (error) throw new Problem(503, "Unable to update routing policy.");
-    invalidatePlatformCaches();
-    await writeAuditLog({
+    await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
       action: "routing.update",
@@ -303,6 +303,18 @@ export const PATCH = route(async (req) => {
       },
       requestId: ctx.requestId,
     });
+    const { error } = await db
+      .from("admin_platform_settings")
+      .update({
+        auto_routing_enabled: payload.autoRoutingEnabled,
+        default_model_id: payload.defaultModelId,
+        fallback_policy: payload.fallbackPolicy,
+        updated_by: ctx.userId,
+        updated_at: nowIso,
+      })
+      .eq("singleton", true);
+    if (error) throw new Problem(503, "Unable to update routing policy.");
+    invalidatePlatformCaches();
     return { ok: true };
   }
 

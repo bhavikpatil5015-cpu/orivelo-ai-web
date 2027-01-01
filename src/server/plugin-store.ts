@@ -497,7 +497,9 @@ export async function registerUserPluginTools(
 
   for (const internal of internals) {
     if (!internal.enabled) continue;
-    if (await isIntegrationBlockedByAdmin("plugin", internal.id)) continue;
+    let host: string | null = null;
+    try { host = new URL(internal.manifest.baseUrl).hostname; } catch { host = null; }
+    if (await isIntegrationBlockedByAdmin("plugin", internal.id, host)) continue;
     pluginCount += 1;
     const built = buildPluginRegisteredTools({
       manifest: internal.manifest,

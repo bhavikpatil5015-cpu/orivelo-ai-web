@@ -1,11 +1,22 @@
 import type { NextConfig } from "next";
 
+const supabaseHost = "https://xmcbdyslpsnjkkqphpvx.supabase.co";
+const supabaseWs = "wss://xmcbdyslpsnjkkqphpvx.supabase.co";
+const isProd = process.env.NODE_ENV === "production";
+
 const csp = [
+  "default-src 'self'",
+  `script-src 'self' 'unsafe-inline'${isProd ? "" : " 'unsafe-eval'"}`,
+  "style-src 'self' 'unsafe-inline'",
+  `img-src 'self' data: blob: https:`,
+  "font-src 'self' data:",
+  `connect-src 'self' ${supabaseHost} ${supabaseWs}`,
+  "worker-src 'self' blob:",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "object-src 'none'",
   "form-action 'self'",
-  ...(process.env.NODE_ENV === "production" ? ["upgrade-insecure-requests"] : []),
+  ...(isProd ? ["upgrade-insecure-requests"] : []),
 ].join("; ");
 
 const securityHeaders = [
@@ -28,6 +39,10 @@ const securityHeaders = [
   {
     key: "Cross-Origin-Opener-Policy",
     value: "same-origin-allow-popups",
+  },
+  {
+    key: "Cross-Origin-Resource-Policy",
+    value: "same-origin",
   },
 ];
 

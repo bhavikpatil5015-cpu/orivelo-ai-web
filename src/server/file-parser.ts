@@ -275,6 +275,8 @@ async function parsePdf(data: Uint8Array): Promise<{ text: string; metadata: Rec
   const streamRe = /stream(?:\r\n|\r|\n)/g;
   let match: RegExpExecArray | null;
   let streamsParsed = 0;
+  let totalPdfInflated = 0;
+  const MAX_PDF_TOTAL_UNCOMPRESSED = 6 * 1024 * 1024;
 
   while ((match = streamRe.exec(latin)) !== null && streamsParsed < 64) {
     const start = match.index + match[0].length;
@@ -290,8 +292,11 @@ async function parsePdf(data: Uint8Array): Promise<{ text: string; metadata: Rec
     const rawSlice = data.subarray(start, bodyEnd);
     let contentText = "";
     if (isFlate) {
+      const remainingBudget = MAX_PDF_TOTAL_UNCOMPRESSED - totalPdfInflated;
+      if (remainingBudget <= 0) break;
       try {
-        const inflated = await inflateStream(rawSlice, "deflate", 1024 * 1024);
+        const inflated = await inflateStream(rawSlice, "deflate", Math.min(1024 * 1024, remainingBudget));
+        totalPdfInflated += inflated.byteLength;
         contentText = new TextDecoder("latin1").decode(inflated);
       } catch {
         continue;

@@ -1,5 +1,5 @@
 import { BUILD_META } from "@/lib/build-meta.generated";
-import { writeAuditLog } from "@/server/admin/audit";
+import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { getPlatformSettings, invalidatePlatformCaches } from "@/server/admin/platform";
 import { requireAdmin } from "@/server/admin/rbac";
 import { database } from "@/server/database";
@@ -93,12 +93,25 @@ export const GET = route(async (req) => {
 });
 
 export const PATCH = route(async (req) => {
-  const ctx = await requireAdmin(req, "deployments:write");
+  const ctx = await requireAdmin(req, "deployments:write", {
+    requireRecentAuth: true,
+    maxAuthAgeSeconds: 900,
+  });
   const payload = await body(req, deploymentPatchSchema, 4096);
   const db = database();
   const nowIso = new Date().toISOString();
 
   if (payload.action === "set_maintenance") {
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: payload.enabled ? "platform.maintenance_enabled" : "platform.maintenance_disabled",
+      targetType: "platform_settings",
+      targetId: "singleton",
+      severity: "critical",
+      reason: payload.message ?? null,
+      requestId: ctx.requestId,
+    });
     const update: Record<string, unknown> = {
       maintenance_mode: payload.enabled,
       updated_by: ctx.userId,
@@ -111,21 +124,20 @@ export const PATCH = route(async (req) => {
       .eq("singleton", true);
     if (error) throw new Problem(503, "Unable to update maintenance mode.");
     invalidatePlatformCaches();
-
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: payload.enabled ? "platform.maintenance_enabled" : "platform.maintenance_disabled",
-      targetType: "platform_settings",
-      targetId: "singleton",
-      severity: "critical",
-      reason: payload.message ?? null,
-      requestId: ctx.requestId,
-    });
     return { ok: true, maintenanceMode: payload.enabled };
   }
 
   if (payload.action === "set_feature_flag") {
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: "platform.feature_flag_updated",
+      targetType: "feature_flag",
+      targetId: payload.key,
+      severity: "warn",
+      metadata: { enabled: payload.enabled },
+      requestId: ctx.requestId,
+    });
     const current = await getPlatformSettings(true);
     const nextFlags = { ...current.featureFlags, [payload.key]: payload.enabled };
     const { error } = await db
@@ -138,21 +150,20 @@ export const PATCH = route(async (req) => {
       .eq("singleton", true);
     if (error) throw new Problem(503, "Unable to update feature flag.");
     invalidatePlatformCaches();
-
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "platform.feature_flag_updated",
-      targetType: "feature_flag",
-      targetId: payload.key,
-      severity: "warn",
-      metadata: { enabled: payload.enabled },
-      requestId: ctx.requestId,
-    });
     return { ok: true, featureFlags: nextFlags };
   }
 
   if (payload.action === "record_deployment") {
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: `deployment.${payload.status}`,
+      targetType: "deployment",
+      targetId: `${payload.version}@${payload.commitSha.slice(0, 7)}`,
+      severity: payload.status === "rollback" ? "critical" : "warn",
+      reason: payload.notes ?? null,
+      requestId: ctx.requestId,
+    });
     const { data, error } = await db
       .from("admin_deployments")
       .insert({
@@ -167,17 +178,6 @@ export const PATCH = route(async (req) => {
       .select("*")
       .maybeSingle();
     if (error || !data) throw new Problem(503, "Unable to record deployment entry.");
-
-    await writeAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: `deployment.${payload.status}`,
-      targetType: "deployment",
-      targetId: `${payload.version}@${payload.commitSha.slice(0, 7)}`,
-      severity: payload.status === "rollback" ? "critical" : "warn",
-      reason: payload.notes ?? null,
-      requestId: ctx.requestId,
-    });
     return { ok: true, deployment: data };
   }
 

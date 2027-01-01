@@ -602,7 +602,9 @@ export async function registerUserMcpTools(
 
   for (const internal of internals) {
     if (!internal.enabled) continue;
-    if (await isIntegrationBlockedByAdmin("mcp", internal.id)) continue;
+    let host: string | null = null;
+    try { host = new URL(internal.url).hostname; } catch { host = null; }
+    if (await isIntegrationBlockedByAdmin("mcp", internal.id, host)) continue;
     serverCount += 1;
     for (const tool of internal.tools) {
       const fullName = sanitizeMcpToolName(internal.id, tool.name);
