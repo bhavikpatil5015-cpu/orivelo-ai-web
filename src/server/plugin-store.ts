@@ -30,7 +30,8 @@ import {
   isSupabaseConfigured,
 } from "./persistence.ts";
 import { isIntegrationBlockedByAdmin } from "./admin/platform.ts";
-import { buildPluginRegisteredTools } from "./plugin-engine.ts";
+import { catalogConnectionMatches, getCatalogEntry } from "../lib/integration-catalog.ts";
+import { buildPluginRegisteredTools, executePluginAction } from "./plugin-engine.ts";
 import { Problem } from "./security.ts";
 import type { UniversalToolEngine } from "./tool-engine.ts";
 import { decryptSecret, encryptSecret, maskSecret } from "./vault.ts";
@@ -130,12 +131,11 @@ function toPublic(rec: InternalPluginRecord, viewerId: string): PluginPublicReco
   };
 }
 
-async function persistPlugin(rec: InternalPluginRecord): Promise<void> {
+async function persistPlugin(rec: InternalPluginRecord, createOnly = false): Promise<void> {
   rec.updatedAt = new Date().toISOString();
   if (shouldUseSupabase()) {
     const db = await getDb();
-    const { error } = await db.from("user_plugins").upsert(
-      {
+    const row = {
         id: rec.id,
         user_id: rec.userId,
         visibility: rec.visibility,
@@ -150,13 +150,14 @@ async function persistPlugin(rec: InternalPluginRecord): Promise<void> {
         usage_count: rec.usageCount,
         last_used_at: rec.lastUsedAt ?? null,
         updated_at: rec.updatedAt,
-      },
-      { onConflict: "user_id,id" },
-    );
+      };
+    const { error } = createOnly ? await db.from("user_plugins").insert(row) : await db.from("user_plugins").upsert(row, { onConflict: "user_id,id" });
+    if (error?.code === "23505" && createOnly) throw new Problem(409, "Plugin already installed. Manage its existing credentials in Settings.");
     if (error) throw durableStorageError("plugins", error);
     return;
   }
   requireTestMemoryFallback("plugins");
+  if (createOnly && MEM_PLUGINS.has(key(rec.userId, rec.id))) throw new Problem(409, "Plugin already installed.");
   MEM_PLUGINS.set(key(rec.userId, rec.id), rec);
 }
 
@@ -422,7 +423,7 @@ export async function installPlugin(
     createdAt: now,
     updatedAt: now,
   };
-  await persistPlugin(rec);
+  await persistPlugin(rec, true);
   return { plugin: toPublic(rec, userId), credentialPreview };
 }
 
@@ -497,6 +498,7 @@ export async function registerUserPluginTools(
 
   for (const internal of internals) {
     if (!internal.enabled) continue;
+    if (internal.manifest.auth.type !== "none" && !internal.encryptedCredential && !internal.encryptedOAuthTokens) continue;
     let host: string | null = null;
     try { host = new URL(internal.manifest.baseUrl).hostname; } catch { host = null; }
     if (await isIntegrationBlockedByAdmin("plugin", internal.id, host)) continue;
@@ -513,15 +515,29 @@ export async function registerUserPluginTools(
             code: "integration_blocked",
           });
         }
-        return resolvePluginCredential(internal, {
+        const current = await getOwnedInternal(userId, internal.id);
+        if (!current?.enabled) throw new Problem(403, "Plugin is no longer enabled.");
+        return resolvePluginCredential(current, {
           forceRefresh: opts?.forceRefresh,
           fetchImpl: options.fetchImpl,
         });
       },
       onUsed: async () => {
-        internal.usageCount += 1;
-        internal.lastUsedAt = new Date().toISOString();
-        await persistPlugin(internal);
+        const now = new Date().toISOString();
+        if (shouldUseSupabase()) {
+          const db = await getDb();
+          // Compare-and-swap on count only; never re-persist credentials or permissions from execution snapshots.
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const prior = await db.from("user_plugins").select("usage_count").eq("user_id", userId).eq("id", internal.id).maybeSingle();
+            if (prior.error || !prior.data) return;
+            const count = Number(prior.data.usage_count);
+            const updated = await db.from("user_plugins").update({ usage_count: count + 1, last_used_at: now }).eq("user_id", userId).eq("id", internal.id).eq("usage_count", count).select("id");
+            if (updated.error || updated.data?.length) return;
+          }
+        } else {
+          const current = MEM_PLUGINS.get(key(userId, internal.id));
+          if (current) { current.usageCount++; current.lastUsedAt = now; }
+        }
       },
       fetchImpl: options.fetchImpl,
     });
@@ -532,4 +548,25 @@ export async function registerUserPluginTools(
     Object.assign(permissions, built.permissions);
   }
   return { pluginCount, toolCount, permissions };
+}
+
+
+/** Explicit owner-requested provider connection test; no model invocation, write tools or data payload returned. */
+export async function testCatalogPlugin(userId: string, id: string, signal: AbortSignal, fetchImpl?: typeof fetch) {
+  const rec = await getOwnedInternal(userId, id);
+  const entry = getCatalogEntry(id);
+  if (!rec || !entry || !catalogConnectionMatches(rec.manifest, entry)) throw new Problem(404, "Catalog connection not found.");
+  if (await isIntegrationBlockedByAdmin("plugin", id, new URL(entry.manifest.baseUrl).hostname)) throw new Problem(403, "Integration blocked by administrator.");
+  const credential = await resolvePluginCredential(rec, { fetchImpl });
+  if (!credential) throw new Problem(401, "Save a restricted access token before testing.");
+  const action = entry.manifest.actions.find(a => a.id === entry.testActionId)!;
+  const started = Date.now();
+  try {
+    const result = await executePluginAction({ manifest: entry.manifest, action, args: {}, credential, signal, fetchImpl });
+    if (!Array.isArray(result.data)) throw new Problem(502, "Provider returned an unexpected response.");
+    return { ok: true, latencyMs: Date.now() - started, status: result.status };
+  } catch (err) {
+    if (err instanceof Problem && (err.status === 401 || err.status === 403)) throw new Problem(err.status, "Provider rejected this credential or its permissions.");
+    throw new Problem(502, "Connection test failed. Verify provider status and token scope.");
+  }
 }
