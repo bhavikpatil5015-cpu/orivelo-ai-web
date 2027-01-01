@@ -80,6 +80,7 @@ export async function executePluginAction(params: {
   fetchImpl?: typeof fetch;
 }): Promise<{ data: unknown; status: number; fencedText: string }> {
   const { manifest, action, args, credential } = params;
+  if (manifest.auth.type !== "none" && !credential?.trim()) throw new Problem(401, "Plugin credential is not connected.");
   const baseCheck = validateBrowserUrl(manifest.baseUrl);
   if (!baseCheck.ok) {
     throw new Problem(403, `Blocked plugin baseUrl: ${baseCheck.reason}`, {
@@ -94,6 +95,7 @@ export async function executePluginAction(params: {
     if (val === undefined || val === null) {
       throw new Problem(400, `Missing path parameter "${key}".`);
     }
+    if (String(val) === "." || String(val) === "..") throw new Problem(400, "Invalid path parameter.");
     usedKeys.add(key);
     return encodeURIComponent(String(val));
   });
@@ -186,7 +188,7 @@ export async function executePluginAction(params: {
     } finally {
       reader.releaseLock();
     }
-    const merged = new Uint8Array(total);
+    const merged = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
     let off = 0;
     for (const c of chunks) {
       merged.set(c, off);
@@ -302,3 +304,4 @@ export function buildPluginRegisteredTools(params: {
 
   return { tools, permissions };
 }
+
