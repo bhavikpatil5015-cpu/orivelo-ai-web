@@ -35,6 +35,30 @@ const EXPLICIT_OFFLINE_RE =
 const EXPLICIT_SEARCH_RE =
   /^(?:please\s+|can you\s+)?google\s+(?!(?:cloud|docs|drive|sheets|chrome|android|workspace|account|pixel|maps|gemini|ai\s+studio|fonts|analytics|ads\s+policy)\b)\S+|\b(?:search (?:the )?(?:web|online|google|for)|google\s+(?:search|for)|web search|(?:look up\s+(?:the\s+)?(?:latest|current|recent|today))|find sources(?!\s+of\b)|latest (?:news|updates|prices?|version|release|score|results?)|current (?:price|weather|news|ceo|president|prime\s+minister|version|score|status|exchange\s+rate)|(?:today'?s|today|live)\s+(?:news|weather|prices?|rates?|scores?|exchange\s+rate|cricket\s+score|ipl\s+score)|(?:weather|forecast|temperature)\b.{0,30}\b(?:today|now|tonight|tomorrow|this\s+week|in\s+[a-z]{3,})|(?:gold|silver|petrol|diesel|dollar|usd|inr|euro|bitcoin|btc|eth|ethereum|stock|share)\s+(?:rate|price)s?\s+(?:today|now|live)|(?:cricket|ipl|football|match)\s+(?:live\s+)?score|recent (?:news|updates|events|release|developments)|research\s+(?!workflow|plan|notes|paper|method|methodology|methods|proposal|topic|question|essay|summary|outline|design|skills?|guide|framework|template|strategy|ethics|bias|gap|objective|hypothesis|sample|study|problem|process)\b|with citations|search karo|google karo|aaj k[ia] (?:khabar|news|taza|taaza|rate|price|mausam)|mausam (?:kaisa|batao|today|abhi)|taaza khabar|taza khabar)\b|^(?:please\s+|can you\s+)?look up\b|वेब पर खोज|गूगल पर खोज|ऑनलाइन खोज|आज की खबर|ताज़ा खबर|आज का मौसम|ગૂગલ પર શોધો|ઓનલાઇન શોધો|સર્ચ કરો/iu;
 
+
+// Conservative automatic public-data lookup. Explicit offline intent wins;
+// private/workspace lookups remain with the existing memory and tool engines.
+const PUBLIC_DISCOVERY_RE =
+  /\b(?:find|recommend|suggest|show|list|compare|where (?:can|should|to)|best|top|cheapest|affordable|dhundo|dikhao|batao)\b/i;
+const PUBLIC_ENTITY_RE =
+  /\b(?:products?|shoes?|sneakers?|laptops?|phones?|monitors?|restaurants?|hotels?|flights?|trains?|jobs?|events?|movies?|tickets?|shops?|stores?|dealers?|clinics?|hospitals?|courses?|books?|scholarships?|services?|places?|destinations?|deals?)\b|जूते|होटल|दुकान|फ्लाइट|ટ્રેન|હોટેલ|દુકાન/iu;
+const LIVE_DATA_RE =
+  /\b(?:price|prices|pricing|cost|costs|availability|available|in stock|on sale|opening hours|schedule|showtimes|exchange rate|forecast|latest|current|today|tonight|tomorrow|near me|nearby|on road|on-road|discount|offers?|reviews?|ratings?)\b|(?:₹|rs\.?|inr|\$|usd|€|£)\s*[\d,]+|आज|अभी|कीमत|दाम|નજીક|આજે|ભાવ|kimat|kitne (?:ka|ki|ke)|aaj|abhi/iu;
+const BUDGET_RE = /\b(?:under|below|within|budget|less than|up to|tak)\s*(?:₹|rs\.?|inr|\$|usd|€|£)?\s*[\d,]+/iu;
+const PRIVATE_OR_CREATION_RE =
+  /\b(?:my (?:account|bank|balance|transactions?|medical|health|records?|files?|documents?|repository|repo|code|database|messages?|emails?|calendar|password|address)|our (?:repo|database|code|project)|private|secret|credential|password|api[ _-]?key|access token|bearer|cookie|saved memory|attached|attachment|source code|debug|function|algorithm|regex|write|draft|generate|implement|build|create|design|delete|send|publish|deploy|install|transfer|pay|purchase|book|reserve)\b|[@\x60\n]/iu;
+
+/** Recognize discovery and fresh public facts without a provider/model call. */
+export function needsPublicLookup(input: string): boolean {
+  const p = input.trim();
+  if (!p || p.length > 500 || EXPLICIT_OFFLINE_RE.test(p) || PRIVATE_OR_CREATION_RE.test(p)) return false;
+  if (PUBLIC_DISCOVERY_RE.test(p) && (PUBLIC_ENTITY_RE.test(p) || BUDGET_RE.test(p))) return true;
+  if (LIVE_DATA_RE.test(p) && PUBLIC_ENTITY_RE.test(p)) return true;
+  // Multilingual budget discovery and real-world availability phrasing.
+  return /\b(?:price|pricing|cost|rates?|availability|forecast|opening hours|showtimes|schedule|release date|exchange rate|latest version|current version)\b/iu.test(p)
+    && (PUBLIC_DISCOVERY_RE.test(p) || /\b(?:what|how much|when|where|today|current|latest|official|kitna|kitne|kya)\b/iu.test(p));
+}
+
 const BROWSER_RE =
   /\b(?:deep research|browse the web|open the website|take a screenshot)\b/i;
 
@@ -79,7 +103,7 @@ function extractCleanUrlsLocal(text: string): string[] {
   return out;
 }
 
-export function researchIntent(p: string) {
+export function researchIntent(p: string, options: { allowImplicit?: boolean } = {}) {
   if (EXPLICIT_OFFLINE_RE.test(p)) return;
   const urls = extractCleanUrlsLocal(p);
   const browser =
@@ -88,7 +112,7 @@ export function researchIntent(p: string) {
       /\b(browse|visit|screenshot|scroll|click|read|open|compare|summari[sz]e|analy[sz]e|extract|inspect|check)\b/i.test(
         p,
       ));
-  if (!browser && !EXPLICIT_SEARCH_RE.test(p)) return;
+  if (!browser && !EXPLICIT_SEARCH_RE.test(p) && (options.allowImplicit === false || !needsPublicLookup(p))) return;
   return { urls, browser: browser || urls.length > 0 };
 }
 
