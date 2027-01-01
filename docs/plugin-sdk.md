@@ -60,3 +60,21 @@ Validate any manifest with `POST /api/plugins` using `{ "action": "validate", "m
 ## Remote MCP Servers
 
 Connect remote Streamable HTTP MCP servers (`MCP-Protocol-Version: 2025-03-26`) via `/api/mcp`. Local MCP servers are never exposed automatically; use an explicitly configured, authenticated HTTPS remote bridge (`transport: "remote-bridge"`).
+
+
+## Marketplace recipes
+
+Settings → Integrations & Tools → Integration Marketplace loads the built-in
+manifest catalog and public plugin listings from the authenticated plugins API.
+GitHub, Supabase and Cloudflare recipes use restricted user-provided bearer
+tokens with read-only action definitions. Review the manifest, install the private
+copy (disabled by default), save a scoped token, and select Test connection.
+A saved credential alone is not proof of provider access. The test validates an
+actual provider response, returns only status and latency, and never returns the
+provider payload. Enable the integration separately and review each action's
+permissions. Published recipes are templates, not shared credentials; install a
+private copy to use them. Duplicate IDs return a conflict rather than replacing
+existing credentials. Existing custom manifests, OAuth PKCE connections and
+remote MCP servers remain supported. Never paste database service-role keys or
+broad administrative tokens into a recipe. No paid provider service is enabled
+by installing a recipe; provider usage is governed by the connected account.
