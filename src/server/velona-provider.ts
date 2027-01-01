@@ -54,6 +54,10 @@ function adapter(userId?: string, requestId?: string) {
           outputTokens: meta?.estimatedOutput ?? null,
           source: "estimated",
         });
+        if (ledgerRes.duplicate) {
+          // A replay must never dispatch a second charged request for an existing reservation.
+          return { ok: false, reason: "duplicate_reservation" };
+        }
         if (!ledgerRes.ok || !ledgerRes.id) {
           return { ok: false, reason: ledgerRes.reason ?? "budget_denied" };
         }
