@@ -545,4 +545,56 @@ grant execute on function public.admin_settle_budget_inr(uuid, text, numeric, in
 grant execute on function public.admin_recent_session(uuid, uuid, integer) to service_role;
 grant execute on function public.admin_update_budget_config_audited(uuid, text, text, text, text, text, jsonb) to service_role;
 
+-- Application session revocation without accessing or deleting Auth credentials.
+alter table public.admin_user_controls
+  add column if not exists sessions_revoked_at timestamptz;
+
+create or replace function public.admin_session_is_active(p_user_id uuid, p_session_id uuid)
+returns boolean
+language sql stable security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1 from auth.sessions s
+    left join public.admin_user_controls c on c.user_id = s.user_id
+    where s.id = p_session_id and s.user_id = p_user_id
+      and (s.not_after is null or s.not_after > now())
+      and (c.sessions_revoked_at is null or s.created_at > c.sessions_revoked_at)
+  );
+$$;
+
+create or replace function public.admin_revoke_app_sessions_audited(
+  p_actor_id uuid, p_actor_role text, p_user_ids uuid[], p_reason text, p_request_id text
+)
+returns integer
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v_count integer;
+  v_cutoff timestamptz := clock_timestamp();
+begin
+  if p_user_ids is null or cardinality(p_user_ids) > 1000 then
+    raise exception 'Invalid session revocation target list' using errcode = '22023';
+  end if;
+  insert into public.admin_user_controls (user_id, sessions_revoked_at, updated_at)
+  select distinct u, v_cutoff, v_cutoff from unnest(p_user_ids) as targets(u)
+  on conflict (user_id) do update
+    set sessions_revoked_at = greatest(public.admin_user_controls.sessions_revoked_at, excluded.sessions_revoked_at),
+        updated_at = excluded.updated_at;
+  get diagnostics v_count = row_count;
+  perform public.admin_append_audit_log(
+    p_actor_id, p_actor_role, 'security.app_sessions_revoked', 'app_sessions',
+    'batch', 'critical', p_reason,
+    jsonb_build_object('targetCount', v_count, 'targetIds', to_jsonb(p_user_ids)), p_request_id
+  );
+  return v_count;
+end;
+$$;
+
+revoke all on function public.admin_session_is_active(uuid, uuid) from public, anon, authenticated;
+revoke all on function public.admin_revoke_app_sessions_audited(uuid, text, uuid[], text, text) from public, anon, authenticated;
+grant execute on function public.admin_session_is_active(uuid, uuid) to service_role;
+grant execute on function public.admin_revoke_app_sessions_audited(uuid, text, uuid[], text, text) to service_role;
+
 commit;
