@@ -135,6 +135,9 @@ export async function inspectMfaStatus(
       client.auth.mfa.getAuthenticatorAssuranceLevel(),
       client.auth.mfa.listFactors(),
     ]);
+    if (requiredForRole && (aalRes.error || factorsRes.error || !aalRes.data || !Array.isArray(factorsRes.data?.totp))) {
+      throw new Problem(503, "MFA assurance verification unavailable.", { code: "mfa_unavailable" });
+    }
     if (!aalRes.error && aalRes.data) {
       const lvl = aalRes.data.currentLevel;
       currentLevel = lvl === "aal2" ? "aal2" : lvl === "aal1" ? "aal1" : null;
@@ -144,7 +147,9 @@ export async function inspectMfaStatus(
       hasVerifiedFactor = totp.some((f) => f.status === "verified");
     }
   } catch {
-    // Fail closed: unknown MFA metadata keeps currentLevel=null and forces verification/enrollment.
+    if (requiredForRole) {
+      throw new Problem(503, "MFA assurance verification unavailable.", { code: "mfa_unavailable" });
+    }
   }
 
   return {
@@ -198,7 +203,7 @@ export async function requireRecentAuth(
         const method = typeof e.method === "string" ? e.method.toLowerCase() : "";
         return (
           ts > 0 &&
-          nowSec - ts <= maxAge &&
+          ts <= nowSec && nowSec - ts <= maxAge &&
           (method === "totp" || method === "mfa/totp" || !ctx.mfa.requiredForRole)
         );
       });
