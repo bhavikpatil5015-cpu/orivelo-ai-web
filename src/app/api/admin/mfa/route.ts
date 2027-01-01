@@ -1,4 +1,4 @@
-import { ownedTotpFactors } from "@/server/admin/mfa-factors";
+import { canVerifyOwnedTotp, ownedTotpFactors } from "@/server/admin/mfa-factors";
 import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { requireAdmin } from "@/server/admin/rbac";
 import { captureSecurityEvent } from "@/server/admin/telemetry";
@@ -154,7 +154,8 @@ export const POST = route(async (req) => {
     if (ownErr || !Array.isArray(ownedFactors?.all)) {
       throw new Problem(503, "Unable to verify MFA factor ownership.");
     }
-    const ownsFactor = ownedTotpFactors(ownedFactors.all).some((f) => f.id === payload.factorId);
+    const owned = ownedTotpFactors(ownedFactors.all);
+    const ownsFactor = owned.some((f) => f.id === payload.factorId);
     if (!ownsFactor) {
       void captureSecurityEvent({
         eventType: "mfa_factor_ownership_mismatch",
@@ -166,6 +167,13 @@ export const POST = route(async (req) => {
         detail: "Blocked MFA verification referencing a factor not owned by caller.",
       });
       throw new Problem(403, "Invalid MFA factor for this account.");
+    }
+
+    // A stale pending setup must not become a substitute for an existing verified factor.
+    if (!canVerifyOwnedTotp(owned, payload.factorId, ctx.mfa.currentLevel)) {
+      throw new Problem(403, "Verify your existing authenticator before completing an additional enrollment.", {
+        code: "mfa_required",
+      });
     }
 
     const { data: challenge, error: chErr } = await ctx.client.auth.mfa.challenge({
