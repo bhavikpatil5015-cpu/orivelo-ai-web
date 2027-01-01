@@ -28,7 +28,14 @@ async function configuredAdapter(userId: string): Promise<EmbeddingAdapter | nul
       let status: "done" | "failed" = "failed";
       try {
         if (signal?.aborted) throw new Error("Cancelled");
-        const result = await binding.run(model,{text:[...texts]}) as {data?:unknown};
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Embedding deadline exceeded")),4500);});
+        let result: {data?:unknown};
+        try {
+          result = await Promise.race([binding.run(model,{text:[...texts]}),timeout]) as {data?:unknown};
+        } finally {
+          if(timer)clearTimeout(timer);
+        }
         if (!Array.isArray(result.data) || result.data.length!==texts.length || !result.data.every(v=>validVector(v,dimensions))) throw new Error("Invalid embedding response");
         status="done";
         return result.data as number[][];

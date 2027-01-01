@@ -1,14 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PGlite } from "@electric-sql/pglite";
+import { vector } from "@electric-sql/pglite-pgvector";
 import { readFileSync, readdirSync } from "node:fs";
 import { initialState, addPrompt } from "../src/lib/workspace.ts";
 test("PostgreSQL migration, grants, owner isolation, CAS, import, quotas", async () => {
-  const db = new PGlite();
+  const db = new PGlite({extensions:{vector}});
   try {
     const a = crypto.randomUUID(),
       b = crypto.randomUUID();
-    await db.exec(`create role anon;create role authenticated;create role service_role bypassrls; create schema auth; create schema storage;
+    await db.exec(`create role anon;create role authenticated;create role service_role bypassrls; create schema auth; create schema storage; create schema if not exists extensions; grant usage on schema extensions to service_role;
 create table auth.users(id uuid primary key);insert into auth.users values('${a}'),('${b}');
 create function auth.uid() returns uuid language sql as $$select current_setting('test.uid')::uuid$$;
 grant usage on schema auth to authenticated;

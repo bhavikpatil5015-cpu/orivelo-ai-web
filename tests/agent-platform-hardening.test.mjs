@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
+import { vector } from "@electric-sql/pglite-pgvector";
 import {
   beginOAuthPkceFlow,
   createInMemoryOAuthTestRepo,
@@ -570,11 +571,11 @@ test("XLSX sparse columns, boolean cells, UTF-8 BOM, and artifact integrity chec
 });
 
 test("forward-only OAuth hardening migration is idempotent, enforces column isolation, and runs atomic RPC in PostgreSQL", async () => {
-  const db = new PGlite();
+  const db = new PGlite({extensions:{vector}});
   try {
     const a = crypto.randomUUID();
     const b = crypto.randomUUID();
-    await db.exec(`create role anon;create role authenticated;create role service_role bypassrls; create schema auth; create schema storage;
+    await db.exec(`create role anon;create role authenticated;create role service_role bypassrls; create schema auth; create schema storage; create schema if not exists extensions; grant usage on schema extensions to service_role;
 create table auth.users(id uuid primary key);insert into auth.users values('${a}'),('${b}');
 create function auth.uid() returns uuid language sql as $$select current_setting('test.uid')::uuid$$;
 grant usage on schema auth to authenticated;
