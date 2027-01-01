@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { INTEGRATION_CATALOG } from "@/lib/integration-catalog";
 import { validatePluginManifest } from "@/lib/plugins";
 import { identity } from "@/server/auth";
 import { beginOAuthPkceFlow } from "@/server/oauth-store";
@@ -8,6 +9,7 @@ import {
   installPlugin,
   listUserPlugins,
   updatePlugin,
+  testCatalogPlugin,
 } from "@/server/plugin-store";
 import { enforceAccessPolicies } from "@/server/admin/platform";
 import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
@@ -21,6 +23,8 @@ const installSchema = z.object({
   credential: z.string().max(4096).optional(),
   enabled: z.boolean().optional(),
 });
+
+const testCatalogSchema = z.object({ action: z.literal("test_catalog"), id: z.string().min(1).max(64) });
 
 const validateSchema = z.object({
   action: z.literal("validate"),
@@ -58,6 +62,7 @@ export const GET = route(async (req) => {
   ]);
   return {
     plugins,
+    ...(includePublic ? { catalog: INTEGRATION_CATALOG } : {}),
     ...(includeAudit ? { audit: audit.filter((a) => a.source === "plugin") } : {}),
   };
 });
@@ -72,7 +77,8 @@ export const POST = route(async (req) => {
       retryAfterSeconds: rl.retryAfterSeconds,
     });
   }
-  const payload = await body(req, z.union([validateSchema, oauthUrlSchema, installSchema]), 64 * 1024);
+  const payload = await body(req, z.union([testCatalogSchema, validateSchema, oauthUrlSchema, installSchema]), 64 * 1024);
+  if (payload.action === "test_catalog") return testCatalogPlugin(id, payload.id, req.signal);
   if (payload.action === "validate") {
     return validatePluginManifest(payload.manifest);
   }
@@ -122,3 +128,4 @@ export const DELETE = route(async (req) => {
   if (!deleted) throw new Problem(404, "Plugin not found.");
   return { ok: true };
 });
+

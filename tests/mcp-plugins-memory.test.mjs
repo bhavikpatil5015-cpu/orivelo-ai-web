@@ -18,11 +18,13 @@ import {
 } from "../src/server/plugin-engine.ts";
 import {
   installPlugin,
+  testCatalogPlugin,
   listUserPlugins,
   registerUserPluginTools,
   resetPluginStoreForTests,
   updatePlugin,
 } from "../src/server/plugin-store.ts";
+import { INTEGRATION_CATALOG } from "../src/lib/integration-catalog.ts";
 import { validatePluginManifest } from "../src/lib/plugins.ts";
 import { UniversalToolEngine } from "../src/server/tool-engine.ts";
 import {
@@ -319,5 +321,39 @@ test("memory store blocks secrets, isolates users, deduplicates, and retrieves r
     assert.equal(hits[0].kind, "project");
   } finally {
     resetMemoryStoreForTests();
+  }
+});
+
+
+test("marketplace verifies provider responses, protects ownership and existing credentials", async () => {
+  setVaultKeyForTests("plugin-test-vault-secret-32-bytes!!");
+  resetPluginStoreForTests();
+  try {
+    const signal = new AbortController().signal;
+    for (const entry of INTEGRATION_CATALOG) {
+      const manifest = entry.manifest;
+      assert.equal(validatePluginManifest(manifest).ok, true);
+      await installPlugin("market-owner", manifest, { enabled: false });
+      await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal), /restricted access token/i);
+      await assert.rejects(testCatalogPlugin("other-user", entry.id, signal), /not found/i);
+      await updatePlugin("market-owner", { id: entry.id, credential: "fixture-token" });
+      await assert.rejects(installPlugin("market-owner", manifest, { credential: "different-fixture-token" }), /already installed/i);
+      const result = await testCatalogPlugin("market-owner", entry.id, signal, async (url, init) => {
+        assert.equal(new URL(String(url)).origin, manifest.baseUrl);
+        assert.equal(init.method, "GET");
+        assert.equal(new Headers(init.headers).get("authorization"), "Bearer fixture-token");
+        return Response.json(entry.id === "cloudflare-read" ? { success: true, result: [{fixture: true}] } : [{fixture: true}]);
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.status, 200);
+      assert.deepEqual(Object.keys(result).sort(), ["latencyMs", "ok", "status"]);
+      await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal, async () => new Response("", {status: 401})), /rejected/i);
+      await assert.rejects(testCatalogPlugin("market-owner", entry.id, signal, async () => Response.json({unexpected: true})), /Connection test failed/i);
+    }
+    const engine = new UniversalToolEngine();
+    assert.equal((await registerUserPluginTools("market-owner", engine)).toolCount, 0);
+  } finally {
+    resetPluginStoreForTests();
+    setVaultKeyForTests(null);
   }
 });
