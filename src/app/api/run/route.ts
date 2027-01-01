@@ -33,7 +33,7 @@ import { classifyAgentToolIntent, runAutonomousAgentLoop } from "@/server/agent-
 import { registerBuiltinTools } from "@/server/builtin-tools";
 import { documentText } from "@/server/files";
 import { registerUserMcpTools } from "@/server/mcp-store";
-import { searchUserMemories } from "@/server/memory-store";
+import { retrieveSemanticMemory, retrieveDocumentContext } from "@/server/semantic-rag";
 import { registerUserPluginTools } from "@/server/plugin-store";
 import { UniversalToolEngine } from "@/server/tool-engine";
 import { savePendingTask } from "@/server/tool-governance-store";
@@ -193,7 +193,7 @@ export const POST = route(async (req) => {
   const toolEngine = new UniversalToolEngine();
   const [relevantMemories, mcpReg, pluginReg, preloadedDocs] = await Promise.all([
     runPrefs.shareContext !== false
-      ? searchUserMemories(id, input.prompt, { maxItems: 6, maxChars: 1400 }).catch(() => [])
+      ? retrieveSemanticMemory(id, input.prompt, { maxItems: 6, maxChars: 1400, signal: req.signal }).catch(() => [])
       : Promise.resolve([]),
     registerUserMcpTools(id, toolEngine).catch(() => ({
       serverCount: 0,
@@ -206,14 +206,8 @@ export const POST = route(async (req) => {
       permissions: {},
     })),
     input.files.length > 0
-      ? Promise.all(
-          input.files.map(async (file) =>
-            (await documentText(client, id, file)).slice(
-              0,
-              Math.floor(10000 / input.files.length),
-            ),
-          ),
-        )
+      ? Promise.all(input.files.map(file=>documentText(client,id,file)))
+          .then(docs=>retrieveDocumentContext(id,input.prompt,docs,10000,req.signal))
       : Promise.resolve([] as string[]),
   ]);
   const memoryBlock = relevantMemories.length
