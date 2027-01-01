@@ -80,7 +80,6 @@ export async function executePluginAction(params: {
   fetchImpl?: typeof fetch;
 }): Promise<{ data: unknown; status: number; fencedText: string }> {
   const { manifest, action, args, credential } = params;
-  if (manifest.auth.type !== "none" && !credential?.trim()) throw new Problem(401, "Plugin credential is not connected.");
   const baseCheck = validateBrowserUrl(manifest.baseUrl);
   if (!baseCheck.ok) {
     throw new Problem(403, `Blocked plugin baseUrl: ${baseCheck.reason}`, {
@@ -119,6 +118,7 @@ export async function executePluginAction(params: {
     throw new Problem(403, `Blocked plugin request URL: ${targetCheck.reason}`);
   }
 
+  if (manifest.auth.type !== "none" && !credential?.trim()) throw new Problem(401, "Plugin credential is not connected.");
   const headers: Record<string, string> = {
     Accept: "application/json, text/plain;q=0.8",
     "User-Agent": "Orivelo-Plugin/1.0",
