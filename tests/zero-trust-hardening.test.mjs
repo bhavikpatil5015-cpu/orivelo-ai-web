@@ -528,3 +528,40 @@ test("VelonaAdapter settlement lifecycle: release on 401, confirm on usage, reta
   assert.equal(events.at(-1).ledgerId, "led-ok");
   assert.equal(events.at(-1).source, "provider");
 });
+
+
+test("required MFA fails closed when factor or assurance lookup fails", async () => {
+  const fakeClient = {
+    auth: { mfa: {
+      getAuthenticatorAssuranceLevel: async () => ({ data: { currentLevel: "aal2" }, error: null }),
+      listFactors: async () => ({ data: null, error: new Error("unavailable") }),
+    } },
+  };
+  await assert.rejects(
+    inspectMfaStatus(fakeClient, "super_admin", true, true),
+    (err) => err.status === 503 && err.code === "mfa_unavailable",
+  );
+});
+
+test("production policy checks deny when the privileged backend key is missing", async () => {
+  const { getPlatformSettings, checkIpRestriction, isUserSuspendedByAdmin, isIntegrationBlockedByAdmin, invalidatePlatformCaches } = await import("../src/server/admin/platform.ts");
+  const previous = { NODE_ENV: process.env.NODE_ENV, SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY };
+  process.env.NODE_ENV = "production";
+  delete process.env.SUPABASE_SECRET_KEY;
+  invalidatePlatformCaches();
+  try {
+    for (const check of [
+      () => getPlatformSettings(),
+      () => checkIpRestriction("203.0.113.10"),
+      () => isUserSuspendedByAdmin("00000000-0000-4000-8000-000000000001"),
+      () => isIntegrationBlockedByAdmin("mcp", "test"),
+    ]) {
+      await assert.rejects(check(), (err) => err.status === 503 && err.code === "security_policy_unavailable");
+    }
+  } finally {
+    if (previous.NODE_ENV === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous.NODE_ENV;
+    if (previous.SUPABASE_SECRET_KEY !== undefined) process.env.SUPABASE_SECRET_KEY = previous.SUPABASE_SECRET_KEY;
+    invalidatePlatformCaches();
+  }
+});
