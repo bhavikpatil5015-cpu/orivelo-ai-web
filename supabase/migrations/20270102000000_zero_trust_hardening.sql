@@ -1513,16 +1513,18 @@ alter table public.admin_user_controls
 
 create or replace function public.admin_session_is_active(p_user_id uuid, p_session_id uuid)
 returns boolean
-language sql stable security definer
+language plpgsql stable security definer
 set search_path = ''
 as $$
-  select exists (
+begin
+  return exists (
     select 1 from auth.sessions s
     left join public.admin_user_controls c on c.user_id = s.user_id
     where s.id = p_session_id and s.user_id = p_user_id
       and (s.not_after is null or s.not_after > now())
       and (c.sessions_revoked_at is null or s.created_at > c.sessions_revoked_at)
   );
+end;
 $$;
 
 create or replace function public.admin_revoke_app_sessions_audited(
