@@ -1,4 +1,3 @@
-import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { invalidatePlatformCaches } from "@/server/admin/platform";
 import { requireAdmin } from "@/server/admin/rbac";
 import { captureSecurityEvent } from "@/server/admin/telemetry";
@@ -71,30 +70,19 @@ export const PATCH = route(async (req) => {
   const db = database();
   const policyId = `${payload.targetType}:${payload.targetKey.toLowerCase()}`;
 
-  await writeMandatoryAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: payload.blocked ? "integration.blocked" : "integration.unblocked",
-    targetType: payload.targetType,
-    targetId: payload.targetKey,
-    severity: payload.blocked ? "critical" : "warn",
-    reason: payload.reason,
-    requestId: ctx.requestId,
+  const { data, error } = await db.rpc("admin_set_integration_policy_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
+    p_id: policyId,
+    p_target_type: payload.targetType,
+    p_target_key: payload.targetKey,
+    p_blocked: payload.blocked,
+    p_reason: payload.reason,
   });
-
-  const { error } = await db.from("admin_integration_policies").upsert(
-    {
-      id: policyId,
-      target_type: payload.targetType,
-      target_key: payload.targetKey,
-      blocked: payload.blocked,
-      reason: payload.reason,
-      blocked_by: ctx.userId,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: "id" },
-  );
-  if (error) throw new Problem(503, "Unable to update integration policy. Verify admin migration.");
+  if (error || !data) {
+    throw new Problem(503, "Unable to atomically update integration policy. Verify admin migration.");
+  }
 
   invalidatePlatformCaches();
   void captureSecurityEvent({

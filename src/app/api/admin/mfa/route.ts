@@ -112,6 +112,25 @@ export const POST = route(async (req) => {
       });
     }
 
+    // Verify the factor belongs to the authenticated admin before creating a challenge.
+    const { data: ownedFactors, error: ownErr } = await ctx.client.auth.mfa.listFactors();
+    if (ownErr || !Array.isArray(ownedFactors?.totp)) {
+      throw new Problem(503, "Unable to verify MFA factor ownership.");
+    }
+    const ownsFactor = ownedFactors.totp.some((f) => f.id === payload.factorId);
+    if (!ownsFactor) {
+      void captureSecurityEvent({
+        eventType: "mfa_factor_ownership_mismatch",
+        severity: "high",
+        sourceIp: ctx.ip,
+        userId: ctx.userId,
+        requestId: ctx.requestId,
+        path: "/api/admin/mfa",
+        detail: "Blocked MFA verification referencing a factor not owned by caller.",
+      });
+      throw new Problem(403, "Invalid MFA factor for this account.");
+    }
+
     const { data: challenge, error: chErr } = await ctx.client.auth.mfa.challenge({
       factorId: payload.factorId,
     });
@@ -142,6 +161,7 @@ export const POST = route(async (req) => {
       targetType: "mfa_factor",
       targetId: payload.factorId,
       severity: "info",
+      metadata: { phase: "completed" },
       requestId: ctx.requestId,
     });
     return { ok: true, level: "aal2" };
@@ -156,6 +176,9 @@ export const POST = route(async (req) => {
     if (listErr) throw new Problem(503, "Unable to verify enrolled MFA factors.");
     const verifiedTotp = (listed?.totp ?? []).filter((f) => f.status === "verified");
     const targetIsVerified = verifiedTotp.some((f) => f.id === payload.factorId);
+    if (!verifiedTotp.some((f) => f.id === payload.factorId) && !(listed?.totp ?? []).some((f) => f.id === payload.factorId)) {
+      throw new Problem(403, "Invalid MFA factor for this account.");
+    }
     if (ctx.mfa.requiredForRole && targetIsVerified && verifiedTotp.length <= 1) {
       throw new Problem(
         409,
@@ -163,10 +186,33 @@ export const POST = route(async (req) => {
         { code: "last_mfa_factor" },
       );
     }
+    // Operation-state tracking for external Auth mutation: record started -> completed/failed.
+    await writeMandatoryAuditLog({
+      actorId: ctx.userId,
+      actorRole: ctx.role,
+      action: "mfa.unenroll_requested",
+      targetType: "mfa_factor",
+      targetId: payload.factorId,
+      severity: "critical",
+      metadata: { phase: "started" },
+      requestId: ctx.requestId,
+    });
     const { error } = await ctx.client.auth.mfa.unenroll({
       factorId: payload.factorId,
     });
-    if (error) throw new Problem(400, "Unable to remove MFA factor.");
+    if (error) {
+      await writeMandatoryAuditLog({
+        actorId: ctx.userId,
+        actorRole: ctx.role,
+        action: "mfa.unenroll_failed",
+        targetType: "mfa_factor",
+        targetId: payload.factorId,
+        severity: "critical",
+        metadata: { phase: "failed" },
+        requestId: ctx.requestId,
+      }).catch(() => {});
+      throw new Problem(400, "Unable to remove MFA factor.");
+    }
     await writeMandatoryAuditLog({
       actorId: ctx.userId,
       actorRole: ctx.role,
@@ -174,6 +220,7 @@ export const POST = route(async (req) => {
       targetType: "mfa_factor",
       targetId: payload.factorId,
       severity: "critical",
+      metadata: { phase: "completed" },
       requestId: ctx.requestId,
     });
     return { ok: true };

@@ -1,4 +1,3 @@
-import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { requireAdmin } from "@/server/admin/rbac";
 import {
   analyzeIncidentRootCause,
@@ -105,41 +104,24 @@ export const PATCH = route(async (req) => {
   const ctx = await requireAdmin(req, "incidents:write");
   const payload = await body(req, patchIncidentSchema, 4096);
   const db = database();
-  const nowIso = new Date().toISOString();
 
   if (payload.action === "set_status") {
-    const update: Record<string, unknown> = {
-      status: payload.status,
-      updated_at: nowIso,
-    };
-    if (payload.resolutionNote !== undefined) {
-      update.resolution_note = payload.resolutionNote;
-    }
-    if (payload.status === "resolved") {
-      update.resolved_at = nowIso;
-      update.resolved_by = ctx.userId;
-    } else if (payload.status === "reopened" || payload.status === "open") {
-      update.resolved_at = null;
-      update.resolved_by = null;
-    }
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: `incident.${payload.status}`,
-      targetType: "incident",
-      targetId: payload.id,
-      severity: payload.status === "reopened" ? "warn" : "info",
-      reason: payload.resolutionNote ?? null,
-      requestId: ctx.requestId,
+    const { data, error } = await db.rpc("admin_update_incident_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_incident_id: payload.id,
+      p_action: "set_status",
+      p_patch: {
+        status: payload.status,
+        ...(payload.resolutionNote !== undefined ? { resolutionNote: payload.resolutionNote } : {}),
+      },
     });
-    const { data, error } = await db
-      .from("admin_incidents")
-      .update(update)
-      .eq("id", payload.id)
-      .select("*")
-      .maybeSingle();
-    if (error || !data) throw new Problem(404, "Incident not found or unable to update.");
-    return { ok: true, incident: data };
+    if (error || !data || typeof data !== "object") {
+      if (error?.code === "P0002") throw new Problem(404, "Incident not found.");
+      throw new Problem(503, "Unable to atomically update incident.");
+    }
+    return { ok: true, incident: (data as { incident?: unknown }).incident ?? null };
   }
 
   if (payload.action === "analyze") {
@@ -161,27 +143,22 @@ export const PATCH = route(async (req) => {
       errorMessage: r.error_message,
       component: r.component,
     });
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "incident.analyze",
-      targetType: "incident",
-      targetId: payload.id,
-      severity: "info",
-      requestId: ctx.requestId,
+    const { data, error } = await db.rpc("admin_update_incident_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_incident_id: payload.id,
+      p_action: "analyze",
+      p_patch: {
+        rootCauseAnalysis: rca.analysis,
+        suggestedFix: rca.suggestedFix,
+      },
     });
-    const { data: updated, error: updErr } = await db
-      .from("admin_incidents")
-      .update({
-        root_cause_analysis: rca.analysis,
-        suggested_fix: rca.suggestedFix,
-        updated_at: nowIso,
-      })
-      .eq("id", payload.id)
-      .select("*")
-      .maybeSingle();
-    if (updErr || !updated) throw new Problem(503, "Unable to save root cause analysis.");
-    return { ok: true, incident: updated };
+    if (error || !data || typeof data !== "object") {
+      if (error?.code === "P0002") throw new Problem(404, "Incident not found.");
+      throw new Problem(503, "Unable to atomically save root cause analysis.");
+    }
+    return { ok: true, incident: (data as { incident?: unknown }).incident ?? null };
   }
 
   throw new Problem(400, "Invalid incident action.");

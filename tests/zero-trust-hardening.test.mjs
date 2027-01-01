@@ -566,7 +566,6 @@ test("production policy checks deny when the privileged backend key is missing",
   }
 });
 
-
 test("application session revocation is atomic, denies old sessions and preserves other users", async () => {
   const db = await createHardenedDb();
   try {
@@ -592,4 +591,224 @@ test("application session revocation is atomic, denies old sessions and preserve
   } finally {
     await db.close();
   }
+});
+
+test("PostgreSQL hardening: session revocation rejects stale JWTs and atomic audited RPCs roll back cleanly", async () => {
+  const db = await createHardenedDb();
+  try {
+    // Seed sessions for USER_A and ADMIN_ID.
+    const userSess = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const userSess2 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    await db.query(
+      `insert into auth.sessions (id, user_id, created_at) values
+       ($1, $2, now() - interval '1 minute'),
+       ($3, $2, now() - interval '1 minute')`,
+      [userSess, USER_A, userSess2],
+    );
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Active before revocation.
+    assert.equal(
+      (await db.query(`select public.admin_is_session_active($1, $2, $3) as ok`, [USER_A, userSess, nowSec])).rows[0].ok,
+      true,
+    );
+
+    // Partial revocation (password reset keeps current session, deletes others).
+    const partial = (
+      await db.query(`select public.admin_revoke_user_sessions($1, $2) as n`, [USER_A, userSess])
+    ).rows[0].n;
+    assert.equal(partial, 1);
+    assert.equal(
+      (await db.query(`select public.admin_is_session_active($1, $2, $3) as ok`, [USER_A, userSess, nowSec])).rows[0].ok,
+      true,
+    );
+    assert.equal(
+      (await db.query(`select public.admin_is_session_active($1, $2, $3) as ok`, [USER_A, userSess2, nowSec])).rows[0].ok,
+      false,
+    );
+
+    // Atomic suspend revokes remaining sessions, stamps sessions_revoked_at, and appends audit row.
+    const suspendOut = (
+      await db.query(
+        `select public.admin_mutate_user_control_audited($1, 'super_admin', 'req-susp', $2, 'suspend', 'Abuse test', '{}'::jsonb) as r`,
+        [ADMIN_ID, USER_A],
+      )
+    ).rows[0].r;
+    assert.equal(suspendOut.ok, true);
+    assert.equal(suspendOut.sessionsRevoked, 1);
+    assert.equal(
+      (await db.query(`select public.admin_is_session_active($1, $2, $3) as ok`, [USER_A, userSess, nowSec])).rows[0].ok,
+      false,
+    );
+    // Even if a fresh auth.sessions row existed, a stale token issued before revocation is rejected.
+    const postRevSess = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    await db.query(`insert into auth.sessions (id, user_id, created_at) values ($1, $2, now())`, [postRevSess, USER_A]);
+    assert.equal(
+      (await db.query(`select public.admin_is_session_active($1, $2, $3) as ok`, [USER_A, postRevSess, nowSec - 60])).rows[0].ok,
+      false,
+    );
+
+    // Atomic role change + downgrade revokes sessions; emergency admin revoke preserves actor.
+    await db.query(
+      `select public.admin_set_role_audited($1, 'super_admin', 'req-grant', $2, 'admin', 'Temp admin')`,
+      [ADMIN_ID, USER_A],
+    );
+    await db.query(
+      `select public.admin_set_role_audited($1, 'super_admin', 'req-down', $2, 'support', 'Downgrade')`,
+      [ADMIN_ID, USER_A],
+    );
+    assert.equal(
+      (await db.query(`select public.admin_is_session_active($1, $2, $3) as ok`, [USER_A, postRevSess, nowSec + 5])).rows[0].ok,
+      false,
+    );
+
+    await db.query(`insert into auth.sessions (id, user_id, created_at) values ($1, $2, now())`, [postRevSess, USER_A]);
+    const emergency = (
+      await db.query(
+        `select public.admin_revoke_all_other_admins_audited($1, 'super_admin', 'req-em', 'Compromise drill') as r`,
+        [ADMIN_ID],
+      )
+    ).rows[0].r;
+    assert.equal(emergency.targeted, 1);
+    assert.equal(
+      (await db.query(`select public.admin_is_session_active($1, $2, $3) as ok`, [ADMIN_ID, SESSION_FRESH, nowSec])).rows[0].ok,
+      true,
+    );
+
+    // Failed delete of missing IP rule rolls back with NO misleading audit row.
+    const countBeforeFail = Number((await db.query(`select count(*) as c from public.admin_audit_logs`)).rows[0].c);
+    await assert.rejects(
+      db.query(
+        `select public.admin_delete_ip_rule_audited($1, 'super_admin', 'req-miss', '99999999-9999-4999-8999-000000000000')`,
+        [ADMIN_ID],
+      ),
+      /not found/i,
+    );
+    assert.equal(
+      Number((await db.query(`select count(*) as c from public.admin_audit_logs`)).rows[0].c),
+      countBeforeFail,
+    );
+
+    // Settings atomic update blocks disabling MFA and preserves audit chain integrity.
+    await assert.rejects(
+      db.query(
+        `select public.admin_update_settings_audited($1, 'super_admin', 'req-mfa-off', '{"mfaEnforced":false}'::jsonb)`,
+        [ADMIN_ID],
+      ),
+      /MFA/i,
+    );
+    assert.equal(
+      Number((await db.query(`select count(*) as c from public.admin_audit_logs`)).rows[0].c),
+      countBeforeFail,
+    );
+
+    // Atomic IP upsert, integration policy, global limits, deployment, incident.
+    const ipRes = (
+      await db.query(
+        `select public.admin_upsert_ip_rule_audited($1, 'super_admin', 'req-ip', '203.0.113.50', 'block', 'Abuse IP', null) as r`,
+        [ADMIN_ID],
+      )
+    ).rows[0].r;
+    assert.equal(ipRes.ok, true);
+    await db.query(
+      `select public.admin_set_integration_policy_audited($1, 'super_admin', 'req-int', 'mcp:evil', 'mcp', 'evil', true, 'Blocked')`,
+      [ADMIN_ID],
+    );
+    await db.query(
+      `select public.admin_update_global_limits_audited($1, 'super_admin', 'req-lim', 120, 2)`,
+      [ADMIN_ID],
+    );
+    await db.query(
+      `select public.admin_update_deployment_audited($1, 'super_admin', 'req-dep', 'set_feature_flag', '{"key":"safe_flag","enabled":true}'::jsonb)`,
+      [ADMIN_ID],
+    );
+    await db.query(`select public.admin_verify_audit_chain(500) as v`);
+    const verified = (await db.query(`select public.admin_verify_audit_chain(500) as v`)).rows[0].v;
+    assert.equal(verified.intact, true);
+
+    // All new RPCs strictly service_role only.
+    for (const sig of [
+      "public.admin_is_session_active(uuid,uuid,bigint)",
+      "public.admin_revoke_user_sessions(uuid,uuid)",
+      "public.admin_mutate_user_control_audited(uuid,text,text,uuid,text,text,jsonb)",
+      "public.admin_set_role_audited(uuid,text,text,uuid,text,text)",
+      "public.admin_revoke_sessions_audited(uuid,text,text,uuid,text)",
+      "public.admin_revoke_all_other_admins_audited(uuid,text,text,text,uuid[])",
+      "public.admin_update_settings_audited(uuid,text,text,jsonb)",
+      "public.admin_update_global_limits_audited(uuid,text,text,integer,integer)",
+      "public.admin_upsert_ip_rule_audited(uuid,text,text,text,text,text,timestamptz)",
+      "public.admin_delete_ip_rule_audited(uuid,text,text,uuid)",
+      "public.admin_set_integration_policy_audited(uuid,text,text,text,text,text,boolean,text)",
+      "public.admin_update_provider_audited(uuid,text,text,text,text,text,jsonb,jsonb)",
+      "public.admin_update_deployment_audited(uuid,text,text,text,jsonb)",
+      "public.admin_update_incident_audited(uuid,text,text,uuid,text,jsonb)",
+      "public.admin_prune_operational_logs_audited(uuid,text,text,integer,integer)",
+    ]) {
+      const g = (
+        await db.query(
+          `select
+            has_function_privilege('anon', $1, 'EXECUTE') as anon,
+            has_function_privilege('authenticated', $1, 'EXECUTE') as auth,
+            has_function_privilege('service_role', $1, 'EXECUTE') as sr`,
+          [sig],
+        )
+      ).rows[0];
+      assert.deepEqual(g, { anon: false, auth: false, sr: true }, `Bad grants on ${sig}`);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("vault requires dedicated ORIVELO_VAULT_KEY in production while decrypting legacy shared-key envelopes", async () => {
+  const { encryptSecret, decryptSecret, isDedicatedVaultKeyConfigured, setVaultKeyForTests } = await import("../src/server/vault.ts");
+  const prev = {
+    NODE_ENV: process.env.NODE_ENV,
+    ORIVELO_VAULT_KEY: process.env.ORIVELO_VAULT_KEY,
+    ORIVELO_VAULT_ALLOW_SHARED_KEY: process.env.ORIVELO_VAULT_ALLOW_SHARED_KEY,
+    SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+  };
+  setVaultKeyForTests(null);
+  try {
+    // Legacy encryption created under SUPABASE_SECRET_KEY before configuring ORIVELO_VAULT_KEY.
+    process.env.NODE_ENV = "test";
+    delete process.env.ORIVELO_VAULT_KEY;
+    process.env.SUPABASE_SECRET_KEY = "legacy_shared_secret_key_for_testing_12345";
+    const legacyEnvelope = await encryptSecret("tok_legacy_123", {
+      userId: USER_A,
+      purpose: "mcp_auth",
+      recordId: "srv1",
+    });
+
+    // In production without ORIVELO_VAULT_KEY, new encryption MUST fail closed.
+    process.env.NODE_ENV = "production";
+    assert.equal(isDedicatedVaultKeyConfigured(), false);
+    await assert.rejects(
+      encryptSecret("tok_new", { userId: USER_A, purpose: "mcp_auth", recordId: "srv1" }),
+      (err) => err.status === 503 && err.code === "vault_unconfigured",
+    );
+
+    // Once dedicated ORIVELO_VAULT_KEY is set, new encryption works AND legacy envelope still decrypts.
+    process.env.ORIVELO_VAULT_KEY = "dedicated_production_vault_key_material_98765";
+    assert.equal(isDedicatedVaultKeyConfigured(), true);
+    const decryptedLegacy = await decryptSecret(legacyEnvelope, {
+      userId: USER_A,
+      purpose: "mcp_auth",
+      recordId: "srv1",
+    });
+    assert.equal(decryptedLegacy, "tok_legacy_123");
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    setVaultKeyForTests(null);
+  }
+});
+
+test("no invalid auth.admin.signOut(userId) calls exist in src/", () => {
+  const usersRoute = fs.readFileSync("src/app/api/admin/users/route.ts", "utf8");
+  const secRoute = fs.readFileSync("src/app/api/admin/security/route.ts", "utf8");
+  assert.doesNotMatch(usersRoute, /auth\.admin\.signOut\s*\(/);
+  assert.doesNotMatch(secRoute, /auth\.admin\.signOut\s*\(/);
 });

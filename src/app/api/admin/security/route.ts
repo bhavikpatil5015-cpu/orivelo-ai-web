@@ -1,4 +1,3 @@
-import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { invalidatePlatformCaches } from "@/server/admin/platform";
 import { requireAdmin } from "@/server/admin/rbac";
 import { database } from "@/server/database";
@@ -114,22 +113,27 @@ export const POST = route(async (req) => {
       requireRecentAuth: true,
       maxAuthAgeSeconds: 900,
     });
-    const { data: roleRows, error: roleErr } = await db
-      .from("admin_roles")
-      .select("user_id,role");
-    if (roleErr) throw new Problem(503, "Unable to list privileged accounts.");
-    const envIds = (process.env.ORIVELO_ADMIN_IDS ?? process.env.FORGE_ADMIN_IDS ?? "").split(",").map((id) => id.trim());
-    const targets = [...new Set([
-      ...(Array.isArray(roleRows) ? roleRows : []).map((r) => String((r as { user_id?: unknown }).user_id ?? "")),
-      ...envIds,
-    ])].filter((uid) => uid && uid !== ctx.userId);
-    const revoked = await db.rpc("admin_revoke_app_sessions_audited", {
-      p_actor_id: ctx.userId, p_actor_role: ctx.role, p_user_ids: targets,
-      p_reason: raw.reason, p_request_id: ctx.requestId,
+    const envIds = (process.env.ORIVELO_ADMIN_IDS ?? process.env.FORGE_ADMIN_IDS ?? "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) && id !== ctx.userId);
+    const { data, error } = await db.rpc("admin_revoke_all_other_admins_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_reason: raw.reason,
+      p_extra_user_ids: envIds,
     });
-    if (revoked.error || revoked.data !== targets.length) throw new Problem(503, "Unable to confirm application session revocation.");
-    return { ok: true, revoked: revoked.data, targeted: targets.length };
-
+    if (error || !data || typeof data !== "object") {
+      throw new Problem(503, "Unable to atomically revoke administrator sessions.");
+    }
+    const res = data as { revoked?: unknown; targeted?: unknown; sessionsRevoked?: unknown };
+    return {
+      ok: true,
+      revoked: Number(res.revoked ?? 0),
+      targeted: Number(res.targeted ?? 0),
+      sessionsRevoked: Number(res.sessionsRevoked ?? 0),
+    };
   }
 
   const payload = raw as z.infer<typeof addRuleSchema>;
@@ -144,37 +148,22 @@ export const POST = route(async (req) => {
     ? new Date(Date.now() + payload.expiresHours * 3600 * 1000).toISOString()
     : null;
 
-  await writeMandatoryAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: `security.ip_${payload.action}`,
-    targetType: "ip_restriction",
-    targetId: payload.ipPattern,
-    severity: "critical",
-    reason: payload.reason,
-    metadata: { expiresAt },
-    requestId: ctx.requestId,
+  const { data, error } = await db.rpc("admin_upsert_ip_rule_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
+    p_ip_pattern: payload.ipPattern,
+    p_action: payload.action,
+    p_reason: payload.reason,
+    p_expires_at: expiresAt,
   });
-
-  const { data, error } = await db
-    .from("admin_ip_restrictions")
-    .upsert(
-      {
-        ip_pattern: payload.ipPattern,
-        action: payload.action,
-        reason: payload.reason,
-        expires_at: expiresAt,
-        created_by: ctx.userId,
-      },
-      { onConflict: "ip_pattern" },
-    )
-    .select("*")
-    .maybeSingle();
-  if (error || !data) throw new Problem(503, "Unable to save access restriction rule.");
+  if (error || !data || typeof data !== "object") {
+    throw new Problem(503, "Unable to atomically save access restriction rule.");
+  }
 
   invalidatePlatformCaches();
 
-  return { ok: true, rule: data };
+  return { ok: true, rule: (data as { rule?: unknown }).rule ?? null };
 });
 
 export const DELETE = route(async (req) => {
@@ -182,18 +171,18 @@ export const DELETE = route(async (req) => {
   const payload = await body(req, deleteRuleSchema, 1024);
   const db = database();
 
-  await writeMandatoryAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: "security.ip_rule_removed",
-    targetType: "ip_restriction",
-    targetId: payload.id,
-    severity: "warn",
-    requestId: ctx.requestId,
+  const { data, error } = await db.rpc("admin_delete_ip_rule_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
+    p_rule_id: payload.id,
   });
-
-  const { error } = await db.from("admin_ip_restrictions").delete().eq("id", payload.id);
-  if (error) throw new Problem(503, "Unable to delete access restriction rule.");
+  if (error || !data) {
+    if (error?.code === "P0002") {
+      throw new Problem(404, "Access restriction rule not found.");
+    }
+    throw new Problem(503, "Unable to atomically delete access restriction rule.");
+  }
   invalidatePlatformCaches();
 
   return { ok: true };

@@ -1,5 +1,4 @@
 import { BUILD_META } from "@/lib/build-meta.generated";
-import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { getPlatformSettings, invalidatePlatformCaches } from "@/server/admin/platform";
 import { requireAdmin } from "@/server/admin/rbac";
 import { database } from "@/server/database";
@@ -99,87 +98,21 @@ export const PATCH = route(async (req) => {
   });
   const payload = await body(req, deploymentPatchSchema, 4096);
   const db = database();
-  const nowIso = new Date().toISOString();
 
-  if (payload.action === "set_maintenance") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: payload.enabled ? "platform.maintenance_enabled" : "platform.maintenance_disabled",
-      targetType: "platform_settings",
-      targetId: "singleton",
-      severity: "critical",
-      reason: payload.message ?? null,
-      requestId: ctx.requestId,
-    });
-    const update: Record<string, unknown> = {
-      maintenance_mode: payload.enabled,
-      updated_by: ctx.userId,
-      updated_at: nowIso,
-    };
-    if (payload.message) update.maintenance_message = payload.message;
-    const { error } = await db
-      .from("admin_platform_settings")
-      .update(update)
-      .eq("singleton", true);
-    if (error) throw new Problem(503, "Unable to update maintenance mode.");
+  const { data, error } = await db.rpc("admin_update_deployment_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
+    p_action: payload.action,
+    p_patch: payload,
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Problem(503, "Unable to atomically apply deployment operation.");
+  }
+
+  if (payload.action === "set_maintenance" || payload.action === "set_feature_flag") {
     invalidatePlatformCaches();
-    return { ok: true, maintenanceMode: payload.enabled };
   }
 
-  if (payload.action === "set_feature_flag") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "platform.feature_flag_updated",
-      targetType: "feature_flag",
-      targetId: payload.key,
-      severity: "warn",
-      metadata: { enabled: payload.enabled },
-      requestId: ctx.requestId,
-    });
-    const current = await getPlatformSettings(true);
-    const nextFlags = { ...current.featureFlags, [payload.key]: payload.enabled };
-    const { error } = await db
-      .from("admin_platform_settings")
-      .update({
-        feature_flags_json: nextFlags,
-        updated_by: ctx.userId,
-        updated_at: nowIso,
-      })
-      .eq("singleton", true);
-    if (error) throw new Problem(503, "Unable to update feature flag.");
-    invalidatePlatformCaches();
-    return { ok: true, featureFlags: nextFlags };
-  }
-
-  if (payload.action === "record_deployment") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: `deployment.${payload.status}`,
-      targetType: "deployment",
-      targetId: `${payload.version}@${payload.commitSha.slice(0, 7)}`,
-      severity: payload.status === "rollback" ? "critical" : "warn",
-      reason: payload.notes ?? null,
-      requestId: ctx.requestId,
-    });
-    const { data, error } = await db
-      .from("admin_deployments")
-      .insert({
-        version: payload.version,
-        commit_sha: payload.commitSha,
-        branch: payload.branch,
-        environment: payload.environment,
-        status: payload.status,
-        notes: payload.notes ?? null,
-        deployed_by: ctx.userId,
-      })
-      .select("*")
-      .maybeSingle();
-    if (error || !data) throw new Problem(503, "Unable to record deployment entry.");
-    return { ok: true, deployment: data };
-  }
-
-  throw new Problem(400, "Invalid deployment action.");
+  return data;
 });

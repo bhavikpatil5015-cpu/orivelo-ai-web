@@ -57,6 +57,80 @@ export function profileFromUser(user: {
   return { name, email, avatarUrl };
 }
 
+const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+function isProductionRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === "production" ||
+    Boolean(process.env.APP_ORIGIN?.startsWith("https://"))
+  );
+}
+
+/**
+ * Verifies the presented Supabase session has NOT been revoked server-side
+ * (checks both `auth.sessions` existence and `admin_user_controls.sessions_revoked_at`
+ * against JWT `iat` so stale unexpired access tokens are immediately rejected).
+ */
+async function assertSessionActive(
+  client: Awaited<ReturnType<typeof authClient>>,
+  userId: string,
+): Promise<string | null> {
+  const hasBackend = Boolean(process.env.SUPABASE_SECRET_KEY?.trim());
+  if (!hasBackend) {
+    if (isProductionRuntime()) {
+      throw new Problem(503, "Session verification backend unavailable.", {
+        code: "session_verification_unavailable",
+      });
+    }
+    return null;
+  }
+
+  let claims: Record<string, unknown> | undefined;
+  try {
+    const claimsRes = await client.auth.getClaims();
+    if (claimsRes.error || !claimsRes.data?.claims) {
+      throw new Problem(401, "Session verification failed. Please sign in again.", {
+        code: "session_revoked",
+      });
+    }
+    claims = claimsRes.data.claims as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof Problem) throw err;
+    throw new Problem(503, "Session verification temporarily unavailable.", {
+      code: "session_verification_unavailable",
+    });
+  }
+
+  const sid = typeof claims.session_id === "string" ? claims.session_id : "";
+  const iat =
+    typeof claims.iat === "number" && Number.isFinite(claims.iat)
+      ? Math.floor(claims.iat)
+      : null;
+  if (!UUID_RE.test(sid)) {
+    throw new Problem(401, "Invalid session. Please sign in again.", {
+      code: "session_revoked",
+    });
+  }
+
+  const { database } = await import("./database");
+  const { data, error } = await database().rpc("admin_is_session_active", {
+    p_user_id: userId,
+    p_session_id: sid,
+    p_iat: iat,
+  });
+  if (error) {
+    throw new Problem(503, "Session revocation check unavailable. Please retry.", {
+      code: "session_verification_unavailable",
+    });
+  }
+  if (data !== true) {
+    throw new Problem(401, "Your session has been revoked. Please sign in again.", {
+      code: "session_revoked",
+    });
+  }
+  return sid;
+}
+
 export async function identity(req?: Request) {
   const client = await authClient();
   const {
@@ -86,18 +160,6 @@ export async function identity(req?: Request) {
       412,
       "The signed-in account changed. Reload to continue.",
     );
-  // Verify the signed session identifier against the authoritative database.
-  // A refreshed JWT cannot revive an application-revoked session.
-  const claims = await client.auth.getClaims();
-  const sid = claims.data?.claims?.session_id;
-  if (claims.error || typeof sid !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)) {
-    throw new Problem(401, "Sign in again to continue.", { code: "invalid_session" });
-  }
-  const { database } = await import("./database");
-  const active = await database().rpc("admin_session_is_active", {
-    p_user_id: user.id, p_session_id: sid,
-  });
-  if (active.error) throw new Problem(503, "Session verification unavailable.", { code: "session_verification_unavailable" });
-  if (active.data !== true) throw new Problem(401, "Your session has expired or been revoked. Sign in again.", { code: "session_revoked" });
-  return { client, user, id: user.id, profile: profileFromUser(user) };
+  const sessionId = await assertSessionActive(client, user.id);
+  return { client, user, id: user.id, sessionId, profile: profileFromUser(user) };
 }

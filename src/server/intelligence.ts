@@ -163,6 +163,8 @@ export async function complete(
     imageDataUrl?: string;
     allowContinuation?: boolean;
     actionTurn?: boolean;
+    requestId?: string;
+    operationKey?: string;
     onUsage?: (usage: {
       input: number | null;
       output: number | null;
@@ -182,7 +184,7 @@ export async function complete(
         signal,
         delta,
         { ...options, structured },
-        { userId },
+        { userId, requestId: options?.requestId, operationKey: options?.operationKey },
       );
       return { ...paid, partial: false, providerUsed: "velona", modelUsed: requestedModel! };
     } catch (err) {

@@ -254,7 +254,26 @@ export const POST = route(async (req) => {
       throw failed;
     if ((await auth.updateUser({ password: form.password })).error)
       throw failed;
-    // Revoke all other active sessions after password reset to contain compromised sessions.
+    // Revoke all other active sessions both in Supabase Auth and authoritatively in auth.sessions.
+    const claimsRes = await auth.getClaims().catch(() => null);
+    const sid =
+      typeof claimsRes?.data?.claims?.session_id === "string"
+        ? claimsRes.data.claims.session_id
+        : null;
+    if (process.env.SUPABASE_SECRET_KEY?.trim()) {
+      const { database } = await import("@/server/database");
+      const { error: revErr } = await database().rpc("admin_revoke_user_sessions", {
+        p_user_id: data.user.id,
+        p_keep_session_id: sid && /^[a-f0-9-]{36}$/i.test(sid) ? sid : null,
+      });
+      if (revErr) {
+        throw new Problem(
+          503,
+          "Password updated, but session revocation failed. Sign in again immediately.",
+          { code: "session_revocation_failed" },
+        );
+      }
+    }
     await auth.signOut({ scope: "others" }).catch(() => {});
     void captureSecurityEvent({
       eventType: "auth_password_reset",

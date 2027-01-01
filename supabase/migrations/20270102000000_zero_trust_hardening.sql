@@ -527,6 +527,938 @@ begin
 end;
 $$;
 
+-- 6. Authoritative server-side session revocation (stops stale access tokens & invalid UUID signOut calls)
+alter table public.admin_user_controls
+  add column if not exists sessions_revoked_at timestamptz;
+
+create or replace function public.admin_is_session_active(
+  p_user_id uuid,
+  p_session_id uuid,
+  p_iat bigint default null
+)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_revoked_at timestamptz;
+begin
+  if p_user_id is null or p_session_id is null then
+    return false;
+  end if;
+
+  if not exists (
+    select 1
+    from auth.sessions s
+    where s.id = p_session_id
+      and s.user_id = p_user_id
+      and (s.not_after is null or s.not_after > now())
+  ) then
+    return false;
+  end if;
+
+  select c.sessions_revoked_at
+    into v_revoked_at
+  from public.admin_user_controls c
+  where c.user_id = p_user_id;
+
+  if v_revoked_at is not null then
+    if p_iat is null or to_timestamp(p_iat) < v_revoked_at then
+      return false;
+    end if;
+    if exists (
+      select 1 from auth.sessions s
+      where s.id = p_session_id and s.user_id = p_user_id and s.created_at <= v_revoked_at
+    ) then
+      return false;
+    end if;
+  end if;
+
+  return true;
+end;
+$$;
+
+create or replace function public.admin_revoke_user_sessions(
+  p_user_id uuid,
+  p_keep_session_id uuid default null
+)
+returns integer
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_deleted integer := 0;
+begin
+  if p_user_id is null then
+    raise exception 'user_id is required' using errcode = '22004';
+  end if;
+
+  if p_keep_session_id is null then
+    delete from auth.sessions where user_id = p_user_id;
+    get diagnostics v_deleted = row_count;
+
+    insert into public.admin_user_controls (user_id, sessions_revoked_at, updated_at)
+    values (p_user_id, now(), now())
+    on conflict (user_id) do update
+      set sessions_revoked_at = now(),
+          updated_at = now();
+  else
+    delete from auth.sessions
+    where user_id = p_user_id
+      and id <> p_keep_session_id;
+    get diagnostics v_deleted = row_count;
+  end if;
+
+  return v_deleted;
+end;
+$$;
+
+-- 7. Single-transaction atomic audited RPCs for every security-sensitive admin DB mutation
+
+create or replace function public.admin_mutate_user_control_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_target_user_id uuid,
+  p_action text,
+  p_reason text default null,
+  p_patch jsonb default '{}'::jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_now timestamptz := now();
+  v_revoked_count integer := 0;
+  v_audit jsonb;
+  v_audit_action text;
+  v_severity text;
+begin
+  if p_action = 'suspend' then
+    insert into public.admin_user_controls (
+      user_id, suspended, suspended_reason, suspended_at, suspended_by,
+      sessions_revoked_at, updated_at
+    )
+    values (
+      p_target_user_id, true, p_reason, v_now, p_actor_id,
+      v_now, v_now
+    )
+    on conflict (user_id) do update
+      set suspended = true,
+          suspended_reason = p_reason,
+          suspended_at = v_now,
+          suspended_by = p_actor_id,
+          sessions_revoked_at = v_now,
+          updated_at = v_now;
+
+    v_revoked_count := public.admin_revoke_user_sessions(p_target_user_id, null);
+    v_audit_action := 'user.suspend';
+    v_severity := 'critical';
+
+  elsif p_action = 'restore' then
+    insert into public.admin_user_controls (
+      user_id, suspended, suspended_reason, suspended_at, suspended_by, updated_at
+    )
+    values (p_target_user_id, false, null, null, null, v_now)
+    on conflict (user_id) do update
+      set suspended = false,
+          suspended_reason = null,
+          suspended_at = null,
+          suspended_by = null,
+          updated_at = v_now;
+
+    v_audit_action := 'user.restore';
+    v_severity := 'warn';
+
+  elsif p_action = 'update_limits' then
+    insert into public.admin_user_controls (
+      user_id, daily_limit_override, concurrent_limit_override,
+      monthly_budget_inr_override, notes, updated_at
+    )
+    values (
+      p_target_user_id,
+      case when p_patch ? 'dailyLimitOverride' and p_patch->>'dailyLimitOverride' is not null then (p_patch->>'dailyLimitOverride')::integer else null end,
+      case when p_patch ? 'concurrentLimitOverride' and p_patch->>'concurrentLimitOverride' is not null then (p_patch->>'concurrentLimitOverride')::integer else null end,
+      case when p_patch ? 'monthlyBudgetInrOverride' and p_patch->>'monthlyBudgetInrOverride' is not null then (p_patch->>'monthlyBudgetInrOverride')::numeric(12, 2) else null end,
+      case when p_patch ? 'notes' then p_patch->>'notes' else null end,
+      v_now
+    )
+    on conflict (user_id) do update
+      set daily_limit_override = case when p_patch ? 'dailyLimitOverride' and p_patch->>'dailyLimitOverride' is not null then (p_patch->>'dailyLimitOverride')::integer else null end,
+          concurrent_limit_override = case when p_patch ? 'concurrentLimitOverride' and p_patch->>'concurrentLimitOverride' is not null then (p_patch->>'concurrentLimitOverride')::integer else null end,
+          monthly_budget_inr_override = case when p_patch ? 'monthlyBudgetInrOverride' and p_patch->>'monthlyBudgetInrOverride' is not null then (p_patch->>'monthlyBudgetInrOverride')::numeric(12, 2) else null end,
+          notes = case when p_patch ? 'notes' then p_patch->>'notes' else public.admin_user_controls.notes end,
+          updated_at = v_now;
+
+    v_audit_action := 'user.limits_updated';
+    v_severity := 'warn';
+  else
+    raise exception 'Unsupported user control action: %', p_action using errcode = '22023';
+  end if;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    v_audit_action,
+    'user',
+    p_target_user_id::text,
+    v_severity,
+    p_reason,
+    coalesce(p_patch, '{}'::jsonb) || jsonb_build_object('sessionsRevoked', v_revoked_count),
+    p_request_id
+  );
+
+  return jsonb_build_object('ok', true, 'sessionsRevoked', v_revoked_count, 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_set_role_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_target_user_id uuid,
+  p_new_role text,
+  p_reason text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev_role text;
+  v_prev_rank integer := 0;
+  v_new_rank integer := 0;
+  v_revoked_count integer := 0;
+  v_audit jsonb;
+begin
+  select role into v_prev_role from public.admin_roles where user_id = p_target_user_id;
+  v_prev_rank := case v_prev_role
+    when 'super_admin' then 4
+    when 'admin' then 3
+    when 'developer' then 2
+    when 'support' then 1
+    else 0
+  end;
+  v_new_rank := case p_new_role
+    when 'super_admin' then 4
+    when 'admin' then 3
+    when 'developer' then 2
+    when 'support' then 1
+    when 'none' then 0
+    else -1
+  end;
+  if v_new_rank < 0 then
+    raise exception 'Invalid role: %', p_new_role using errcode = '22023';
+  end if;
+
+  if p_new_role = 'none' then
+    delete from public.admin_roles where user_id = p_target_user_id;
+  else
+    insert into public.admin_roles (user_id, role, granted_by, mfa_required, notes, updated_at)
+    values (
+      p_target_user_id,
+      p_new_role,
+      p_actor_id,
+      p_new_role in ('super_admin', 'admin'),
+      p_reason,
+      now()
+    )
+    on conflict (user_id) do update
+      set role = excluded.role,
+          granted_by = excluded.granted_by,
+          mfa_required = excluded.mfa_required,
+          notes = excluded.notes,
+          updated_at = now();
+  end if;
+
+  -- Immediately revoke active sessions & stale access tokens on role downgrade or removal.
+  if p_new_role = 'none' or v_new_rank < v_prev_rank then
+    v_revoked_count := public.admin_revoke_user_sessions(p_target_user_id, null);
+  end if;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'rbac.role_changed',
+    'user',
+    p_target_user_id::text,
+    'critical',
+    p_reason,
+    jsonb_build_object(
+      'previousRole', coalesce(v_prev_role, 'none'),
+      'newRole', p_new_role,
+      'sessionsRevoked', v_revoked_count
+    ),
+    p_request_id
+  );
+
+  return jsonb_build_object(
+    'ok', true,
+    'previousRole', coalesce(v_prev_role, 'none'),
+    'newRole', p_new_role,
+    'sessionsRevoked', v_revoked_count,
+    'audit', v_audit
+  );
+end;
+$$;
+
+create or replace function public.admin_revoke_sessions_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_target_user_id uuid,
+  p_reason text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_revoked_count integer;
+  v_audit jsonb;
+begin
+  v_revoked_count := public.admin_revoke_user_sessions(p_target_user_id, null);
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'user.sessions_revoked',
+    'user',
+    p_target_user_id::text,
+    'critical',
+    p_reason,
+    jsonb_build_object('sessionsRevoked', v_revoked_count),
+    p_request_id
+  );
+  return jsonb_build_object('ok', true, 'sessionsRevoked', v_revoked_count, 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_revoke_all_other_admins_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_reason text,
+  p_extra_user_ids uuid[] default array[]::uuid[]
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_uid uuid;
+  v_targeted integer := 0;
+  v_sessions integer := 0;
+  v_audit jsonb;
+begin
+  for v_uid in
+    select distinct uid from (
+      select user_id as uid from public.admin_roles
+      union all
+      select unnest(coalesce(p_extra_user_ids, array[]::uuid[])) as uid
+    ) all_admins
+    where uid is not null and uid <> p_actor_id
+  loop
+    v_targeted := v_targeted + 1;
+    v_sessions := v_sessions + public.admin_revoke_user_sessions(v_uid, null);
+  end loop;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'security.emergency_admin_session_revoke',
+    'admin_sessions',
+    'all_other_admins',
+    'critical',
+    p_reason,
+    jsonb_build_object('targetedAdmins', v_targeted, 'sessionsRevoked', v_sessions),
+    p_request_id
+  );
+
+  return jsonb_build_object(
+    'ok', true,
+    'targeted', v_targeted,
+    'revoked', v_targeted,
+    'sessionsRevoked', v_sessions,
+    'audit', v_audit
+  );
+end;
+$$;
+
+create or replace function public.admin_update_settings_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_patch jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_audit jsonb;
+begin
+  if (p_patch ? 'mfaEnforced') and (p_patch->>'mfaEnforced')::boolean is distinct from true then
+    raise exception 'Mandatory MFA enforcement cannot be disabled' using errcode = '23514';
+  end if;
+
+  update public.admin_platform_settings
+  set admin_subdomain = case when p_patch ? 'adminSubdomain' then nullif(p_patch->>'adminSubdomain', '') else admin_subdomain end,
+      mfa_enforced = true,
+      audit_retention_days = case when p_patch ? 'auditRetentionDays' then (p_patch->>'auditRetentionDays')::integer else audit_retention_days end,
+      incident_retention_days = case when p_patch ? 'incidentRetentionDays' then (p_patch->>'incidentRetentionDays')::integer else incident_retention_days end,
+      updated_by = p_actor_id,
+      updated_at = now()
+  where singleton = true;
+
+  if not found then
+    raise exception 'admin_platform_settings singleton row is missing' using errcode = 'P0002';
+  end if;
+
+  if (p_patch ? 'globalDailyLimit') and (p_patch ? 'globalConcurrentLimit') then
+    update public.usage_limits
+    set daily = (p_patch->>'globalDailyLimit')::integer,
+        concurrent = (p_patch->>'globalConcurrentLimit')::integer
+    where singleton = true;
+    if not found then
+      raise exception 'usage_limits singleton row is missing' using errcode = 'P0002';
+    end if;
+  end if;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'settings.updated',
+    'platform_settings',
+    'singleton',
+    'critical',
+    null,
+    coalesce(p_patch, '{}'::jsonb) || jsonb_build_object('mfaEnforced', true),
+    p_request_id
+  );
+
+  return jsonb_build_object('ok', true, 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_update_global_limits_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_daily integer,
+  p_concurrent integer
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_audit jsonb;
+begin
+  update public.usage_limits
+  set daily = p_daily,
+      concurrent = p_concurrent
+  where singleton = true;
+  if not found then
+    raise exception 'usage_limits singleton row is missing' using errcode = 'P0002';
+  end if;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'limits.update',
+    'usage_limits',
+    'singleton',
+    'warn',
+    null,
+    jsonb_build_object('daily', p_daily, 'concurrent', p_concurrent),
+    p_request_id
+  );
+
+  return jsonb_build_object('ok', true, 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_upsert_ip_rule_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_ip_pattern text,
+  p_action text,
+  p_reason text,
+  p_expires_at timestamptz default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_row public.admin_ip_restrictions%rowtype;
+  v_audit jsonb;
+begin
+  insert into public.admin_ip_restrictions (ip_pattern, action, reason, expires_at, created_by)
+  values (p_ip_pattern, p_action, p_reason, p_expires_at, p_actor_id)
+  on conflict (ip_pattern) do update
+    set action = excluded.action,
+        reason = excluded.reason,
+        expires_at = excluded.expires_at,
+        created_by = excluded.created_by
+  returning * into v_row;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'security.ip_' || p_action,
+    'ip_restriction',
+    p_ip_pattern,
+    'critical',
+    p_reason,
+    jsonb_build_object('expiresAt', p_expires_at),
+    p_request_id
+  );
+
+  return jsonb_build_object('ok', true, 'rule', to_jsonb(v_row), 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_delete_ip_rule_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_rule_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_pattern text;
+  v_audit jsonb;
+begin
+  delete from public.admin_ip_restrictions
+  where id = p_rule_id
+  returning ip_pattern into v_pattern;
+
+  if v_pattern is null then
+    raise exception 'IP restriction rule not found' using errcode = 'P0002';
+  end if;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'security.ip_rule_removed',
+    'ip_restriction',
+    p_rule_id::text,
+    'warn',
+    null,
+    jsonb_build_object('ipPattern', v_pattern),
+    p_request_id
+  );
+
+  return jsonb_build_object('ok', true, 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_set_integration_policy_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_id text,
+  p_target_type text,
+  p_target_key text,
+  p_blocked boolean,
+  p_reason text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_audit jsonb;
+begin
+  insert into public.admin_integration_policies (id, target_type, target_key, blocked, reason, blocked_by, updated_at)
+  values (p_id, p_target_type, p_target_key, p_blocked, p_reason, p_actor_id, now())
+  on conflict (id) do update
+    set blocked = excluded.blocked,
+        reason = excluded.reason,
+        blocked_by = excluded.blocked_by,
+        updated_at = now();
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    case when p_blocked then 'integration.blocked' else 'integration.unblocked' end,
+    p_target_type,
+    p_target_key,
+    case when p_blocked then 'critical' else 'warn' end,
+    p_reason,
+    '{}'::jsonb,
+    p_request_id
+  );
+
+  return jsonb_build_object('ok', true, 'id', p_id, 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_update_provider_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_action text,
+  p_target_id text,
+  p_severity text,
+  p_metadata jsonb,
+  p_row jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_audit jsonb;
+begin
+  if p_action = 'provider.upsert' then
+    insert into public.admin_provider_registry (
+      id, label, provider_type, base_url, enabled, is_free, paid_enabled,
+      default_model, routing_policy, fallback_order, credential_env_key,
+      health_status, encrypted_secret, masked_secret, updated_at
+    )
+    values (
+      p_row->>'id',
+      p_row->>'label',
+      p_row->>'provider_type',
+      nullif(p_row->>'base_url', ''),
+      coalesce((p_row->>'enabled')::boolean, false),
+      coalesce((p_row->>'is_free')::boolean, false),
+      false,
+      nullif(p_row->>'default_model', ''),
+      coalesce(p_row->>'routing_policy', 'free_only'),
+      coalesce((p_row->>'fallback_order')::integer, 100),
+      nullif(p_row->>'credential_env_key', ''),
+      coalesce(p_row->>'health_status', 'unknown'),
+      case when p_row ? 'encrypted_secret' then nullif(p_row->>'encrypted_secret', '') else null end,
+      case when p_row ? 'masked_secret' then nullif(p_row->>'masked_secret', '') else null end,
+      now()
+    )
+    on conflict (id) do update
+      set label = excluded.label,
+          provider_type = excluded.provider_type,
+          base_url = excluded.base_url,
+          enabled = excluded.enabled,
+          is_free = excluded.is_free,
+          paid_enabled = false,
+          default_model = excluded.default_model,
+          routing_policy = excluded.routing_policy,
+          fallback_order = excluded.fallback_order,
+          credential_env_key = excluded.credential_env_key,
+          health_status = excluded.health_status,
+          encrypted_secret = case when p_row ? 'encrypted_secret' then nullif(p_row->>'encrypted_secret', '') else public.admin_provider_registry.encrypted_secret end,
+          masked_secret = case when p_row ? 'masked_secret' then nullif(p_row->>'masked_secret', '') else public.admin_provider_registry.masked_secret end,
+          updated_at = now();
+
+  elsif p_action in ('provider.enable', 'provider.disable') then
+    update public.admin_provider_registry
+    set enabled = (p_row->>'enabled')::boolean,
+        updated_at = now()
+    where id = p_target_id;
+    if not found then
+      raise exception 'Provider not found' using errcode = 'P0002';
+    end if;
+
+  elsif p_action in ('model.enable', 'model.disable') then
+    update public.admin_models
+    set enabled = (p_row->>'enabled')::boolean,
+        status = p_row->>'status',
+        updated_at = now()
+    where id = p_target_id;
+    if not found then
+      raise exception 'Model not found' using errcode = 'P0002';
+    end if;
+
+  elsif p_action = 'model.upsert' then
+    insert into public.admin_models (id, provider_id, label, is_free, context_limit, enabled, status, updated_at)
+    values (
+      p_row->>'id',
+      p_row->>'provider_id',
+      p_row->>'label',
+      coalesce((p_row->>'is_free')::boolean, false),
+      coalesce((p_row->>'context_limit')::integer, 0),
+      coalesce((p_row->>'enabled')::boolean, true),
+      coalesce(p_row->>'status', 'available'),
+      now()
+    )
+    on conflict (id) do update
+      set provider_id = excluded.provider_id,
+          label = excluded.label,
+          is_free = excluded.is_free,
+          context_limit = excluded.context_limit,
+          enabled = excluded.enabled,
+          status = excluded.status,
+          updated_at = now();
+
+  elsif p_action = 'routing.update' then
+    update public.admin_platform_settings
+    set auto_routing_enabled = (p_row->>'auto_routing_enabled')::boolean,
+        default_model_id = nullif(p_row->>'default_model_id', ''),
+        fallback_policy = p_row->>'fallback_policy',
+        updated_by = p_actor_id,
+        updated_at = now()
+    where singleton = true;
+    if not found then
+      raise exception 'Platform settings row missing' using errcode = 'P0002';
+    end if;
+  else
+    raise exception 'Unsupported provider action: %', p_action using errcode = '22023';
+  end if;
+
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    p_action,
+    case
+      when p_action like 'model.%' then 'model'
+      when p_action = 'routing.update' then 'platform_settings'
+      else 'provider'
+    end,
+    p_target_id,
+    p_severity,
+    null,
+    coalesce(p_metadata, '{}'::jsonb),
+    p_request_id
+  );
+
+  return jsonb_build_object('ok', true, 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_update_deployment_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_action text,
+  p_patch jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_flags jsonb;
+  v_dep public.admin_deployments%rowtype;
+  v_audit jsonb;
+  v_result jsonb := jsonb_build_object('ok', true);
+begin
+  if p_action = 'set_maintenance' then
+    update public.admin_platform_settings
+    set maintenance_mode = (p_patch->>'enabled')::boolean,
+        maintenance_message = case when p_patch ? 'message' and nullif(p_patch->>'message', '') is not null then p_patch->>'message' else maintenance_message end,
+        updated_by = p_actor_id,
+        updated_at = now()
+    where singleton = true;
+    if not found then
+      raise exception 'Platform settings missing' using errcode = 'P0002';
+    end if;
+    v_audit := public.admin_append_audit_log(
+      p_actor_id,
+      p_actor_role,
+      case when (p_patch->>'enabled')::boolean then 'platform.maintenance_enabled' else 'platform.maintenance_disabled' end,
+      'platform_settings',
+      'singleton',
+      'critical',
+      nullif(p_patch->>'message', ''),
+      '{}'::jsonb,
+      p_request_id
+    );
+    v_result := jsonb_build_object('ok', true, 'maintenanceMode', (p_patch->>'enabled')::boolean, 'audit', v_audit);
+
+  elsif p_action = 'set_feature_flag' then
+    select coalesce(feature_flags_json, '{}'::jsonb) into strict v_flags
+    from public.admin_platform_settings where singleton = true for update;
+
+    v_flags := jsonb_set(v_flags, array[p_patch->>'key'], to_jsonb((p_patch->>'enabled')::boolean), true);
+    update public.admin_platform_settings
+    set feature_flags_json = v_flags,
+        updated_by = p_actor_id,
+        updated_at = now()
+    where singleton = true;
+
+    v_audit := public.admin_append_audit_log(
+      p_actor_id,
+      p_actor_role,
+      'platform.feature_flag_updated',
+      'feature_flag',
+      p_patch->>'key',
+      'warn',
+      null,
+      jsonb_build_object('enabled', (p_patch->>'enabled')::boolean),
+      p_request_id
+    );
+    v_result := jsonb_build_object('ok', true, 'featureFlags', v_flags, 'audit', v_audit);
+
+  elsif p_action = 'record_deployment' then
+    insert into public.admin_deployments (version, commit_sha, branch, environment, status, notes, deployed_by)
+    values (
+      p_patch->>'version',
+      p_patch->>'commitSha',
+      coalesce(nullif(p_patch->>'branch', ''), 'main'),
+      coalesce(nullif(p_patch->>'environment', ''), 'production'),
+      p_patch->>'status',
+      nullif(p_patch->>'notes', ''),
+      p_actor_id
+    )
+    returning * into v_dep;
+
+    v_audit := public.admin_append_audit_log(
+      p_actor_id,
+      p_actor_role,
+      'deployment.' || (p_patch->>'status'),
+      'deployment',
+      (p_patch->>'version') || '@' || left(p_patch->>'commitSha', 7),
+      case when p_patch->>'status' = 'rollback' then 'critical' else 'warn' end,
+      nullif(p_patch->>'notes', ''),
+      '{}'::jsonb,
+      p_request_id
+    );
+    v_result := jsonb_build_object('ok', true, 'deployment', to_jsonb(v_dep), 'audit', v_audit);
+  else
+    raise exception 'Unsupported deployment action: %', p_action using errcode = '22023';
+  end if;
+
+  return v_result;
+end;
+$$;
+
+create or replace function public.admin_update_incident_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_incident_id uuid,
+  p_action text,
+  p_patch jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_row public.admin_incidents%rowtype;
+  v_audit jsonb;
+begin
+  if p_action = 'set_status' then
+    update public.admin_incidents
+    set status = p_patch->>'status',
+        resolution_note = case when p_patch ? 'resolutionNote' then p_patch->>'resolutionNote' else resolution_note end,
+        resolved_at = case
+          when p_patch->>'status' = 'resolved' then now()
+          when p_patch->>'status' in ('reopened', 'open') then null
+          else resolved_at
+        end,
+        resolved_by = case
+          when p_patch->>'status' = 'resolved' then p_actor_id
+          when p_patch->>'status' in ('reopened', 'open') then null
+          else resolved_by
+        end,
+        updated_at = now()
+    where id = p_incident_id
+    returning * into v_row;
+
+    if not found then
+      raise exception 'Incident not found' using errcode = 'P0002';
+    end if;
+
+    v_audit := public.admin_append_audit_log(
+      p_actor_id,
+      p_actor_role,
+      'incident.' || (p_patch->>'status'),
+      'incident',
+      p_incident_id::text,
+      case when p_patch->>'status' = 'reopened' then 'warn' else 'info' end,
+      nullif(p_patch->>'resolutionNote', ''),
+      '{}'::jsonb,
+      p_request_id
+    );
+
+  elsif p_action = 'analyze' then
+    update public.admin_incidents
+    set root_cause_analysis = p_patch->>'rootCauseAnalysis',
+        suggested_fix = p_patch->>'suggestedFix',
+        updated_at = now()
+    where id = p_incident_id
+    returning * into v_row;
+
+    if not found then
+      raise exception 'Incident not found' using errcode = 'P0002';
+    end if;
+
+    v_audit := public.admin_append_audit_log(
+      p_actor_id,
+      p_actor_role,
+      'incident.analyze',
+      'incident',
+      p_incident_id::text,
+      'info',
+      null,
+      '{}'::jsonb,
+      p_request_id
+    );
+  else
+    raise exception 'Unsupported incident action: %', p_action using errcode = '22023';
+  end if;
+
+  return jsonb_build_object('ok', true, 'incident', to_jsonb(v_row), 'audit', v_audit);
+end;
+$$;
+
+create or replace function public.admin_prune_operational_logs_audited(
+  p_actor_id uuid,
+  p_actor_role text,
+  p_request_id text,
+  p_incident_days integer default 90,
+  p_security_days integer default 90
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_result jsonb;
+  v_audit jsonb;
+begin
+  v_result := public.admin_prune_operational_logs(p_incident_days, p_security_days);
+  v_audit := public.admin_append_audit_log(
+    p_actor_id,
+    p_actor_role,
+    'settings.logs_pruned',
+    'operational_logs',
+    'retention',
+    'warn',
+    null,
+    v_result || jsonb_build_object(
+      'incidentRetentionDays', p_incident_days,
+      'securityRetentionDays', p_security_days
+    ),
+    p_request_id
+  );
+  return jsonb_build_object('ok', true, 'result', v_result, 'audit', v_audit);
+end;
+$$;
+
 -- 5. Defense-in-depth function privilege lockdown
 revoke all on function public.admin_audit_logs_immutable() from public, anon, authenticated;
 revoke all on function public.admin_enforce_privileged_mfa() from public, anon, authenticated;
@@ -537,6 +1469,21 @@ revoke all on function public.admin_reserve_budget_inr(text, uuid, text, text, t
 revoke all on function public.admin_settle_budget_inr(uuid, text, numeric, integer, integer, text) from public, anon, authenticated;
 revoke all on function public.admin_recent_session(uuid, uuid, integer) from public, anon, authenticated;
 revoke all on function public.admin_update_budget_config_audited(uuid, text, text, text, text, text, jsonb) from public, anon, authenticated;
+revoke all on function public.admin_is_session_active(uuid, uuid, bigint) from public, anon, authenticated;
+revoke all on function public.admin_revoke_user_sessions(uuid, uuid) from public, anon, authenticated;
+revoke all on function public.admin_mutate_user_control_audited(uuid, text, text, uuid, text, text, jsonb) from public, anon, authenticated;
+revoke all on function public.admin_set_role_audited(uuid, text, text, uuid, text, text) from public, anon, authenticated;
+revoke all on function public.admin_revoke_sessions_audited(uuid, text, text, uuid, text) from public, anon, authenticated;
+revoke all on function public.admin_revoke_all_other_admins_audited(uuid, text, text, text, uuid[]) from public, anon, authenticated;
+revoke all on function public.admin_update_settings_audited(uuid, text, text, jsonb) from public, anon, authenticated;
+revoke all on function public.admin_update_global_limits_audited(uuid, text, text, integer, integer) from public, anon, authenticated;
+revoke all on function public.admin_upsert_ip_rule_audited(uuid, text, text, text, text, text, timestamptz) from public, anon, authenticated;
+revoke all on function public.admin_delete_ip_rule_audited(uuid, text, text, uuid) from public, anon, authenticated;
+revoke all on function public.admin_set_integration_policy_audited(uuid, text, text, text, text, text, boolean, text) from public, anon, authenticated;
+revoke all on function public.admin_update_provider_audited(uuid, text, text, text, text, text, jsonb, jsonb) from public, anon, authenticated;
+revoke all on function public.admin_update_deployment_audited(uuid, text, text, text, jsonb) from public, anon, authenticated;
+revoke all on function public.admin_update_incident_audited(uuid, text, text, uuid, text, jsonb) from public, anon, authenticated;
+revoke all on function public.admin_prune_operational_logs_audited(uuid, text, text, integer, integer) from public, anon, authenticated;
 
 grant execute on function public.admin_append_audit_log(uuid, text, text, text, text, text, text, jsonb, text) to service_role;
 grant execute on function public.admin_verify_audit_chain(integer) to service_role;
@@ -544,6 +1491,21 @@ grant execute on function public.admin_reserve_budget_inr(text, uuid, text, text
 grant execute on function public.admin_settle_budget_inr(uuid, text, numeric, integer, integer, text) to service_role;
 grant execute on function public.admin_recent_session(uuid, uuid, integer) to service_role;
 grant execute on function public.admin_update_budget_config_audited(uuid, text, text, text, text, text, jsonb) to service_role;
+grant execute on function public.admin_is_session_active(uuid, uuid, bigint) to service_role;
+grant execute on function public.admin_revoke_user_sessions(uuid, uuid) to service_role;
+grant execute on function public.admin_mutate_user_control_audited(uuid, text, text, uuid, text, text, jsonb) to service_role;
+grant execute on function public.admin_set_role_audited(uuid, text, text, uuid, text, text) to service_role;
+grant execute on function public.admin_revoke_sessions_audited(uuid, text, text, uuid, text) to service_role;
+grant execute on function public.admin_revoke_all_other_admins_audited(uuid, text, text, text, uuid[]) to service_role;
+grant execute on function public.admin_update_settings_audited(uuid, text, text, jsonb) to service_role;
+grant execute on function public.admin_update_global_limits_audited(uuid, text, text, integer, integer) to service_role;
+grant execute on function public.admin_upsert_ip_rule_audited(uuid, text, text, text, text, text, timestamptz) to service_role;
+grant execute on function public.admin_delete_ip_rule_audited(uuid, text, text, uuid) to service_role;
+grant execute on function public.admin_set_integration_policy_audited(uuid, text, text, text, text, text, boolean, text) to service_role;
+grant execute on function public.admin_update_provider_audited(uuid, text, text, text, text, text, jsonb, jsonb) to service_role;
+grant execute on function public.admin_update_deployment_audited(uuid, text, text, text, jsonb) to service_role;
+grant execute on function public.admin_update_incident_audited(uuid, text, text, uuid, text, jsonb) to service_role;
+grant execute on function public.admin_prune_operational_logs_audited(uuid, text, text, integer, integer) to service_role;
 
 -- Application session revocation without accessing or deleting Auth credentials.
 alter table public.admin_user_controls

@@ -363,7 +363,7 @@ export const POST = route(async (req) => {
               maxRounds: 2,
               signal,
               onEvent: (ev) => send({ event: "agent_lifecycle", ...ev }),
-              planner: async ({ goal, availableTools, workingMemory, previousResults, replanReason }) => {
+              planner: async ({ goal, round, availableTools, workingMemory, previousResults, replanReason }) => {
                 // Prioritize user-connected MCP/plugin tools before built-ins so
                 // the 16-tool cap never starves external integrations.
                 const matched = toolIntent.candidateCapabilities.length
@@ -414,7 +414,14 @@ export const POST = route(async (req) => {
                   false,
                   id,
                   paidModel?.id ?? DEFAULT_WORKERS_AI_MODEL,
-                  { tools: toolDefs, toolChoice: "auto", actionTurn: true, allowContinuation: false },
+                  {
+                    tools: toolDefs,
+                    toolChoice: "auto",
+                    actionTurn: true,
+                    allowContinuation: false,
+                    requestId: key,
+                    operationKey: `${key}:planner:${round}`,
+                  },
                 );
                 const calls = (planResp.toolCalls ?? []).slice(0, 4).map((tc, idx) => {
                   let parsedArgs: Record<string, unknown> = {};
@@ -563,6 +570,8 @@ export const POST = route(async (req) => {
                             model.id,
                             {
                               taskCategory: routeDecision.classification.category,
+                              requestId: key,
+                              operationKey: `${key}:stage:${step}`,
                               onUsage: (u) => {
                                 partialUsage = u;
                               },
@@ -585,6 +594,8 @@ export const POST = route(async (req) => {
                       paidModel?.id ?? DEFAULT_WORKERS_AI_MODEL,
                       {
                         taskCategory: routeDecision.classification.category,
+                        requestId: key,
+                        operationKey: `${key}:stage:${step}`,
                         onUsage: (u) => {
                           partialUsage = u;
                         },

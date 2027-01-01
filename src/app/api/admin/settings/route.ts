@@ -1,9 +1,9 @@
-import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { getPlatformSettings, invalidatePlatformCaches } from "@/server/admin/platform";
 import { getConfiguredAdminHost, requireAdmin } from "@/server/admin/rbac";
 import { database } from "@/server/database";
 import { isMissingRelationError } from "@/server/persistence";
 import { body, Problem, route } from "@/server/security";
+import { isDedicatedVaultKeyConfigured } from "@/server/vault";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -46,9 +46,7 @@ export const GET = route(async (req) => {
       adminIdsConfigured: Boolean(
         process.env.ORIVELO_ADMIN_IDS?.trim() || process.env.FORGE_ADMIN_IDS?.trim(),
       ),
-      vaultKeyConfigured: Boolean(
-        process.env.ORIVELO_VAULT_KEY?.trim() || process.env.SUPABASE_SECRET_KEY?.trim(),
-      ),
+      vaultKeyConfigured: isDedicatedVaultKeyConfigured(),
       supabaseSecretConfigured: Boolean(process.env.SUPABASE_SECRET_KEY?.trim()),
       tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
       browserFreeEnabled: process.env.ORIVELO_BROWSER_FREE === "1",
@@ -68,48 +66,14 @@ export const PUT = route(async (req) => {
     );
   }
   const db = database();
-  const nowIso = new Date().toISOString();
-
-  const update: Record<string, unknown> = {
-    updated_by: ctx.userId,
-    updated_at: nowIso,
-    mfa_enforced: true,
-  };
-  if (payload.adminSubdomain !== undefined) {
-    update.admin_subdomain = payload.adminSubdomain || null;
-  }
-  if (payload.auditRetentionDays !== undefined) {
-    update.audit_retention_days = payload.auditRetentionDays;
-  }
-  if (payload.incidentRetentionDays !== undefined) {
-    update.incident_retention_days = payload.incidentRetentionDays;
-  }
-
-  await writeMandatoryAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: "settings.updated",
-    targetType: "platform_settings",
-    targetId: "singleton",
-    severity: "critical",
-    metadata: { ...payload, mfaEnforced: true },
-    requestId: ctx.requestId,
+  const { data, error } = await db.rpc("admin_update_settings_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
+    p_patch: { ...payload, mfaEnforced: true },
   });
-
-  const { error } = await db
-    .from("admin_platform_settings")
-    .update(update)
-    .eq("singleton", true);
-  if (error) throw new Problem(503, "Unable to save platform settings.");
-
-  if (payload.globalDailyLimit !== undefined && payload.globalConcurrentLimit !== undefined) {
-    await db
-      .from("usage_limits")
-      .update({
-        daily: payload.globalDailyLimit,
-        concurrent: payload.globalConcurrentLimit,
-      })
-      .eq("singleton", true);
+  if (error || !data) {
+    throw new Problem(503, "Unable to atomically save platform settings.");
   }
 
   invalidatePlatformCaches();
@@ -122,24 +86,16 @@ export const POST = route(async (req) => {
   await body(req, pruneSchema, 1024);
   const db = database();
   const settings = await getPlatformSettings(true);
-  await writeMandatoryAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: "settings.logs_pruned",
-    targetType: "operational_logs",
-    targetId: "retention",
-    severity: "warn",
-    metadata: {
-      incidentRetentionDays: settings.incidentRetentionDays,
-      securityRetentionDays: settings.auditRetentionDays,
-    },
-    requestId: ctx.requestId,
-  });
-  const { data, error } = await db.rpc("admin_prune_operational_logs", {
+  const { data, error } = await db.rpc("admin_prune_operational_logs_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
     p_incident_days: settings.incidentRetentionDays,
     p_security_days: settings.auditRetentionDays,
   });
-  if (error) throw new Problem(503, "Unable to prune operational logs.");
+  if (error || !data || typeof data !== "object") {
+    throw new Problem(503, "Unable to atomically prune operational logs.");
+  }
 
-  return { ok: true, result: data };
+  return { ok: true, result: (data as { result?: unknown }).result ?? null };
 });

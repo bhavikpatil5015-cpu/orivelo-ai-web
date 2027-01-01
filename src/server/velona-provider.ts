@@ -33,7 +33,7 @@ async function assertAdminPaidAuthorization(): Promise<void> {
   }
 }
 
-function adapter(userId?: string, requestId?: string) {
+function adapter(userId?: string, requestId?: string, operationKey?: string) {
   const config = velonaConfig();
   if (!config) throw new ProviderUnavailable("Velona paid inference disabled or not fully configured.");
   return new VelonaAdapter(
@@ -41,8 +41,11 @@ function adapter(userId?: string, requestId?: string) {
     async (paise, cap, meta) => {
       try {
         // 1. Authoritative global/user INR budget & kill-switch reservation (advisory-locked).
+        // Stable operation-level idempotency key prevents duplicate charged dispatches on retry.
         const amountInr = Math.max(0.01, Math.round(paise) / 100);
-        const idempotencyKey = `velona:${requestId || crypto.randomUUID()}:${crypto.randomUUID().slice(0, 8)}`;
+        const idempotencyKey = operationKey
+          ? `velona:${operationKey}`.slice(0, 160)
+          : `velona:${requestId || crypto.randomUUID()}:${crypto.randomUUID().slice(0, 8)}`.slice(0, 160);
         const ledgerRes = await reserveBudgetInr({
           idempotencyKey,
           userId: userId ?? null,
@@ -166,7 +169,7 @@ export async function completeVelona(
   signal: AbortSignal,
   delta: Parameters<VelonaAdapter["complete"]>[3],
   options?: Parameters<VelonaAdapter["complete"]>[4],
-  context?: { userId?: string; requestId?: string },
+  context?: { userId?: string; requestId?: string; operationKey?: string },
 ) {
   await assertAdminPaidAuthorization();
   let models: PaidModel[];
@@ -177,7 +180,7 @@ export async function completeVelona(
   }
   const model = models.find((m) => m.id === modelId);
   if (!model) throw new ProviderUnavailable("Velona model unavailable.");
-  return adapter(context?.userId, context?.requestId).complete(
+  return adapter(context?.userId, context?.requestId, context?.operationKey).complete(
     model,
     messages,
     signal,

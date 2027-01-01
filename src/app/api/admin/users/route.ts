@@ -259,7 +259,6 @@ export const PATCH = route(async (req) => {
     maxAuthAgeSeconds: 900,
   });
   const db = database();
-  const nowIso = new Date().toISOString();
 
   // Enforce strict role hierarchy & Super Admin protection against horizontal/vertical tampering.
   const targetResolved = await resolveAdminRole(payload.userId);
@@ -291,107 +290,112 @@ export const PATCH = route(async (req) => {
     if (payload.userId === ctx.userId) {
       throw new Problem(400, "You cannot suspend your own administrator account.");
     }
-    // Fail-closed mandatory audit before mutating account state.
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "user.suspend",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "critical",
-      reason: payload.reason,
-      requestId: ctx.requestId,
+    // Single-transaction atomic suspension + auth.sessions revocation + sessions_revoked_at + audit.
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_mutate_user_control_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_target_user_id: payload.userId,
+      p_action: "suspend",
+      p_reason: payload.reason,
+      p_patch: {},
     });
-    const { error } = await db.from("admin_user_controls").upsert(
-      {
-        user_id: payload.userId,
-        suspended: true,
-        suspended_reason: payload.reason,
-        suspended_at: nowIso,
-        suspended_by: ctx.userId,
-        updated_at: nowIso,
-      },
-      { onConflict: "user_id" },
-    );
-    if (error) throw new Problem(503, "Unable to suspend user. Verify admin migration.");
-    await db.auth.admin.updateUserById(payload.userId, { ban_duration: "87600h" }).catch(() => {});
-    const revoked = await db.rpc("admin_revoke_app_sessions_audited", { p_actor_id: ctx.userId, p_actor_role: ctx.role, p_user_ids: [payload.userId], p_reason: payload.reason, p_request_id: ctx.requestId });
-    if (revoked.error) throw new Problem(503, "Account suspended; application session revocation could not be confirmed.");
+    if (rpcErr || !rpcData) {
+      throw new Problem(503, "Unable to atomically suspend user and revoke sessions.");
+    }
+    // External Auth ban state tracking (cannot participate in PostgreSQL transaction).
+    const banRes = await db.auth.admin
+      .updateUserById(payload.userId, { ban_duration: "87600h" })
+      .catch((err) => ({ error: err instanceof Error ? err : new Error("ban_failed") }));
+    if (banRes.error) {
+      await writeMandatoryAuditLog({
+        actorId: ctx.userId,
+        actorRole: ctx.role,
+        action: "user.suspend_external_ban_failed",
+        targetType: "user",
+        targetId: payload.userId,
+        severity: "critical",
+        reason: "DB suspension and session revocation succeeded, but Auth ban sync failed.",
+        metadata: { phase: "failed", externalOp: "auth.updateUserById.ban" },
+        requestId: ctx.requestId,
+      }).catch(() => {});
+    }
     void captureSecurityEvent({
       eventType: "user_suspended",
       severity: "high",
       sourceIp: ctx.ip,
       userId: ctx.userId,
       requestId: ctx.requestId,
-      detail: `Suspended user ${payload.userId.slice(0, 8)}…`,
+      detail: `Suspended user ${payload.userId.slice(0, 8)}… and revoked active sessions.`,
     });
-    return { ok: true };
+    return { ok: true, externalBanSynced: !banRes.error };
   }
 
   if (payload.action === "restore") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "user.restore",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "warn",
-      reason: payload.reason,
-      requestId: ctx.requestId,
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_mutate_user_control_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_target_user_id: payload.userId,
+      p_action: "restore",
+      p_reason: payload.reason,
+      p_patch: {},
     });
-    const { error } = await db.from("admin_user_controls").upsert(
-      {
-        user_id: payload.userId,
-        suspended: false,
-        suspended_reason: null,
-        suspended_at: null,
-        suspended_by: null,
-        updated_at: nowIso,
-      },
-      { onConflict: "user_id" },
-    );
-    if (error) throw new Problem(503, "Unable to restore user.");
-    await db.auth.admin.updateUserById(payload.userId, { ban_duration: "none" }).catch(() => {});
-    return { ok: true };
+    if (rpcErr || !rpcData) throw new Problem(503, "Unable to atomically restore user.");
+    const unbanRes = await db.auth.admin
+      .updateUserById(payload.userId, { ban_duration: "none" })
+      .catch((err) => ({ error: err instanceof Error ? err : new Error("unban_failed") }));
+    if (unbanRes.error) {
+      await writeMandatoryAuditLog({
+        actorId: ctx.userId,
+        actorRole: ctx.role,
+        action: "user.restore_external_unban_failed",
+        targetType: "user",
+        targetId: payload.userId,
+        severity: "warn",
+        reason: "DB restore succeeded, but Auth unban sync failed.",
+        metadata: { phase: "failed", externalOp: "auth.updateUserById.unban" },
+        requestId: ctx.requestId,
+      }).catch(() => {});
+    }
+    return { ok: true, externalBanSynced: !unbanRes.error };
   }
 
   if (payload.action === "update_limits") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "user.limits_updated",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "warn",
-      metadata: {
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_mutate_user_control_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_target_user_id: payload.userId,
+      p_action: "update_limits",
+      p_reason: null,
+      p_patch: {
         dailyLimitOverride: payload.dailyLimitOverride,
         concurrentLimitOverride: payload.concurrentLimitOverride,
         monthlyBudgetInrOverride: payload.monthlyBudgetInrOverride,
-      },
-      requestId: ctx.requestId,
-    });
-    const { error } = await db.from("admin_user_controls").upsert(
-      {
-        user_id: payload.userId,
-        daily_limit_override: payload.dailyLimitOverride,
-        concurrent_limit_override: payload.concurrentLimitOverride,
-        monthly_budget_inr_override: payload.monthlyBudgetInrOverride,
         ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
-        updated_at: nowIso,
       },
-      { onConflict: "user_id" },
-    );
-    if (error) throw new Problem(503, "Unable to save per-user limits.");
+    });
+    if (rpcErr || !rpcData) throw new Problem(503, "Unable to atomically save per-user limits.");
     return { ok: true };
   }
 
   if (payload.action === "revoke_sessions") {
-    const revoked = await db.rpc("admin_revoke_app_sessions_audited", {
-      p_actor_id: ctx.userId, p_actor_role: ctx.role,
-      p_user_ids: [payload.userId], p_reason: payload.reason, p_request_id: ctx.requestId,
+    // Officially supported DB-level session revocation (admin.signOut requires a JWT, not a user UUID).
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_revoke_sessions_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_target_user_id: payload.userId,
+      p_reason: payload.reason,
     });
-    if (revoked.error || revoked.data !== 1) throw new Problem(503, "Unable to revoke application sessions.");
-    return { ok: true };
+    if (rpcErr || !rpcData) {
+      throw new Problem(503, "Unable to atomically revoke user sessions.");
+    }
+    return {
+      ok: true,
+      sessionsRevoked: Number((rpcData as { sessionsRevoked?: unknown }).sessionsRevoked ?? 0),
+    };
   }
 
   if (payload.action === "set_role") {
@@ -403,44 +407,17 @@ export const PATCH = route(async (req) => {
         code: "privilege_escalation_blocked",
       });
     }
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "rbac.role_changed",
-      targetType: "user",
-      targetId: payload.userId,
-      severity: "critical",
-      reason: payload.reason,
-      metadata: {
-        previousRole: targetResolved?.role ?? "none",
-        newRole: payload.role,
-      },
-      requestId: ctx.requestId,
+    // Single-transaction atomic role update + session revocation on downgrade/removal + audit.
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_set_role_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_target_user_id: payload.userId,
+      p_new_role: payload.role,
+      p_reason: payload.reason,
     });
-    if (payload.role === "none") {
-      const { error } = await db.from("admin_roles").delete().eq("user_id", payload.userId);
-      if (error) throw new Problem(503, "Unable to remove admin role.");
-    } else {
-      const { error } = await db.from("admin_roles").upsert(
-        {
-          user_id: payload.userId,
-          role: payload.role,
-          granted_by: ctx.userId,
-          mfa_required: payload.role === "super_admin" || payload.role === "admin",
-          notes: payload.reason,
-          updated_at: nowIso,
-        },
-        { onConflict: "user_id" },
-      );
-      if (error) throw new Problem(503, "Unable to update admin role.");
-    }
-    // Revoke target's active sessions on role demotion or removal so old tokens lose access immediately.
-    const downgraded =
-      payload.role === "none" ||
-      (targetResolved && ADMIN_ROLE_RANK[payload.role] < ADMIN_ROLE_RANK[targetResolved.role]);
-    if (downgraded) {
-      const revoked = await db.rpc("admin_revoke_app_sessions_audited", { p_actor_id: ctx.userId, p_actor_role: ctx.role, p_user_ids: [payload.userId], p_reason: payload.reason, p_request_id: ctx.requestId });
-      if (revoked.error) throw new Problem(503, "Role changed; application session revocation could not be confirmed.");
+    if (rpcErr || !rpcData) {
+      throw new Problem(503, "Unable to atomically update administrator role.");
     }
     void captureSecurityEvent({
       eventType: "admin_role_change",
@@ -450,7 +427,10 @@ export const PATCH = route(async (req) => {
       requestId: ctx.requestId,
       detail: `Changed role for ${payload.userId.slice(0, 8)}… to ${payload.role}.`,
     });
-    return { ok: true };
+    return {
+      ok: true,
+      sessionsRevoked: Number((rpcData as { sessionsRevoked?: unknown }).sessionsRevoked ?? 0),
+    };
   }
 
   throw new Problem(400, "Invalid user action.");

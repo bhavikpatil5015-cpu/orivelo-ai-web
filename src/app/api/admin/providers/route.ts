@@ -1,5 +1,4 @@
 import { DEFAULT_WORKERS_AI_MODEL, ORIVELO_MODELS } from "@/lib/models";
-import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { getBudgetConfig } from "@/server/admin/budget";
 import { getPlatformSettings, invalidatePlatformCaches } from "@/server/admin/platform";
 import { requireAdmin } from "@/server/admin/rbac";
@@ -190,27 +189,25 @@ export const POST = route(async (req) => {
     upsertRow.masked_secret = maskedSecret;
   }
 
-  await writeMandatoryAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: "provider.upsert",
-    targetType: "provider",
-    targetId: payload.id,
-    severity: "warn",
-    metadata: {
+  const { data: rpcData, error: rpcErr } = await db.rpc("admin_update_provider_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
+    p_action: "provider.upsert",
+    p_target_id: payload.id,
+    p_severity: "warn",
+    p_metadata: {
       providerType: payload.providerType,
       enabled: payload.enabled,
       isFree: payload.isFree,
       secretUpdated: Boolean(payload.secret),
       secretCleared: Boolean(payload.clearSecret),
     },
-    requestId: ctx.requestId,
+    p_row: upsertRow,
   });
-
-  const { error } = await db
-    .from("admin_provider_registry")
-    .upsert(upsertRow, { onConflict: "id" });
-  if (error) throw new Problem(503, "Unable to save provider. Apply latest admin migration.");
+  if (rpcErr || !rpcData) {
+    throw new Problem(503, "Unable to atomically save provider. Apply latest admin migration.");
+  }
   return { ok: true, id: payload.id, maskedSecret: maskedSecret ?? null };
 });
 
@@ -218,61 +215,47 @@ export const PATCH = route(async (req) => {
   const ctx = await requireAdmin(req, "providers:write");
   const payload = await body(req, patchSchema, 4096);
   const db = database();
-  const nowIso = new Date().toISOString();
 
   if (payload.action === "toggle_provider") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: payload.enabled ? "provider.enable" : "provider.disable",
-      targetType: "provider",
-      targetId: payload.id,
-      severity: "warn",
-      requestId: ctx.requestId,
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_update_provider_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_action: payload.enabled ? "provider.enable" : "provider.disable",
+      p_target_id: payload.id,
+      p_severity: "warn",
+      p_metadata: {},
+      p_row: { enabled: payload.enabled },
     });
-    const { error } = await db
-      .from("admin_provider_registry")
-      .update({ enabled: payload.enabled, updated_at: nowIso })
-      .eq("id", payload.id);
-    if (error) throw new Problem(503, "Unable to update provider state.");
+    if (rpcErr || !rpcData) throw new Problem(503, "Unable to atomically update provider state.");
     return { ok: true };
   }
 
   if (payload.action === "toggle_model") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: payload.enabled ? "model.enable" : "model.disable",
-      targetType: "model",
-      targetId: payload.id,
-      severity: "info",
-      requestId: ctx.requestId,
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_update_provider_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_action: payload.enabled ? "model.enable" : "model.disable",
+      p_target_id: payload.id,
+      p_severity: "info",
+      p_metadata: {},
+      p_row: { enabled: payload.enabled, status: payload.enabled ? "available" : "disabled" },
     });
-    const { error } = await db
-      .from("admin_models")
-      .update({
-        enabled: payload.enabled,
-        status: payload.enabled ? "available" : "disabled",
-        updated_at: nowIso,
-      })
-      .eq("id", payload.id);
-    if (error) throw new Problem(503, "Unable to update model state.");
+    if (rpcErr || !rpcData) throw new Problem(503, "Unable to atomically update model state.");
     return { ok: true };
   }
 
   if (payload.action === "upsert_model") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "model.upsert",
-      targetType: "model",
-      targetId: payload.id,
-      severity: "info",
-      metadata: { providerId: payload.providerId, isFree: payload.isFree },
-      requestId: ctx.requestId,
-    });
-    const { error } = await db.from("admin_models").upsert(
-      {
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_update_provider_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_action: "model.upsert",
+      p_target_id: payload.id,
+      p_severity: "info",
+      p_metadata: { providerId: payload.providerId, isFree: payload.isFree },
+      p_row: {
         id: payload.id,
         provider_id: payload.providerId,
         label: payload.label,
@@ -280,40 +263,32 @@ export const PATCH = route(async (req) => {
         context_limit: payload.contextLimit,
         enabled: payload.enabled,
         status: payload.enabled ? "available" : "disabled",
-        updated_at: nowIso,
       },
-      { onConflict: "id" },
-    );
-    if (error) throw new Problem(503, "Unable to save model descriptor.");
+    });
+    if (rpcErr || !rpcData) throw new Problem(503, "Unable to atomically save model descriptor.");
     return { ok: true };
   }
 
   if (payload.action === "update_routing") {
-    await writeMandatoryAuditLog({
-      actorId: ctx.userId,
-      actorRole: ctx.role,
-      action: "routing.update",
-      targetType: "platform_settings",
-      targetId: "singleton",
-      severity: "warn",
-      metadata: {
+    const { data: rpcData, error: rpcErr } = await db.rpc("admin_update_provider_audited", {
+      p_actor_id: ctx.userId,
+      p_actor_role: ctx.role,
+      p_request_id: ctx.requestId,
+      p_action: "routing.update",
+      p_target_id: "singleton",
+      p_severity: "warn",
+      p_metadata: {
         autoRoutingEnabled: payload.autoRoutingEnabled,
         defaultModelId: payload.defaultModelId,
         fallbackPolicy: payload.fallbackPolicy,
       },
-      requestId: ctx.requestId,
-    });
-    const { error } = await db
-      .from("admin_platform_settings")
-      .update({
+      p_row: {
         auto_routing_enabled: payload.autoRoutingEnabled,
         default_model_id: payload.defaultModelId,
         fallback_policy: payload.fallbackPolicy,
-        updated_by: ctx.userId,
-        updated_at: nowIso,
-      })
-      .eq("singleton", true);
-    if (error) throw new Problem(503, "Unable to update routing policy.");
+      },
+    });
+    if (rpcErr || !rpcData) throw new Problem(503, "Unable to atomically update routing policy.");
     invalidatePlatformCaches();
     return { ok: true };
   }

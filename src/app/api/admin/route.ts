@@ -1,5 +1,4 @@
 import { getBloodRuntimeStatus } from "@/lib/blood/runtime";
-import { writeMandatoryAuditLog } from "@/server/admin/audit";
 import { requireAdmin } from "@/server/admin/rbac";
 import { checked, database } from "@/server/database";
 import { logDiagnosticEvent } from "@/server/diagnostics";
@@ -47,25 +46,16 @@ export const PUT = route(async (req) => {
       concurrent: z.int().min(1).max(4),
     }),
   );
-  await writeMandatoryAuditLog({
-    actorId: ctx.userId,
-    actorRole: ctx.role,
-    action: "limits.update",
-    targetType: "usage_limits",
-    targetId: "singleton",
-    severity: "warn",
-    metadata: limits,
-    requestId: ctx.requestId,
+  const { data, error } = await db.rpc("admin_update_global_limits_audited", {
+    p_actor_id: ctx.userId,
+    p_actor_role: ctx.role,
+    p_request_id: ctx.requestId,
+    p_daily: limits.daily,
+    p_concurrent: limits.concurrent,
   });
-  const updated = checked(
-    await db
-      .from("usage_limits")
-      .update(limits)
-      .eq("singleton", true)
-      .select("singleton")
-      .maybeSingle(),
-  );
-  if (!updated) throw new Problem(503, "Usage limits row is missing.");
+  if (error || !data) {
+    throw new Problem(503, "Unable to atomically update usage limits.");
+  }
   logDiagnosticEvent("info", {
     scope: "route",
     event: "admin_limits_updated",

@@ -4,11 +4,11 @@ const supabaseHost = "https://xmcbdyslpsnjkkqphpvx.supabase.co";
 const supabaseWs = "wss://xmcbdyslpsnjkkqphpvx.supabase.co";
 const isProd = process.env.NODE_ENV === "production";
 
-const csp = [
+const staticCsp = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline'${isProd ? "" : " 'unsafe-eval'"}`,
   "style-src 'self' 'unsafe-inline'",
-  `img-src 'self' data: blob: https:`,
+  "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
   `connect-src 'self' ${supabaseHost} ${supabaseWs}`,
   "worker-src 'self' blob:",
@@ -19,7 +19,7 @@ const csp = [
   ...(isProd ? ["upgrade-insecure-requests"] : []),
 ].join("; ");
 
-const securityHeaders = [
+const commonSecurityHeaders = [
   { key: "X-Frame-Options", value: "DENY" },
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "Referrer-Policy", value: "no-referrer" },
@@ -27,10 +27,6 @@ const securityHeaders = [
   {
     key: "Strict-Transport-Security",
     value: "max-age=31536000; includeSubDomains",
-  },
-  {
-    key: "Content-Security-Policy",
-    value: csp,
   },
   {
     key: "Permissions-Policy",
@@ -52,7 +48,18 @@ const nextConfig: NextConfig = {
     return [
       {
         source: "/:path*",
-        headers: securityHeaders,
+        headers: commonSecurityHeaders,
+      },
+      // Dynamic app routes (/admin, /workspace, /auth) receive a strict per-request
+      // nonce-based CSP (zero 'unsafe-inline' in script-src) via src/proxy.ts.
+      // Static public/marketing routes use the baseline CSP below so they remain prerenderable.
+      {
+        source: "/((?!admin(?:/|$)|workspace(?:/|$)|auth(?:/|$)|api(?:/|$)).*)",
+        headers: [{ key: "Content-Security-Policy", value: staticCsp }],
+      },
+      {
+        source: "/api/:path*",
+        headers: [{ key: "Content-Security-Policy", value: "default-src 'none'; frame-ancestors 'none'" }],
       },
       {
         source: "/fernhollow/art/:path*",

@@ -634,6 +634,14 @@ export async function registerUserMcpTools(
           executesCode: false,
         },
         handler: async (args, ctx) => {
+          // Re-verify administrator blocklist at actual execution time (not just discovery/registration).
+          let execHost: string | null = null;
+          try { execHost = new URL(internal.url).hostname; } catch { execHost = null; }
+          if (await isIntegrationBlockedByAdmin("mcp", internal.id, execHost)) {
+            throw new Problem(403, "This MCP integration is currently blocked by administrator policy.", {
+              code: "integration_blocked",
+            });
+          }
           let auth = await resolveCredentials(internal, { fetchImpl: options.fetchImpl });
           const cachedSessionId = getCachedMcpSession(userId, internal.id, internal.url);
           let out;
