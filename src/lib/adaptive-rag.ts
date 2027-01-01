@@ -1,0 +1,64 @@
+import { lexicalScore, rankChunks } from './semantic-rag.ts';
+
+export type RetrievalPlan = { mode: 'direct' | 'hybrid' | 'multi-hop'; queries: string[] };
+const TRIVIAL = /^(?:hi|hello|hey|thanks|thank you|ok|okay|namaste|नमस्ते|धन्यवाद|નમસ્તે|આભાર)[!?.\s]*$/iu;
+const SPLIT = /[?？;；\n]+|\s+(?:and then|followed by|and also|as well as|versus|vs\.?|और फिर|और|तथा|અને પછી|અને|aur phir|aur|phir)\s+/iu;
+export function planRetrieval(raw: string, hasDocuments = false): RetrievalPlan {
+  const query = raw.trim().slice(0, 2000);
+  if (!query || (!hasDocuments && TRIVIAL.test(query))) return {mode:'direct',queries:[]};
+  const clauses = [...new Set(query.split(SPLIT).map(s=>s.trim()).filter(s=>s.length>=8 && s!==query))].slice(0,2);
+  return {mode:clauses.length>=2?'multi-hop':'hybrid',queries:[query,...clauses]};
+}
+/** Weighted reciprocal rank fusion; absent candidates never receive a vote. */
+export function fuseRanks(lists: readonly (readonly number[])[], weights: readonly number[] = []): Map<number,number> {
+  const scores = new Map<number,number>();
+  lists.forEach((list,i)=>{const seen=new Set<number>();list.forEach((id,rank)=>{
+    if(seen.has(id))return;seen.add(id);
+    scores.set(id,(scores.get(id)??0)+(weights[i]??1)/(60+rank+1));
+  });});
+  return new Map([...scores].sort((a,b)=>b[1]-a[1]||a[0]-b[0]));
+}
+const STOP=new Set(['what','which','where','when','please','about','from','with','then','this','that','answer','saved','memory','क्या','कहाँ','और','માટે','શું','અને','kya','kaise','batao']);
+function tokens(s:string):string[]{return [...new Set(s.toLowerCase().match(/[\p{L}\p{M}\p{N}]{3,}/gu)??[])].filter(t=>!STOP.has(t)).slice(0,32);}
+/** Coverage is a retrieval diagnostic, not a claim that an answer is true. */
+export function evaluateCoverage(queries: readonly string[], parts: readonly string[], semantic?: readonly (readonly number[])[]): boolean[] {
+  return queries.map((q,i)=>parts.some((p,j)=>lexicalScore(q,p)>=0.24 || (semantic?.[i]?.[j]??-1)>=0.45));
+}
+/** One bounded dependent hop, using only already-authorized candidates; no network calls. */
+export function dependentHop(query:string, parts:readonly string[], seed:number, excluded:ReadonlySet<number>): number[] {
+  const seedText=parts[seed];if(!seedText)return [];
+  const known=new Set(tokens(query));
+  const anchors=tokens(seedText).filter(t=>!known.has(t) && (/[0-9]/.test(t)||t.length>=5)).slice(0,8);
+  if(!anchors.length)return [];
+  return parts.map((p,i)=>({i,score:lexicalScore(anchors.join(' '),p),hits:tokens(p).filter(t=>anchors.includes(t)).length}))
+    .filter(x=>!excluded.has(x.i)&&x.hits>=2&&x.score>=0.25).sort((a,b)=>b.score-a.score||a.i-b.i).slice(0,2).map(x=>x.i);
+}
+export function adaptiveChunkOrder(plan:RetrievalPlan, parts:readonly string[], similarities:readonly (readonly number[])[] = []): number[] {
+  if(!plan.queries.length)return parts.map((_,i)=>i);
+  const lists:number[][]=[],weights:number[]=[];
+  plan.queries.forEach((q,i)=>{
+    lists.push(rankChunks(q,parts).filter(j=>lexicalScore(q,parts[j]!)>0));weights.push(i===0?1.2:1);
+    const vector=similarities[i];if(vector){lists.push(parts.map((_,j)=>j).filter(j=>(vector[j]??-1)>=0.45).sort((a,b)=>vector[b]!-vector[a]!));weights.push(i===0?2:1.5);}
+  });
+  const order=[...fuseRanks(lists,weights).keys()];
+  const top=order.slice(0,4);
+  // Correct weak clause coverage by rescuing strongest matching chunks before generic remainder.
+  const coverage=evaluateCoverage(plan.queries,top.map(i=>parts[i]!),similarities.map(v=>top.map(i=>v[i]??-1)));
+  const rescued:number[]=[];
+  plan.queries.forEach((q,i)=>{if(coverage[i])return;const ranked=rankChunks(q,parts,similarities[i]);const hit=ranked.find(j=>lexicalScore(q,parts[j]!)>=0.24||(similarities[i]?.[j]??-1)>=0.45);if(hit!==undefined)rescued.push(hit);});
+  const first=top[0];const hop=plan.mode==='multi-hop'&&first!==undefined?dependentHop(plan.queries[0]!,parts,first,new Set([...top,...rescued])):[];
+  return [...new Set([...top.slice(0,1),...rescued,...hop,...order,...parts.map((_,i)=>i)])];
+}
+
+/** Only explicit information-seeking requests can trigger an extra agent retrieval round. */
+export function isAgentRetrievalQuery(query:string):boolean {
+  return /(?:\b(?:find|search|research|look up|compare|retrieve|investigate|trace|explain|check)\b|खोज|ढूँढ|तुलना|समझ|શોધ|તુલના|સમજ|dekho|dhundo)/iu.test(query)
+    && !/(?:\b(?:delete|send|publish|deploy|install|modify|update|create|buy|pay|transfer|commit|push|write|remove)\b|हटाओ|भेजो|બનાવો|મોકલો)/iu.test(query);
+}
+export function isReadOnlyRetrievalTool(tool:{riskLevel:string;idempotent:boolean;executesCode?:boolean;capabilities:readonly string[]}):boolean {
+  return tool.riskLevel==='low'&&tool.idempotent&&!tool.executesCode&&tool.capabilities.includes('read')&&!tool.capabilities.some(c=>['write','execute','delete','payment'].includes(c));
+}
+export function needsCorrectiveLookup(plan:RetrievalPlan, evidence:readonly string[]):boolean {
+  if(plan.mode!=='multi-hop'||!evidence.length)return false;
+  return evaluateCoverage(plan.queries.slice(1),evidence.map(e=>e.slice(0,4000))).some(c=>!c);
+}
