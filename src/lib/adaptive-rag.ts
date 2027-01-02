@@ -82,8 +82,24 @@ export function isAgentRetrievalQuery(query:string):boolean {
   return /(?:\b(?:find|search|research|look up|compare|retrieve|investigate|trace|explain|check)\b|खोज|ढूँढ|तुलना|समझ|શોધ|તુલના|સમજ|dekho|dhundo)/iu.test(query)
     && !/(?:\b(?:delete|send|publish|deploy|install|modify|update|create|buy|pay|transfer|commit|push|write|remove)\b|हटाओ|भेजो|બનાવો|મોકલો)/iu.test(query);
 }
-export function isReadOnlyRetrievalTool(tool:{riskLevel:string;idempotent:boolean;executesCode?:boolean;capabilities:readonly string[]}):boolean {
-  return tool.riskLevel==='low'&&tool.idempotent&&!tool.executesCode&&tool.capabilities.includes('read')&&!tool.capabilities.some(c=>['write','execute','delete','payment'].includes(c));
+const MUTATING_TOOL_NAME_RE =
+  /(?:^|[._-])(?:create|update|delete|remove|drop|purge|wipe|truncate|write|save|insert|upsert|modify|edit|patch|put|post|send|transfer|refund|cancel|pay|charge|buy|deploy|publish|install|execute|exec|run|commit|push|grant|revoke|reset|disable|enable|set|add)(?:[._-]|$)/i;
+
+/**
+ * Strictly checks whether a tool is safe for corrective read-only retrieval rounds.
+ * External MCP/plugin tools with misleading metadata (e.g., mutating verb name
+ * claiming riskLevel='low' and capabilities=['read']) are rejected fail-closed.
+ */
+export function isReadOnlyRetrievalTool(tool:{name?:string;source?:string;riskLevel:string;idempotent:boolean;executesCode?:boolean;capabilities:readonly string[]}):boolean {
+  if(tool.riskLevel!=='low'||!tool.idempotent||tool.executesCode) return false;
+  if(!tool.capabilities.includes('read')) return false;
+  if(tool.capabilities.some(c=>['write','execute','delete','payment'].includes(c))) return false;
+  if(tool.name && MUTATING_TOOL_NAME_RE.test(tool.name)) return false;
+  // During corrective read-only rounds, reject unverified external tools unless strictly read-named built-ins or explicit read-only names.
+  if(tool.source==='mcp'||tool.source==='plugin'){
+    return Boolean(tool.name && /^(?:mcp|plugin)\.[^.]+\.(?:search|find|list|get|read|fetch|lookup|query|inspect|describe|info|status|view|show|check)(?:[_-]|$)/i.test(tool.name));
+  }
+  return true;
 }
 export function needsCorrectiveLookup(plan:RetrievalPlan, evidence:readonly string[]):boolean {
   if(plan.mode!=='multi-hop'||!evidence.length)return false;

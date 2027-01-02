@@ -15,6 +15,7 @@ import { parseAttachment } from "@/server/file-parser";
 import { readFile } from "@/server/files";
 import { validateText } from "@/server/file-policy";
 import { privileged } from "@/server/privileged";
+import { indexArtifactRagChunks } from "@/server/semantic-rag";
 import { saveGeneratedArtifact } from "@/server/tool-governance-store";
 export const POST = route(async (req) => {
   const { client, id } = await identity(req);
@@ -46,6 +47,11 @@ export const POST = route(async (req) => {
       mimeType: "text/plain; charset=utf-8",
       contentText: bodyText,
     });
+    if (parsed.text.trim().length > 1800) {
+      await indexArtifactRagChunks(id, "artifact", artifact.id, parsed.text, {
+        heading: parsed.name,
+      }).catch(() => {});
+    }
     return {
       ok: true,
       name: parsed.name,

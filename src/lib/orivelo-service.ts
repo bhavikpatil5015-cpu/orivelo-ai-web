@@ -54,6 +54,9 @@ export type Progress = {
   toolCall?: RuntimeSSEEvent["toolCall"];
   pendingApproval?: RuntimeSSEEvent["pendingApproval"];
   replanReason?: string;
+  route?: RuntimeSSEEvent["route"];
+  grounding?: RuntimeSSEEvent["grounding"];
+  trace?: RuntimeSSEEvent["trace"];
 };
 
 export interface GenerateOptions {
@@ -173,6 +176,9 @@ export async function generateText(
     let toolCall: RuntimeSSEEvent["toolCall"];
     let pendingApproval: RuntimeSSEEvent["pendingApproval"];
     let replanReason: string | undefined;
+    let route: RuntimeSSEEvent["route"];
+    let grounding: RuntimeSSEEvent["grounding"];
+    let trace: RuntimeSSEEvent["trace"];
     const steps: string[] = [];
     const makeStreamError = (message: string, retryable = true) =>
       Object.assign(new Error(message), {
@@ -203,6 +209,9 @@ export async function generateText(
         if (event.toolCall) toolCall = event.toolCall;
         if (event.pendingApproval) pendingApproval = event.pendingApproval;
         if (event.replanReason) replanReason = event.replanReason;
+        if (event.route) route = event.route;
+        if (event.grounding) grounding = event.grounding;
+        if (event.trace) trace = event.trace;
         if (event.stage) {
           stage = event.stage;
           if (steps.at(-1) !== stage) steps.push(stage);
@@ -217,7 +226,7 @@ export async function generateText(
           if (content) return content;
           throw makeStreamError("AI returned an empty response. Please retry.");
         }
-        if (event.stage || event.delta || event.reset || event.browser || event.lifecycle || event.toolCall || event.pendingApproval) {
+        if (event.stage || event.delta || event.reset || event.browser || event.lifecycle || event.toolCall || event.pendingApproval || event.route || event.trace) {
           report({
             stage,
             content,
@@ -229,6 +238,9 @@ export async function generateText(
             toolCall,
             pendingApproval,
             replanReason,
+            route,
+            grounding,
+            trace,
             steps: steps.slice(-12),
             sessionId: event.sessionId ?? requestId,
             seq: event.seq,

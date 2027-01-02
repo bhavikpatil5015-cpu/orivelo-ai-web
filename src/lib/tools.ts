@@ -10,6 +10,9 @@ export type ToolSource = "builtin" | "mcp" | "plugin";
 export type ToolCapabilityTag =
   | "read"
   | "write"
+  | "delete"
+  | "execute"
+  | "payment"
   | "network"
   | "browser"
   | "analysis"

@@ -45,7 +45,10 @@ import { retrieveSemanticMemory, retrieveDocumentContext } from "@/server/semant
 import { registerUserPluginTools } from "@/server/plugin-store";
 import { UniversalToolEngine } from "@/server/tool-engine";
 import {
+  buildAgentBudgetScopeKey,
   expirePendingApprovalsForConversation,
+  finalizeDurableToolExecution,
+  reserveDurableToolExecution,
   savePendingTask,
 } from "@/server/tool-governance-store";
 import {
@@ -233,7 +236,9 @@ export const POST = route(async (req) => {
     }),
     input.files.length > 0
       ? Promise.all(input.files.map((file) => documentText(client, id, file))).then((docs) =>
-          retrieveDocumentContext(id, input.prompt, docs, 10000, req.signal),
+          retrieveDocumentContext(id, input.prompt, docs, 10000, req.signal, {
+            sourceIds: input.files,
+          }),
         )
       : Promise.resolve([] as string[]),
   ]);
@@ -360,14 +365,29 @@ export const POST = route(async (req) => {
         }, 15000);
         try {
           const routeDiag = sanitizeRouteEventPayload(routeDecision);
+          let lastUsedModelId: string | null = paidModel?.id ?? routeDiag.selectedModel;
+          let totalFallbacksUsed = 0;
+          let loopStats: {
+            rounds: number;
+            replans: number;
+            writesExecuted: number;
+            writesBlocked: number;
+            verifiedEvidenceCount: number;
+          } | null = null;
           send({
             event: "task_started",
             stage: "Task started",
             capabilities: pipeline.internalPlan.capabilities,
             route: {
+              routeId: routeDiag.routeId,
               category: routeDiag.category,
+              complexity: routeDiag.complexity,
               pipeline: routeDiag.pipeline,
+              engine: routeDiag.engine,
               selectedModel: paidModel?.id ?? routeDiag.selectedModel,
+              selectedLabel: paidModel?.label ?? routeDiag.selectedLabel,
+              excludedCount: routeDiag.excludedCount,
+              routingOverheadMs: routeDiag.routingOverheadMs,
             },
           });
           if (toolRegistryWarnings.length > 0) {
@@ -423,6 +443,11 @@ export const POST = route(async (req) => {
               truncated: d.length > 1600,
               preview: d.slice(0, 1600),
             }));
+            const budgetScopeKey = buildAgentBudgetScopeKey({
+              conversationId: input.conversation,
+              promptId: input.promptId,
+              taskId: key,
+            });
             const loopOutcome = await runAutonomousAgentLoop({
               taskId: key,
               userId: id,
@@ -432,6 +457,39 @@ export const POST = route(async (req) => {
               permissions: mergedPermissions,
               maxRounds: 2,
               maxWrites: 2,
+              writeScopeKey: budgetScopeKey,
+              preAuthorize: (p) =>
+                reserveDurableToolExecution({
+                  userId: id,
+                  scopeKey: budgetScopeKey,
+                  idempotencyKey: p.idempotencyKey,
+                  taskId: key,
+                  callId: p.callId,
+                  toolName: p.toolName,
+                  source: p.source,
+                  sourceId: p.sourceId,
+                  riskLevel: p.riskLevel,
+                  inputDigest: p.inputDigest,
+                  isWrite: p.isWrite,
+                  budgetCap: p.budgetCap,
+                }),
+              onFinalizeAuth: async (p) => {
+                const fin = await finalizeDurableToolExecution({
+                  userId: id,
+                  reservationId: p.reservationId,
+                  status: p.status,
+                  outputDigest: p.outputDigest,
+                  errorCode: p.errorCode,
+                });
+                if (!fin.ok) {
+                  logDiagnosticEvent("warn", {
+                    scope: "run",
+                    event: "preauth_finalize_failed",
+                    requestId: key,
+                    errorCode: fin.error ?? "finalize_failed",
+                  });
+                }
+              },
               adaptiveRetrieval: !paidModel && hasExternalTools && retrievalPlan.mode === "multi-hop" && isAgentRetrievalQuery(input.prompt),
               signal,
               onEvent: (ev) => send({ event: "agent_lifecycle", ...ev }),
@@ -576,6 +634,13 @@ export const POST = route(async (req) => {
               .filter((e) => e.status === "ok" && e.verified)
               .map((e) => e.toolName);
             verifiedToolOutputs = loopOutcome.toolOutputs ?? [];
+            loopStats = {
+              rounds: loopOutcome.rounds,
+              replans: loopOutcome.replans,
+              writesExecuted: loopOutcome.writesExecuted ?? 0,
+              writesBlocked: loopOutcome.writesBlocked ?? 0,
+              verifiedEvidenceCount: verifiedToolNames.length,
+            };
             for (const r of loopOutcome.results) {
               if (
                 r.status === "ok" &&
@@ -721,6 +786,7 @@ export const POST = route(async (req) => {
                       });
                       usedProvider = fbOut.modelUsed.provider;
                       usedModelId = fbOut.modelUsed.id;
+                      totalFallbacksUsed += fbOut.fallbacksUsed;
                       return fbOut.result;
                     })()
                   : await complete(
@@ -771,6 +837,7 @@ export const POST = route(async (req) => {
               }
               usedProvider = answer.providerUsed ?? usedProvider;
               usedModelId = answer.modelUsed ?? usedModelId;
+              lastUsedModelId = usedModelId;
               if (paidModel && usedProvider !== "velona") send({ stage: "Velona unavailable; used existing free inference" });
               const resolvedIn =
                 typeof answer.input === "number"
@@ -844,6 +911,13 @@ export const POST = route(async (req) => {
                   sourcesCount: lastGroundingReport.verified,
                   partial: lastGroundingReport.ungrounded.length > 0,
                 });
+                if (lastGroundingReport.ungrounded.length > 0) {
+                  const sample = lastGroundingReport.ungrounded
+                    .slice(0, 4)
+                    .map((item) => item.raw)
+                    .join(", ");
+                  validated += `\n\n*Verification note: ${lastGroundingReport.ungrounded.length} figure(s) or identifier(s) (${sample}) did not match verified tool output or your message verbatim. Please verify before acting.*`;
+                }
               }
               if (input.kind !== "assistant") {
                 checked(
@@ -889,9 +963,23 @@ export const POST = route(async (req) => {
             durationMs: Date.now() - runStartedAt,
           });
           const groundingSummary = lastGroundingReport as GroundingReport | null;
+          const totalDurationMs = Date.now() - runStartedAt;
           send({
             event: "task_completed",
             done: true,
+            trace: {
+              runId: key,
+              durationMs: totalDurationMs,
+              modelUsed: lastUsedModelId,
+              category: routeDiag.category,
+              pipeline: routeDiag.pipeline,
+              fallbacksUsed: totalFallbacksUsed,
+              routingOverheadMs: routeDiag.routingOverheadMs,
+              ...(loopStats ? loopStats : {}),
+              ...(groundingSummary
+                ? { groundedPct: groundingSummary.groundedPct }
+                : {}),
+            },
             ...(groundingSummary
               ? {
                   grounding: {

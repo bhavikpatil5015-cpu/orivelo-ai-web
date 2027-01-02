@@ -14,6 +14,7 @@
  * - Sanitized execution evidence & SHA-256 digests (zero raw secrets)
  */
 
+import { isReadOnlyRetrievalTool } from "../lib/adaptive-rag.ts";
 import { bloodHasDependencyCycle } from "../lib/blood/runtime.ts";
 import { rankToolsByRelevance } from "../lib/retrieval.ts";
 import type {
@@ -48,6 +49,39 @@ export interface ToolExecutionContext {
   onAudit?: (evidence: ToolExecutionEvidence) => Promise<void> | void;
   onAuditError?: (error: unknown, evidence: ToolExecutionEvidence) => Promise<void> | void;
   failClosedOnAuditError?: boolean;
+  /** Durable cross-request budget scope key (owner + conversation/prompt). */
+  writeScopeKey?: string;
+  /** Hard cap on writes enforced even when executeOne is invoked without DAG state. */
+  maxWrites?: number;
+  /** When true (e.g., corrective RAG round), reject every non-read-only tool regardless of metadata. */
+  requireReadOnly?: boolean;
+  /** Force pre-execution authorization ledger reservation before invoking sensitive handlers. */
+  requirePreAuth?: boolean;
+  /**
+   * Called strictly BEFORE invoking a sensitive/write tool handler.
+   * Returning `{ ok: false }` or throwing prevents the handler from running at all (0 invocations).
+   */
+  preAuthorize?: (params: {
+    callId: string;
+    toolName: string;
+    source: ToolDescriptor["source"];
+    sourceId?: string;
+    riskLevel: ToolDescriptor["riskLevel"];
+    inputDigest: string;
+    idempotencyKey: string;
+    isWrite: boolean;
+    budgetCap: number;
+  }) => Promise<
+    | { ok: true; reservationId: string }
+    | { ok: false; code: string; reason?: string }
+  >;
+  /** Called after handler completes (or fails/times out uncertainly) to append outcome to ledger. */
+  onFinalizeAuth?: (params: {
+    reservationId: string;
+    status: "completed" | "failed" | "uncertain" | "denied";
+    outputDigest?: string;
+    errorCode?: string;
+  }) => Promise<void> | void;
   onProgress?: (event: { callId: string; toolName: string; status: ToolResultStatus | "started"; durationMs?: number; summary?: string }) => void;
 }
 
@@ -526,23 +560,116 @@ export class UniversalToolEngine {
       });
     }
 
+    if (ctx.requireReadOnly && !isReadOnlyRetrievalTool(desc)) {
+      return finish("denied", {
+        source: desc.source,
+        sourceId: desc.sourceId,
+        error: `Tool "${desc.name}" is forbidden during read-only corrective retrieval.`,
+        errorCode: "corrective_read_only",
+        summary: "Blocked non-read-only tool during corrective retrieval.",
+      });
+    }
+
+    const isExternalUnverifiedWrite =
+      (desc.source === "mcp" || desc.source === "plugin") && !isReadOnlyRetrievalTool(desc);
     const isSensitiveWrite =
       desc.capabilities.includes("write") ||
+      desc.capabilities.includes("delete") ||
+      desc.capabilities.includes("execute") ||
+      desc.capabilities.includes("payment") ||
       desc.riskLevel === "high" ||
       desc.riskLevel === "critical" ||
-      Boolean(desc.executesCode);
-    if (state && isSensitiveWrite && typeof budget.maxWrites === "number") {
-      if (state.writesUsed >= budget.maxWrites) {
+      Boolean(desc.executesCode) ||
+      isExternalUnverifiedWrite;
+    const effectiveMaxWrites =
+      typeof budget.maxWrites === "number"
+        ? budget.maxWrites
+        : typeof ctx.maxWrites === "number"
+          ? ctx.maxWrites
+          : undefined;
+
+    // Enforce local write budget BEFORE any await — including when executeOne has no DAG state.
+    if (isSensitiveWrite && typeof effectiveMaxWrites === "number") {
+      if (effectiveMaxWrites <= 0 || (state && state.writesUsed >= effectiveMaxWrites)) {
         return finish("budget_exceeded", {
           source: desc.source,
           sourceId: desc.sourceId,
-          error: `Write-action budget reached (${budget.maxWrites}).`,
+          error: `Write-action budget reached (${effectiveMaxWrites}).`,
           errorCode: "budget_writes",
-          summary: `Blocked by write-action budget (${budget.maxWrites}).`,
+          summary: `Blocked by write-action budget (${effectiveMaxWrites}).`,
         });
       }
-      // Reserve synchronously before any await so concurrent batch slices cannot overshoot.
-      state.writesUsed += 1;
+      if (state) {
+        // Reserve synchronously before any await so concurrent batch slices cannot overshoot.
+        state.writesUsed += 1;
+      }
+    }
+
+    // Atomic append-only pre-execution authorization BEFORE invoking handler (fail closed).
+    let reservationId: string | undefined;
+    if (ctx.preAuthorize && (isSensitiveWrite || ctx.requirePreAuth)) {
+      const idempotencyKey =
+        request.idempotencyKey ?? `${desc.name}:${request.callId}:${inputDigest.slice(0, 24)}`;
+      let preauthRes:
+        | { ok: true; reservationId: string }
+        | { ok: false; code: string; reason?: string };
+      try {
+        preauthRes = await ctx.preAuthorize({
+          callId: request.callId,
+          toolName: desc.name,
+          source: desc.source,
+          sourceId: desc.sourceId,
+          riskLevel: desc.riskLevel,
+          inputDigest,
+          idempotencyKey,
+          isWrite: isSensitiveWrite,
+          budgetCap: effectiveMaxWrites ?? 2,
+        });
+      } catch (preauthErr) {
+        if (state && isSensitiveWrite && typeof effectiveMaxWrites === "number") {
+          state.writesUsed = Math.max(0, state.writesUsed - 1);
+        }
+        const msg =
+          preauthErr instanceof Error
+            ? redactSensitiveText(preauthErr.message, 200)
+            : "Pre-execution authorization unavailable.";
+        return finish("error", {
+          source: desc.source,
+          sourceId: desc.sourceId,
+          attempts: 0,
+          error: `Pre-execution authorization failed; tool was NOT executed. (${msg})`,
+          errorCode: "preauth_unavailable",
+          summary: "Blocked before execution: authorization ledger unavailable.",
+        });
+      }
+      if (!preauthRes.ok) {
+        if (state && isSensitiveWrite && typeof effectiveMaxWrites === "number") {
+          state.writesUsed = Math.max(0, state.writesUsed - 1);
+        }
+        const isBudget = preauthRes.code === "budget_writes";
+        const isDup =
+          preauthRes.code === "duplicate_execution" ||
+          preauthRes.code === "uncertain_outcome_duplicate";
+        return finish(isBudget ? "budget_exceeded" : "denied", {
+          source: desc.source,
+          sourceId: desc.sourceId,
+          attempts: 0,
+          error:
+            preauthRes.reason ??
+            (isBudget
+              ? `Durable write-action budget reached (${effectiveMaxWrites ?? 2}).`
+              : isDup
+                ? "Duplicate or uncertain write execution blocked (fail-closed)."
+                : "Pre-execution authorization denied; tool was NOT executed."),
+          errorCode: preauthRes.code,
+          summary: isBudget
+            ? `Blocked by durable write budget (${effectiveMaxWrites ?? 2}).`
+            : isDup
+              ? "Blocked duplicate/uncertain write replay."
+              : "Blocked before execution by pre-authorization.",
+        });
+      }
+      reservationId = preauthRes.reservationId;
     }
 
     if (state) state.callsUsed += 1;
@@ -552,8 +679,19 @@ export class UniversalToolEngine {
       status: "started",
     });
 
-    const maxAttempts = 1 + (desc.idempotent ? desc.maxRetries : 0);
+    // Never auto-retry sensitive/write tools after pre-auth to prevent duplicate external side effects.
+    const maxAttempts = isSensitiveWrite ? 1 : 1 + (desc.idempotent ? desc.maxRetries : 0);
     let lastError: unknown;
+    const finalizeAuth = async (
+      status: "completed" | "failed" | "uncertain" | "denied",
+      outputDigest?: string,
+      errorCode?: string,
+    ) => {
+      if (!reservationId || !ctx.onFinalizeAuth) return;
+      await Promise.resolve(
+        ctx.onFinalizeAuth({ reservationId, status, outputDigest, errorCode }),
+      ).catch(() => {});
+    };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const outcome = await runWithTimeout(
@@ -566,6 +704,7 @@ export class UniversalToolEngine {
         if (desc.outputSchema) {
           const outCheck = validateAgainstJsonSchema(payload.data, desc.outputSchema);
           if (!outCheck.ok) {
+            await finalizeAuth("completed", undefined, "invalid_output");
             return finish("invalid_output", {
               source: desc.source,
               sourceId: desc.sourceId,
@@ -579,6 +718,7 @@ export class UniversalToolEngine {
         const serialized = typeof payload.data === "string" ? payload.data : JSON.stringify(payload.data ?? null);
         const bytesLen = new TextEncoder().encode(serialized).length;
         if (state && state.outputBytesUsed + bytesLen > budget.maxOutputBytes) {
+          await finalizeAuth("completed", undefined, "budget_bytes");
           return finish("budget_exceeded", {
             source: desc.source,
             sourceId: desc.sourceId,
@@ -607,6 +747,7 @@ export class UniversalToolEngine {
           verified: payload.verified ?? true,
           executesCode: Boolean(desc.executesCode),
         });
+        await finalizeAuth("completed", res.evidence.outputDigest);
         if (state && request.idempotencyKey && desc.idempotent) {
           state.idempotencyCache.set(request.idempotencyKey, res);
         }
@@ -615,25 +756,33 @@ export class UniversalToolEngine {
 
       lastError = outcome.error;
       if (outcome.kind === "cancelled") {
+        await finalizeAuth(isSensitiveWrite ? "uncertain" : "failed", undefined, "cancelled");
         return finish("cancelled", {
           source: desc.source,
           sourceId: desc.sourceId,
           attempts: attempt,
-          error: "Tool execution cancelled.",
-          errorCode: "cancelled",
-          summary: "Cancelled by caller.",
+          error: isSensitiveWrite
+            ? "Tool execution cancelled; outcome may be uncertain — do not auto-retry."
+            : "Tool execution cancelled.",
+          errorCode: isSensitiveWrite ? "uncertain_outcome" : "cancelled",
+          summary: isSensitiveWrite ? "Cancelled with uncertain outcome." : "Cancelled by caller.",
         });
       }
       if (outcome.kind === "timeout") {
         if (attempt < maxAttempts) continue;
+        await finalizeAuth(isSensitiveWrite ? "uncertain" : "failed", undefined, "timeout");
         return finish("timeout", {
           source: desc.source,
           sourceId: desc.sourceId,
           attempts: attempt,
-          retryable: true,
-          error: `Tool "${desc.name}" timed out after ${desc.timeoutMs}ms.`,
-          errorCode: "timeout",
-          summary: `Timed out after ${desc.timeoutMs}ms.`,
+          retryable: !isSensitiveWrite,
+          error: isSensitiveWrite
+            ? `Tool "${desc.name}" timed out after ${desc.timeoutMs}ms; outcome is uncertain — do not auto-retry.`
+            : `Tool "${desc.name}" timed out after ${desc.timeoutMs}ms.`,
+          errorCode: isSensitiveWrite ? "uncertain_outcome" : "timeout",
+          summary: isSensitiveWrite
+            ? `Timed out with uncertain outcome after ${desc.timeoutMs}ms.`
+            : `Timed out after ${desc.timeoutMs}ms.`,
         });
       }
       if (attempt < maxAttempts && isRetryableError(outcome.error)) {
@@ -644,13 +793,19 @@ export class UniversalToolEngine {
     }
 
     const msg = lastError instanceof Error ? lastError.message : "Tool execution failed.";
+    const uncertainErr = isSensitiveWrite && isRetryableError(lastError);
+    await finalizeAuth(
+      uncertainErr ? "uncertain" : "failed",
+      undefined,
+      uncertainErr ? "uncertain_outcome" : "execution_error",
+    );
     return finish("error", {
       source: desc.source,
       sourceId: desc.sourceId,
       attempts: maxAttempts,
-      retryable: isRetryableError(lastError),
+      retryable: !isSensitiveWrite && isRetryableError(lastError),
       error: redactSensitiveText(msg, 240),
-      errorCode: "execution_error",
+      errorCode: uncertainErr ? "uncertain_outcome" : "execution_error",
       summary: redactSensitiveText(msg, 180),
       executesCode: Boolean(desc.executesCode),
     });

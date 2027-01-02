@@ -50,6 +50,38 @@ export interface RuntimeSSEEvent {
   lifecycle?: string;
   replanReason?: string;
   evidenceCount?: number;
+  route?: {
+    routeId?: string;
+    category: string;
+    complexity?: string;
+    pipeline: string;
+    engine?: string;
+    selectedModel: string | null;
+    selectedLabel?: string | null;
+    excludedCount?: number;
+    routingOverheadMs?: number;
+  };
+  grounding?: {
+    total: number;
+    verified: number;
+    groundedPct: number;
+    ungroundedCount: number;
+  };
+  trace?: {
+    runId: string;
+    durationMs: number;
+    modelUsed: string | null;
+    category: string;
+    pipeline: string;
+    fallbacksUsed?: number;
+    routingOverheadMs?: number;
+    rounds?: number;
+    replans?: number;
+    writesExecuted?: number;
+    writesBlocked?: number;
+    verifiedEvidenceCount?: number;
+    groundedPct?: number;
+  };
   plan?: Array<{
     id: string;
     title: string;

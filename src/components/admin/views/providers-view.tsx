@@ -79,6 +79,26 @@ interface ProvidersPayload {
     fallbacks: number;
     ema_latency_ms: number | null;
   }>;
+  routeDiagnostics?: {
+    engine: string;
+    version: string;
+    freeOnly: boolean;
+    cachedModels: number;
+    cacheSource: string;
+    trackedEntries: Array<{
+      modelId: string;
+      category: string;
+      attempts: number;
+      successes: number;
+      errors: number;
+      rateLimits: number;
+      fallbacks: number;
+      emaLatencyMs: number | null;
+      consecutiveFailures: number;
+      cooldownUntil: number;
+      circuitOpenUntil: number;
+    }>;
+  };
   usageByModel: Array<{
     model: string;
     provider: string;
@@ -524,6 +544,68 @@ export function ProvidersView({
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <section className="adm-card">
+            <div className="adm-card-head">
+              <div>
+                <h3>Live isolate route telemetry &amp; circuit breakers</h3>
+                <p className="adm-muted">
+                  In-memory routing snapshot for this worker isolate (zero prompts or secrets).
+                </p>
+              </div>
+              {data.routeDiagnostics && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <StatusBadge tone={data.routeDiagnostics.freeOnly ? "success" : "warn"}>
+                    {data.routeDiagnostics.freeOnly ? "Free-only guard" : "Unrestricted"}
+                  </StatusBadge>
+                  <StatusBadge tone="neutral">
+                    {data.routeDiagnostics.cachedModels} cached ({data.routeDiagnostics.cacheSource})
+                  </StatusBadge>
+                </div>
+              )}
+            </div>
+            {!data.routeDiagnostics || data.routeDiagnostics.trackedEntries.length === 0 ? (
+              <EmptyState
+                title="No isolate route entries yet"
+                description="Live cooldowns, circuit breakers, and fallback counts populate after requests run on this isolate."
+              />
+            ) : (
+              <div className="adm-table-wrap">
+                <table className="adm-table">
+                  <thead>
+                    <tr>
+                      <th>Model</th>
+                      <th>Category</th>
+                      <th>Health</th>
+                      <th>OK / Total</th>
+                      <th>429 / Fallbacks</th>
+                      <th>EMA latency</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.routeDiagnostics.trackedEntries.map((e) => {
+                      const circuitOpen = e.circuitOpenUntil > 0 && e.circuitOpenUntil > e.cooldownUntil;
+                      const cooling = e.cooldownUntil > 0;
+                      const status = circuitOpen ? "Circuit open" : cooling ? "Cooldown" : e.consecutiveFailures > 0 ? "Degraded" : "Healthy";
+                      const tone = circuitOpen ? "danger" : cooling || e.consecutiveFailures > 0 ? "warn" : "success";
+                      return (
+                        <tr key={`${e.modelId}-${e.category}`}>
+                          <td className="adm-mono">{e.modelId}</td>
+                          <td>{e.category}</td>
+                          <td><StatusBadge tone={tone}>{status}</StatusBadge></td>
+                          <td className="adm-mono">{e.successes} / {e.attempts}</td>
+                          <td className="adm-mono">{e.rateLimits} / {e.fallbacks}</td>
+                          <td className="adm-mono">
+                            {e.emaLatencyMs !== null ? `${Math.round(e.emaLatencyMs)} ms` : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

@@ -9,12 +9,15 @@ import { sanitizeErrorMessage } from "@/server/intelligence";
 import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 import { UniversalToolEngine } from "@/server/tool-engine";
 import {
+  buildAgentBudgetScopeKey,
   claimPendingTaskForResume,
   consumeToolApproval,
   createToolApproval,
+  finalizeDurableToolExecution,
   getPendingTaskByApproval,
   recordApprovalExecutionStatus,
   recordToolAudit,
+  reserveDurableToolExecution,
   savePendingTask,
   updatePendingTaskStatus,
 } from "@/server/tool-governance-store";
@@ -82,9 +85,70 @@ export const POST = route(async (req) => {
     throw new Problem(403, `Tool "${approval.toolName}" is currently denied by your permission policy.`);
   }
 
+  const canResumePendingTask = Boolean(
+    pendingTask &&
+      pendingTask.status === "awaiting_approval" &&
+      pendingTask.remainingCalls.length > 0,
+  );
   if (pendingTask) {
     await claimPendingTaskForResume(id, pendingTask.id);
   }
+
+  const budgetScopeKey = buildAgentBudgetScopeKey({
+    conversationId: pendingTask?.conversationId ?? approval.conversationId,
+    promptId: pendingTask?.promptId,
+    taskId: approval.taskId,
+  });
+  const sharedPreAuthorize = (p: {
+    callId: string;
+    toolName: string;
+    source: "builtin" | "mcp" | "plugin";
+    sourceId?: string;
+    riskLevel: "low" | "medium" | "high" | "critical";
+    inputDigest: string;
+    idempotencyKey: string;
+    isWrite: boolean;
+    budgetCap: number;
+  }) =>
+    reserveDurableToolExecution({
+      userId: id,
+      scopeKey: budgetScopeKey,
+      idempotencyKey: p.idempotencyKey,
+      taskId: approval.taskId,
+      callId: p.callId,
+      toolName: p.toolName,
+      source: p.source,
+      sourceId: p.sourceId,
+      riskLevel: p.riskLevel,
+      inputDigest: p.inputDigest,
+      isWrite: p.isWrite,
+      budgetCap: p.budgetCap,
+    });
+  const sharedFinalizeAuth = async (p: {
+    reservationId: string;
+    status: "completed" | "failed" | "uncertain" | "denied";
+    outputDigest?: string;
+    errorCode?: string;
+  }) => {
+    const fin = await finalizeDurableToolExecution({
+      userId: id,
+      reservationId: p.reservationId,
+      status: p.status,
+      outputDigest: p.outputDigest,
+      errorCode: p.errorCode,
+    });
+    if (!fin.ok) {
+      void captureServerIncident({
+        title: "Tool pre-authorization finalization failed",
+        errorMessage: fin.error ?? "finalize_failed",
+        errorCode: "preauth_finalize_failed",
+        component: "tool-engine:approve",
+        category: "database",
+        severity: "high",
+        requestId: approval.taskId,
+      });
+    }
+  };
 
   const signal = AbortSignal.any([req.signal, AbortSignal.timeout(35_000)]);
   const exactApprovalKeys = new Set<string>([approval.approvalId]);
@@ -99,6 +163,7 @@ export const POST = route(async (req) => {
       callId: approval.approvalId,
       toolName: approval.toolName,
       args: approval.args,
+      idempotencyKey: `approval:${approval.approvalId}`,
     },
     {
       userId: id,
@@ -107,6 +172,11 @@ export const POST = route(async (req) => {
       signal,
       permissions,
       approvedCallKeys: exactApprovalKeys,
+      writeScopeKey: budgetScopeKey,
+      maxWrites: 2,
+      requirePreAuth: isSensitiveRisk,
+      preAuthorize: sharedPreAuthorize,
+      onFinalizeAuth: sharedFinalizeAuth,
       failClosedOnAuditError: isSensitiveRisk,
       onAudit: (ev) => recordToolAudit(id, approval.taskId, ev),
       onAuditError: (auditErr, ev) => {
@@ -147,7 +217,7 @@ export const POST = route(async (req) => {
   let nextPendingApproval: Record<string, unknown> | undefined;
 
   let continuationAuditFailed = false;
-  if (pendingTask && pendingTask.status === "awaiting_approval" && pendingTask.remainingCalls.length > 0 && result.status === "ok" && !signal.aborted) {
+  if (pendingTask && canResumePendingTask && result.status === "ok" && !signal.aborted) {
     const dag = await engine.executeDag(
       pendingTask.remainingCalls,
       {
@@ -156,6 +226,10 @@ export const POST = route(async (req) => {
         conversationId: pendingTask.conversationId,
         signal,
         permissions,
+        writeScopeKey: budgetScopeKey,
+        maxWrites: 2,
+        preAuthorize: sharedPreAuthorize,
+        onFinalizeAuth: sharedFinalizeAuth,
         failClosedOnAuditError: true,
         onApprovalRequired: async (nextAp, rawArgs, nextDigest) => {
           await createToolApproval(id, approval.taskId, nextAp, rawArgs, {
@@ -178,7 +252,7 @@ export const POST = route(async (req) => {
           });
         },
       },
-      { maxWrites: 1 },
+      { maxWrites: 2 },
     );
 
     if (continuationAuditFailed) {

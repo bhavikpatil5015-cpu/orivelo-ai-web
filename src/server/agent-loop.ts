@@ -43,6 +43,12 @@ export interface AgentLoopOptions {
   maxRounds?: number;
   /** Hard cap on write/high-risk tool executions allowed in this loop (0 = read-only). */
   maxWrites?: number;
+  /** Durable cross-request budget scope key (owner + conversation/prompt). */
+  writeScopeKey?: string;
+  /** Optional pre-execution authorization callback (defaults to durable ledger when writeScopeKey provided). */
+  preAuthorize?: import("./tool-engine.ts").ToolExecutionContext["preAuthorize"];
+  /** Optional outcome reconciliation callback for pre-authorized reservations. */
+  onFinalizeAuth?: import("./tool-engine.ts").ToolExecutionContext["onFinalizeAuth"];
   adaptiveRetrieval?: boolean;
   signal: AbortSignal;
   onEvent?: (event: AgentTaskEventPayload) => void;
@@ -160,12 +166,22 @@ export type AgentSafetyDecision =
 
 export function isWriteOrHighRiskTool(desc: ToolDescriptor | undefined): boolean {
   if (!desc) return false;
-  return (
+  if (
     desc.capabilities.includes("write") ||
+    desc.capabilities.includes("delete") ||
+    desc.capabilities.includes("execute") ||
+    desc.capabilities.includes("payment") ||
     desc.riskLevel === "high" ||
     desc.riskLevel === "critical" ||
     Boolean(desc.executesCode)
-  );
+  ) {
+    return true;
+  }
+  // Treat external MCP/plugin tools as potentially mutating unless strictly verified read-only.
+  if (desc.source === "mcp" || desc.source === "plugin") {
+    return !isReadOnlyRetrievalTool(desc);
+  }
+  return false;
 }
 
 function collectVerifiedToolOutputs(results: ToolExecutionResult[]): string[] {
@@ -443,6 +459,11 @@ export async function runAutonomousAgentLoop(
         signal: opts.signal,
         permissions: opts.permissions,
         approvedCallKeys: opts.approvedCallKeys,
+        writeScopeKey: opts.writeScopeKey,
+        requireReadOnly: correctiveReadOnly,
+        maxWrites: writeBudgetCap !== undefined ? Math.max(0, writeBudgetCap - writesExecuted) : undefined,
+        preAuthorize: opts.preAuthorize,
+        onFinalizeAuth: opts.onFinalizeAuth,
         onApprovalRequired: async (approval, rawArgs, inputDigest) => {
           await createToolApproval(opts.userId, opts.taskId, approval, rawArgs, {
             inputDigest,
@@ -507,6 +528,12 @@ export async function runAutonomousAgentLoop(
           if (isWriteOrHighRiskTool(opts.engine.get(r.toolName)?.descriptor)) {
             writesExecuted += 1;
           }
+        } else if (
+          r.errorCode === "uncertain_outcome" ||
+          r.errorCode === "uncertain_outcome_duplicate"
+        ) {
+          // Never auto-retry writes whose external outcome is uncertain.
+          nonRetryableFailedFingerprints.add(fp);
         } else if (!r.retryable && r.status !== "timeout" && r.status !== "approval_required") {
           nonRetryableFailedFingerprints.add(fp);
         }

@@ -82,15 +82,328 @@ const MEM_APPROVALS = new Map<string, StoredApproval>();
 const MEM_PENDING_TASKS = new Map<string, StoredPendingTask>();
 const MEM_AUDIT: Array<ToolExecutionEvidence & { userId: string; taskId?: string }> = [];
 const MEM_ARTIFACTS = new Map<string, StoredArtifact>();
+const MEM_WRITE_RESERVATIONS = new Map<string, DurableWriteReservation>();
+const MEM_AUTH_LEDGER: DurableAuthLedgerEntry[] = [];
 const MAX_MEM_AUDIT = 256;
+const MAX_MEM_LEDGER = 512;
 const MAX_ARTIFACT_BYTES = 512 * 1024;
 const DEFAULT_ARTIFACT_TTL_HOURS = 24 * 7; // 7 days
+
+export interface DurableWriteReservation {
+  id: string;
+  userId: string;
+  scopeKey: string;
+  idempotencyKey: string;
+  taskId: string;
+  callId: string;
+  toolName: string;
+  source: ToolPendingApproval["source"];
+  sourceId?: string;
+  riskLevel: ToolPendingApproval["riskLevel"];
+  inputDigest: string;
+  countsTowardBudget: boolean;
+  budgetCap: number;
+  status: "authorized" | "completed" | "failed" | "uncertain" | "denied";
+  outputDigest?: string;
+  errorCode?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DurableAuthLedgerEntry {
+  seq: number;
+  reservationId?: string;
+  eventKind: "preauth" | "outcome" | "denied";
+  userId: string;
+  scopeKey: string;
+  taskId: string;
+  callId: string;
+  toolName: string;
+  source: ToolPendingApproval["source"];
+  sourceId?: string;
+  riskLevel: ToolPendingApproval["riskLevel"];
+  inputDigest: string;
+  outputDigest?: string;
+  status: DurableWriteReservation["status"];
+  errorCode?: string;
+  createdAt: string;
+}
+
+export interface ReserveToolExecutionInput {
+  userId: string;
+  scopeKey: string;
+  idempotencyKey: string;
+  taskId: string;
+  callId: string;
+  toolName: string;
+  source: ToolPendingApproval["source"];
+  sourceId?: string;
+  riskLevel: ToolPendingApproval["riskLevel"];
+  inputDigest: string;
+  isWrite: boolean;
+  budgetCap: number;
+}
+
+export type ReserveToolExecutionResult =
+  | { ok: true; reservationId: string; used: number; cap: number }
+  | {
+      ok: false;
+      code:
+        | "budget_writes"
+        | "duplicate_execution"
+        | "uncertain_outcome_duplicate"
+        | "invalid_preauth_request"
+        | "preauth_unavailable";
+      duplicate?: boolean;
+      reservationId?: string;
+      existingStatus?: string;
+      used?: number;
+      cap?: number;
+      error?: string;
+    };
+
+/**
+ * Builds a stable, owner-scoped budget key shared across retries, follow-up
+ * Worker isolates, and approval continuations for the same user prompt.
+ */
+export function buildAgentBudgetScopeKey(params: {
+  conversationId?: string;
+  promptId?: string;
+  taskId: string;
+}): string {
+  const clean = (s: string) => s.replace(/[^a-zA-Z0-9._:-]/g, "_").slice(0, 72);
+  if (params.conversationId && params.promptId) {
+    return `conv:${clean(params.conversationId)}:prompt:${clean(params.promptId)}`;
+  }
+  if (params.conversationId) {
+    return `conv:${clean(params.conversationId)}:task:${clean(params.taskId)}`;
+  }
+  return `task:${clean(params.taskId)}`;
+}
 
 export function resetGovernanceStoreForTests(): void {
   MEM_APPROVALS.clear();
   MEM_PENDING_TASKS.clear();
   MEM_AUDIT.length = 0;
   MEM_ARTIFACTS.clear();
+  MEM_WRITE_RESERVATIONS.clear();
+  MEM_AUTH_LEDGER.length = 0;
+}
+
+function appendMemLedger(entry: Omit<DurableAuthLedgerEntry, "seq" | "createdAt">): void {
+  MEM_AUTH_LEDGER.push({
+    ...entry,
+    seq: MEM_AUTH_LEDGER.length + 1,
+    createdAt: new Date().toISOString(),
+  });
+  if (MEM_AUTH_LEDGER.length > MAX_MEM_LEDGER) {
+    MEM_AUTH_LEDGER.splice(0, MEM_AUTH_LEDGER.length - MAX_MEM_LEDGER);
+  }
+}
+
+/**
+ * Atomically reserves a cross-request write-budget slot AND appends an immutable
+ * pre-execution authorization entry BEFORE any sensitive tool handler runs.
+ * Fails closed when durable storage is unavailable or migration is pending.
+ */
+export async function reserveDurableToolExecution(
+  input: ReserveToolExecutionInput,
+): Promise<ReserveToolExecutionResult> {
+  const cap = Math.max(0, Math.min(50, Math.floor(input.budgetCap)));
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { data, error } = await db.rpc("reserve_agent_tool_execution", {
+      p_user_id: input.userId,
+      p_scope_key: input.scopeKey.slice(0, 200),
+      p_idempotency_key: input.idempotencyKey.slice(0, 200),
+      p_task_id: input.taskId.slice(0, 128),
+      p_call_id: input.callId.slice(0, 128),
+      p_tool_name: input.toolName.slice(0, 128),
+      p_source: input.source,
+      p_source_id: input.sourceId?.slice(0, 64) ?? null,
+      p_risk_level: input.riskLevel,
+      p_input_digest: input.inputDigest,
+      p_is_write: input.isWrite,
+      p_budget_cap: cap,
+    });
+    if (error) throw durableStorageError("tool authorization ledger", error);
+    const res = (data ?? {}) as Record<string, unknown>;
+    if (res.ok === true && typeof res.reservation_id === "string") {
+      return {
+        ok: true,
+        reservationId: res.reservation_id,
+        used: Number(res.used ?? 0),
+        cap: Number(res.cap ?? cap),
+      };
+    }
+    const code = String(res.code ?? "preauth_unavailable") as Exclude<
+      ReserveToolExecutionResult,
+      { ok: true }
+    >["code"];
+    return {
+      ok: false,
+      code,
+      duplicate: Boolean(res.duplicate),
+      reservationId: typeof res.reservation_id === "string" ? res.reservation_id : undefined,
+      existingStatus: typeof res.existing_status === "string" ? res.existing_status : undefined,
+      used: typeof res.used === "number" ? res.used : undefined,
+      cap: typeof res.cap === "number" ? res.cap : cap,
+    };
+  }
+
+  requireTestMemoryFallback("tool authorization ledger");
+  if (!/^[0-9a-f]{64}$/.test(input.inputDigest)) {
+    return { ok: false, code: "invalid_preauth_request" };
+  }
+  const compositeKey = `${input.userId}\0${input.scopeKey}\0${input.idempotencyKey}`;
+  const existing = MEM_WRITE_RESERVATIONS.get(compositeKey);
+  if (existing) {
+    const code =
+      existing.status === "uncertain" ? "uncertain_outcome_duplicate" : "duplicate_execution";
+    appendMemLedger({
+      reservationId: existing.id,
+      eventKind: "denied",
+      userId: input.userId,
+      scopeKey: input.scopeKey,
+      taskId: input.taskId,
+      callId: input.callId,
+      toolName: input.toolName,
+      source: input.source,
+      sourceId: input.sourceId,
+      riskLevel: input.riskLevel,
+      inputDigest: input.inputDigest,
+      status: "denied",
+      errorCode: code,
+    });
+    return {
+      ok: false,
+      code,
+      duplicate: true,
+      reservationId: existing.id,
+      existingStatus: existing.status,
+    };
+  }
+
+  let used = 0;
+  for (const r of MEM_WRITE_RESERVATIONS.values()) {
+    if (
+      r.userId === input.userId &&
+      r.scopeKey === input.scopeKey &&
+      r.countsTowardBudget &&
+      (r.status === "authorized" ||
+        r.status === "completed" ||
+        r.status === "failed" ||
+        r.status === "uncertain")
+    ) {
+      used += 1;
+    }
+  }
+  if (input.isWrite && used >= cap) {
+    appendMemLedger({
+      eventKind: "denied",
+      userId: input.userId,
+      scopeKey: input.scopeKey,
+      taskId: input.taskId,
+      callId: input.callId,
+      toolName: input.toolName,
+      source: input.source,
+      sourceId: input.sourceId,
+      riskLevel: input.riskLevel,
+      inputDigest: input.inputDigest,
+      status: "denied",
+      errorCode: "budget_writes",
+    });
+    return { ok: false, code: "budget_writes", used, cap };
+  }
+
+  const now = new Date().toISOString();
+  const reservationId = crypto.randomUUID();
+  MEM_WRITE_RESERVATIONS.set(compositeKey, {
+    id: reservationId,
+    userId: input.userId,
+    scopeKey: input.scopeKey,
+    idempotencyKey: input.idempotencyKey,
+    taskId: input.taskId,
+    callId: input.callId,
+    toolName: input.toolName,
+    source: input.source,
+    sourceId: input.sourceId,
+    riskLevel: input.riskLevel,
+    inputDigest: input.inputDigest,
+    countsTowardBudget: input.isWrite,
+    budgetCap: cap,
+    status: "authorized",
+    createdAt: now,
+    updatedAt: now,
+  });
+  appendMemLedger({
+    reservationId,
+    eventKind: "preauth",
+    userId: input.userId,
+    scopeKey: input.scopeKey,
+    taskId: input.taskId,
+    callId: input.callId,
+    toolName: input.toolName,
+    source: input.source,
+    sourceId: input.sourceId,
+    riskLevel: input.riskLevel,
+    inputDigest: input.inputDigest,
+    status: "authorized",
+  });
+  return { ok: true, reservationId, used: input.isWrite ? used + 1 : used, cap };
+}
+
+export async function finalizeDurableToolExecution(params: {
+  userId: string;
+  reservationId: string;
+  status: "completed" | "failed" | "uncertain" | "denied";
+  outputDigest?: string;
+  errorCode?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const { data, error } = await db.rpc("finalize_agent_tool_execution", {
+      p_user_id: params.userId,
+      p_reservation_id: params.reservationId,
+      p_status: params.status,
+      p_output_digest: params.outputDigest ?? null,
+      p_error_code: params.errorCode?.slice(0, 80) ?? null,
+    });
+    if (error) return { ok: false, error: durableStorageError("tool authorization ledger", error).message };
+    const res = (data ?? {}) as Record<string, unknown>;
+    return res.ok === true ? { ok: true } : { ok: false, error: String(res.code ?? "finalize_failed") };
+  }
+  requireTestMemoryFallback("tool authorization ledger");
+  for (const r of MEM_WRITE_RESERVATIONS.values()) {
+    if (r.id === params.reservationId && r.userId === params.userId && r.status === "authorized") {
+      r.status = params.status;
+      r.outputDigest = params.outputDigest;
+      r.errorCode = params.errorCode;
+      r.updatedAt = new Date().toISOString();
+      appendMemLedger({
+        reservationId: r.id,
+        eventKind: "outcome",
+        userId: r.userId,
+        scopeKey: r.scopeKey,
+        taskId: r.taskId,
+        callId: r.callId,
+        toolName: r.toolName,
+        source: r.source,
+        sourceId: r.sourceId,
+        riskLevel: r.riskLevel,
+        inputDigest: r.inputDigest,
+        outputDigest: params.outputDigest,
+        status: params.status,
+        errorCode: params.errorCode,
+      });
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: "reservation_not_authorized" };
+}
+
+export function getAuthLedgerForTests(userId: string): DurableAuthLedgerEntry[] {
+  return MEM_AUTH_LEDGER.filter((e) => e.userId === userId).map((e) => ({ ...e }));
 }
 
 function shouldUseSupabase(): boolean {
@@ -602,12 +915,21 @@ export async function saveGeneratedArtifact(
 
 export async function deleteOwnedArtifact(userId: string, id: string): Promise<boolean> {
   if (shouldUseSupabase()) {
-    const { error, count } = await (await getDb())
+    const db = await getDb();
+    const { error, count } = await db
       .from("agent_artifacts")
       .delete({ count: "exact" })
       .eq("id", id)
       .eq("user_id", userId);
     if (error) throw durableStorageError("artifacts", error);
+    // Clean up any indexed RAG chunks for this artifact (safe if migration is pending).
+    await db
+      .from("rag_chunks")
+      .delete()
+      .eq("user_id", userId)
+      .eq("source_kind", "artifact")
+      .eq("source_id", id)
+      .then(() => undefined, () => undefined);
     const local = MEM_ARTIFACTS.get(id);
     if (local && local.userId === userId) MEM_ARTIFACTS.delete(id);
     return (count ?? 0) > 0;
