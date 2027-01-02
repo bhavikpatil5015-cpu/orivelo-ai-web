@@ -9,6 +9,7 @@ import { sanitizeErrorMessage } from "@/server/intelligence";
 import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 import { UniversalToolEngine } from "@/server/tool-engine";
 import {
+  claimPendingTaskForResume,
   consumeToolApproval,
   createToolApproval,
   getPendingTaskByApproval,
@@ -82,7 +83,7 @@ export const POST = route(async (req) => {
   }
 
   if (pendingTask) {
-    await updatePendingTaskStatus(id, pendingTask.id, { status: "resuming" }).catch(() => {});
+    await claimPendingTaskForResume(id, pendingTask.id);
   }
 
   const signal = AbortSignal.any([req.signal, AbortSignal.timeout(35_000)]);
