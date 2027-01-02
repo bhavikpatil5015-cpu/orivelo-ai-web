@@ -479,6 +479,53 @@ export async function updatePendingTaskStatus(
   }
 }
 
+/**
+ * Auto-expires unanswered pending approvals and pending tasks for a conversation
+ * when a new user turn begins, preventing stale approvals from lingering.
+ */
+export async function expirePendingApprovalsForConversation(
+  userId: string,
+  conversationId: string,
+): Promise<number> {
+  const now = new Date().toISOString();
+  if (shouldUseSupabase()) {
+    const db = await getDb();
+    const [{ count: apCount, error: apErr }, { error: ptErr }] = await Promise.all([
+      db
+        .from("tool_approvals")
+        .update({ status: "expired", decided_at: now }, { count: "exact" })
+        .eq("user_id", userId)
+        .eq("conversation_id", conversationId)
+        .eq("status", "pending"),
+      db
+        .from("agent_pending_tasks")
+        .update({ status: "expired", updated_at: now })
+        .eq("user_id", userId)
+        .eq("conversation_id", conversationId)
+        .eq("status", "awaiting_approval"),
+    ]);
+    if (apErr) throw durableStorageError("tool approvals", apErr);
+    if (ptErr) throw durableStorageError("pending tasks", ptErr);
+    return apCount ?? 0;
+  }
+  requireTestMemoryFallback("tool approvals");
+  let expiredCount = 0;
+  for (const ap of MEM_APPROVALS.values()) {
+    if (ap.userId === userId && ap.conversationId === conversationId && ap.status === "pending") {
+      ap.status = "expired";
+      ap.decidedAt = now;
+      expiredCount += 1;
+    }
+  }
+  for (const pt of MEM_PENDING_TASKS.values()) {
+    if (pt.userId === userId && pt.conversationId === conversationId && pt.status === "awaiting_approval") {
+      pt.status = "expired";
+      pt.updatedAt = now;
+    }
+  }
+  return expiredCount;
+}
+
 export async function saveGeneratedArtifact(
   userId: string,
   input: { taskId?: string; name: string; mimeType: string; contentText: string },

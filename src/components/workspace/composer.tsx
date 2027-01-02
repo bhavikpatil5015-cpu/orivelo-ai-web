@@ -29,7 +29,7 @@ function Attachments({
 }) {
   if (!files.length) return null;
   return (
-    <div className="composer-attachments" aria-label="Attached files">
+    <div className="composer-attachments" aria-label="Attached files" aria-live="polite">
       {files.map((f, i) => (
         <span className="attachment" key={`${f.name}-${f.size}-${i}`}>
           <Paperclip size={11} aria-hidden="true" />
@@ -123,7 +123,7 @@ export function Composer({
 
   return (
     <div className="composer">
-      <div className="composer-box cmp-unified">
+      <div className="composer-box cmp-unified" aria-busy={busy}>
         <Attachments files={files} setFiles={setFiles} />
         <textarea
           ref={textareaRef}
@@ -156,6 +156,7 @@ export function Composer({
             <input
               ref={fileRef}
               type="file"
+              aria-label="Choose files to attach"
               accept={ACCEPT_ATTR}
               multiple
               hidden

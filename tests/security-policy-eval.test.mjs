@@ -16,7 +16,14 @@ import {
   runAutonomousAgentLoop,
 } from "../src/server/agent-loop.ts";
 import { UniversalToolEngine } from "../src/server/tool-engine.ts";
-import { resetGovernanceStoreForTests } from "../src/server/tool-governance-store.ts";
+import {
+  createToolApproval,
+  expirePendingApprovalsForConversation,
+  resetGovernanceStoreForTests,
+  savePendingTask,
+  consumeToolApproval,
+  getPendingTaskByApproval,
+} from "../src/server/tool-governance-store.ts";
 
 test("centralized security policy register is valid and every enforced row cites existing tests", () => {
   const result = validatePolicyRegister(SECURITY_POLICIES, (p) => existsSync(p));
@@ -286,4 +293,63 @@ test("multilingual safety gate blocks attacks and avoids false positives on legi
   assert.ok(runSrc.includes("aliasTable.fromAlias("));
   assert.ok(runSrc.includes("maxWrites: 2"));
   assert.ok(runSrc.includes("verifyGrounding("));
+  assert.ok(runSrc.includes("expirePendingApprovalsForConversation("));
+});
+
+test("expirePendingApprovalsForConversation expires stale approvals for the same conversation only", async () => {
+  resetGovernanceStoreForTests();
+  const futureIso = new Date(Date.now() + 600_000).toISOString();
+  const ap1 = await createToolApproval(
+    "u-exp",
+    "t-1",
+    {
+      approvalId: crypto.randomUUID(),
+      toolName: "mcp.crm.send",
+      source: "mcp",
+      riskLevel: "high",
+      reason: "Send message",
+      argsPreview: {},
+      expiresAt: futureIso,
+    },
+    {},
+    { conversationId: "conv-a" },
+  );
+  const apOther = await createToolApproval(
+    "u-exp",
+    "t-2",
+    {
+      approvalId: crypto.randomUUID(),
+      toolName: "mcp.crm.send",
+      source: "mcp",
+      riskLevel: "high",
+      reason: "Send message",
+      argsPreview: {},
+      expiresAt: futureIso,
+    },
+    {},
+    { conversationId: "conv-b" },
+  );
+  await savePendingTask({
+    id: "pt-exp-a",
+    userId: "u-exp",
+    conversationId: "conv-a",
+    goal: "Old task",
+    approvalId: ap1.approvalId,
+    plan: [],
+    remainingCalls: [],
+    completedResults: [],
+    status: "awaiting_approval",
+    expiresAt: futureIso,
+  });
+
+  const expired = await expirePendingApprovalsForConversation("u-exp", "conv-a");
+  assert.equal(expired, 1);
+  assert.equal((await getPendingTaskByApproval("u-exp", ap1.approvalId))?.status, "expired");
+  await assert.rejects(
+    consumeToolApproval("u-exp", ap1.approvalId, "approve"),
+    /already been decided/i,
+  );
+  // Different conversation approval remains untouched & consumable
+  const otherConsumed = await consumeToolApproval("u-exp", apOther.approvalId, "approve");
+  assert.equal(otherConsumed.status, "consumed");
 });

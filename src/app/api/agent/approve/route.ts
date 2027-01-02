@@ -138,7 +138,7 @@ export const POST = route(async (req) => {
   const continuationResults: Array<{ toolName: string; status: string; summary: string }> = [];
   let nextPendingApproval: Record<string, unknown> | undefined;
 
-  if (pendingTask && pendingTask.remainingCalls.length > 0 && result.status === "ok" && !signal.aborted) {
+  if (pendingTask && pendingTask.status === "awaiting_approval" && pendingTask.remainingCalls.length > 0 && result.status === "ok" && !signal.aborted) {
     const dag = await engine.executeDag(pendingTask.remainingCalls, {
       userId: id,
       taskId: approval.taskId,

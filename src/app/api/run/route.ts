@@ -44,7 +44,10 @@ import { registerUserMcpTools } from "@/server/mcp-store";
 import { retrieveSemanticMemory, retrieveDocumentContext } from "@/server/semantic-rag";
 import { registerUserPluginTools } from "@/server/plugin-store";
 import { UniversalToolEngine } from "@/server/tool-engine";
-import { savePendingTask } from "@/server/tool-governance-store";
+import {
+  expirePendingApprovalsForConversation,
+  savePendingTask,
+} from "@/server/tool-governance-store";
 import {
   reserve,
   finish,
@@ -294,6 +297,17 @@ export const POST = route(async (req) => {
   }
 
   const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
+
+  // Auto-expire unanswered approvals from prior turns in this conversation.
+  void expirePendingApprovalsForConversation(id, input.conversation).catch((err) => {
+    logDiagnosticEvent("warn", {
+      scope: "run",
+      event: "stale_approval_expire_failed",
+      requestId: key,
+      errorCode: err instanceof Problem ? (err.code ?? "approval_expire_failed") : "approval_expire_failed",
+      errorCategory: err instanceof Error ? err.name : "UnknownError",
+    });
+  });
 
   await reserve(id, key, input.kind);
 

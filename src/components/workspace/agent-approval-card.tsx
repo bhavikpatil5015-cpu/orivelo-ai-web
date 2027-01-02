@@ -110,7 +110,7 @@ export function AgentApprovalCard({
         </strong>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {!outcome && !expired && remainingSec !== null && (
-            <span className="muted" style={{ fontSize: 11.5 }}>
+            <span className="muted" aria-live="off" style={{ fontSize: 11.5 }}>
               {remainingSec >= 60 ? `${Math.ceil(remainingSec / 60)}m left` : `${remainingSec}s left`}
             </span>
           )}
@@ -169,25 +169,27 @@ export function AgentApprovalCard({
           )}
         </div>
       ) : expired ? (
-        <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+        <p className="muted" role="status" style={{ margin: 0, fontSize: 12.5 }}>
           This single-use approval request has expired. Re-run the task to request a new one.
         </p>
       ) : (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           <Button
             size="sm"
+            aria-label={`Approve and run ${approval.toolName} once (${approval.riskLevel} risk)`}
             disabled={busy || !userId}
             onClick={() => void decide("approve")}
           >
-            <Check size={13} /> {busy ? "Working…" : "Approve & Run Once"}
+            <Check size={13} aria-hidden="true" /> {busy ? "Working…" : "Approve & Run Once"}
           </Button>
           <Button
             variant="outline"
             size="sm"
+            aria-label={`Deny ${approval.toolName}`}
             disabled={busy || !userId}
             onClick={() => void decide("deny")}
           >
-            <X size={13} /> Deny
+            <X size={13} aria-hidden="true" /> Deny
           </Button>
         </div>
       )}

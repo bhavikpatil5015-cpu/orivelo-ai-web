@@ -126,14 +126,22 @@ function numbersEqual(a: number, b: number): boolean {
  * Verifies every extracted number and structured identifier in `answer` against
  * the supplied `evidence` list (all tool outputs + the user's message).
  */
+const MAX_GROUNDING_TEXT_LEN = 64_000;
+
 export function verifyGrounding(
   answer: string,
   evidence: readonly string[],
   options: GroundingOptions = {},
 ): GroundingReport {
   const minBareInteger = options.minBareInteger ?? 10;
-  const decodedEvidence = evidence.map((e) => decodeJsonUnicodeEscapes(e));
-  const combinedEvidence = decodedEvidence.join("\n");
+  const boundedAnswer =
+    answer.length > MAX_GROUNDING_TEXT_LEN ? answer.slice(0, MAX_GROUNDING_TEXT_LEN) : answer;
+  const decodedEvidence = evidence.map((e) =>
+    decodeJsonUnicodeEscapes(
+      e.length > MAX_GROUNDING_TEXT_LEN ? e.slice(0, MAX_GROUNDING_TEXT_LEN) : e,
+    ),
+  );
+  const combinedEvidence = decodedEvidence.join("\n").slice(0, MAX_GROUNDING_TEXT_LEN * 2);
   const evidenceLower = combinedEvidence.toLowerCase();
 
   // Build evidence numeric pool (includes unformatted & comma-stripped numbers)
@@ -149,7 +157,7 @@ export function verifyGrounding(
   const items: GroundingItem[] = [];
   const seen = new Set<string>();
 
-  for (const num of extractNumbers(answer, minBareInteger)) {
+  for (const num of extractNumbers(boundedAnswer, minBareInteger)) {
     const norm = String(num.value);
     const key = `number:${norm}`;
     if (seen.has(key)) continue;
@@ -158,7 +166,7 @@ export function verifyGrounding(
     items.push({ kind: "number", raw: num.raw, normalized: norm, grounded });
   }
 
-  for (const id of extractIdentifiers(answer, options.idPattern)) {
+  for (const id of extractIdentifiers(boundedAnswer, options.idPattern)) {
     const norm = id.toLowerCase();
     const key = `identifier:${norm}`;
     if (seen.has(key)) continue;
