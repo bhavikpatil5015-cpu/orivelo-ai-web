@@ -65,9 +65,6 @@ export function detectLanguageFromHint(filenameOrLang: string, code: string): st
       /* not valid json */
     }
   }
-  if (/\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE TABLE|ALTER TABLE)\b/i.test(code)) {
-    return "sql";
-  }
   if (/^\s*def\s+\w+\s*\(|^\s*from\s+[\w.]+\s+import\s+/m.test(code)) return "python";
   if (
     /\b(?:interface\s+[A-Z]\w*|type\s+[A-Z]\w*\s*=|:\s*(?:string|number|boolean|unknown|any)\b|as\s+const\b)/.test(
@@ -85,6 +82,9 @@ export function detectLanguageFromHint(filenameOrLang: string, code: string): st
   }
   if (/^\s*package\s+\w+\b/m.test(code) && /\bfunc\s+/.test(code)) return "go";
   if (/\bfn\s+\w+\s*\(/.test(code) && /\blet\s+(?:mut\s+)?\w+/.test(code)) return "rust";
+  if (/\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE)\b/i.test(code)) {
+    return "sql";
+  }
   if (/^\s*(?:def |class |import )/m.test(code)) return "python";
   return "text";
 }
@@ -133,7 +133,7 @@ const SECURITY_RULES: ReadonlyArray<{
   },
   {
     id: "secret_literal",
-    re: /\b(?:sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|AKIA[0-9A-Z]{16}|sb_secret_[a-zA-Z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/g,
+    re: /\b(?:sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{12,}|sb_secret_[a-zA-Z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/g,
     severity: "critical",
     message: "Potential hardcoded credential or private key detected in source code.",
     suggestion: "Remove the secret immediately, rotate it, and read credentials from server environment/vault.",

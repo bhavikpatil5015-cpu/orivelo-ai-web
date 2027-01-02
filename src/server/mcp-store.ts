@@ -479,7 +479,16 @@ export async function updateMcpServer(
 ): Promise<McpServerPublic> {
   const existing = await getInternalServer(userId, patch.id);
   if (!existing) throw new Problem(404, "MCP server not found.");
-  if (patch.url) existing.url = validateMcpEndpointUrl(patch.url);
+  let originChanged = false;
+  if (patch.url) {
+    const validatedUrl = validateMcpEndpointUrl(patch.url);
+    try {
+      originChanged = new URL(validatedUrl).origin !== new URL(existing.url).origin;
+    } catch {
+      originChanged = true;
+    }
+    existing.url = validatedUrl;
+  }
   if (patch.name !== undefined) existing.name = patch.name;
   if (patch.transport !== undefined) existing.transport = patch.transport;
   if (patch.authType !== undefined) existing.authType = patch.authType;
@@ -490,7 +499,8 @@ export async function updateMcpServer(
   }
   if (patch.enabled !== undefined) existing.enabled = patch.enabled;
   if (patch.description !== undefined) existing.description = patch.description;
-  if (patch.clearAuth) {
+  // Never leak stored Bearer/OAuth credentials to a new origin after URL change.
+  if (patch.clearAuth || (originChanged && !(patch.authToken && patch.authToken.trim()))) {
     existing.encryptedAuth = undefined;
     existing.encryptedOAuthTokens = undefined;
     existing.oauthExpiresAt = null;
@@ -534,6 +544,13 @@ export async function refreshMcpServerHealth(
 ): Promise<{ server: McpServerPublic; latencyMs: number | null }> {
   const s = await getInternalServer(userId, id);
   if (!s) throw new Problem(404, "MCP server not found.");
+  let testHost: string | null = null;
+  try { testHost = new URL(s.url).hostname; } catch { testHost = null; }
+  if (await isIntegrationBlockedByAdmin("mcp", s.id, testHost)) {
+    throw new Problem(403, "This MCP integration is currently blocked by administrator policy.", {
+      code: "integration_blocked",
+    });
+  }
   try {
     let auth = await resolveCredentials(s, { fetchImpl: options.fetchImpl });
     let discovery;
@@ -600,14 +617,31 @@ export async function registerUserMcpTools(
   let toolCount = 0;
   const permissions: Record<string, ToolPermissionPolicy> = {};
 
-  for (const internal of internals) {
-    if (!internal.enabled) continue;
-    let host: string | null = null;
-    try { host = new URL(internal.url).hostname; } catch { host = null; }
-    if (await isIntegrationBlockedByAdmin("mcp", internal.id, host)) continue;
+  const enabledInternals = internals.filter((internal) => internal.enabled);
+  const blockFlags = await Promise.all(
+    enabledInternals.map(async (internal) => {
+      let host: string | null = null;
+      try { host = new URL(internal.url).hostname; } catch { host = null; }
+      return isIntegrationBlockedByAdmin("mcp", internal.id, host);
+    }),
+  );
+  const usedToolNames = new Set<string>();
+  const shortHash = async (value: string): Promise<string> => {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+    return [...new Uint8Array(buf)].slice(0, 4).map((b) => b.toString(16).padStart(2, "0")).join("");
+  };
+
+  for (let idx = 0; idx < enabledInternals.length; idx++) {
+    const internal = enabledInternals[idx]!;
+    if (blockFlags[idx]) continue;
     serverCount += 1;
     for (const tool of internal.tools) {
-      const fullName = sanitizeMcpToolName(internal.id, tool.name);
+      let fullName = sanitizeMcpToolName(internal.id, tool.name);
+      if (usedToolNames.has(fullName)) {
+        const suffix = await shortHash(`${internal.id}\0${tool.name}`);
+        fullName = `${fullName.slice(0, Math.max(1, 95 - suffix.length - 1))}_${suffix}`;
+      }
+      usedToolNames.add(fullName);
       const perm = internal.toolPermissions[tool.name] ?? internal.defaultPermission;
       permissions[fullName] = perm;
       const registered: RegisteredTool = {

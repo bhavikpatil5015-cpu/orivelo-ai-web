@@ -11,6 +11,10 @@ import {
 } from "./browser.ts";
 import { bytes, Problem } from "./security.ts";
 import { sanitizeErrorMessage } from "./intelligence.ts";
+import {
+  assessEvidenceSufficiency,
+  isNearDuplicate,
+} from "../lib/retrieval.ts";
 import type { Job } from "./agent.ts";
 import { z } from "zod";
 
@@ -458,6 +462,10 @@ export function deduplicateEvidence(items: Evidence[]): Evidence[] {
   for (const entry of classified) {
     if (seenUrls.has(entry.item.url)) continue;
     if (entry.print && seenPrints.has(entry.print)) continue;
+    // Collapse reposts/near-duplicates even when a site prepends a headline.
+    if (unique.some((prev) => isNearDuplicate(prev.item.text, entry.item.text, 0.72))) {
+      continue;
+    }
     seenUrls.add(entry.item.url);
     if (entry.print) seenPrints.add(entry.print);
     unique.push(entry);
@@ -878,6 +886,31 @@ export async function research(
             }
           }
           if (quota) await quota.record();
+          // Corrective RAG (CRAG): when live organic search returns hits that miss
+          // core query terms, run ONE targeted refinement retry and merge via dedup.
+          if (runSearch === search && !signal.aborted && res.length > 0 && !plan.urls.length) {
+            const sufficiency = assessEvidenceSufficiency(cleaned, res);
+            if (sufficiency.status === "insufficient" && sufficiency.refinedQueryHint) {
+              try {
+                enforceSearchQuota(scope);
+                if (quota) await quota.check();
+                send({ stage: "Refining search for stronger evidence" });
+                const retryHits = await runSearch(
+                  sufficiency.refinedQueryHint,
+                  signal,
+                  send,
+                  plan.browser,
+                  { maxResults: 4 },
+                );
+                if (quota) await quota.record();
+                if (retryHits.length) {
+                  res = deduplicateEvidence([...res, ...retryHits]);
+                }
+              } catch {
+                // Keep primary verified hits if corrective retry fails.
+              }
+            }
+          }
           // Phase 6.3: For comparison research that returned only 1 domain, run one
           // targeted independent-source Tavily query excluding that domain.
           if (plan.compare && !plan.urls.length && res.length > 0 && !signal.aborted) {
@@ -1053,6 +1086,16 @@ export async function research(
       throw new Problem(422, "Empty source excerpt.");
     onEvidence?.(evidence);
     const verification = computeEvidenceVerification(evidence);
+    const crag = assessEvidenceSufficiency(
+      plan.query,
+      evidence.map((e) => ({ url: e.url, title: e.title, text: e.passage })),
+    );
+    if (crag.status !== "sufficient") {
+      verification.outdatedWarnings = [
+        ...verification.outdatedWarnings,
+        `Evidence coverage note: ${crag.reason}`,
+      ].slice(0, 4);
+    }
     onVerification?.(verification);
     if (structured) return JSON.stringify({ evidence, verification });
     const sanitizeText = (value: string) =>

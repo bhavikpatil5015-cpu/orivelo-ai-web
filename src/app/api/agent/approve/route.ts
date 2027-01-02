@@ -4,6 +4,8 @@ import { registerBuiltinTools } from "@/server/builtin-tools";
 import { registerUserMcpTools } from "@/server/mcp-store";
 import { registerUserPluginTools } from "@/server/plugin-store";
 import { enforceAccessPolicies } from "@/server/admin/platform";
+import { captureServerIncident } from "@/server/admin/telemetry";
+import { sanitizeErrorMessage } from "@/server/intelligence";
 import { body, checkDistributedRateLimit, getClientIp, Problem, route } from "@/server/security";
 import { UniversalToolEngine } from "@/server/tool-engine";
 import {
@@ -15,6 +17,7 @@ import {
   savePendingTask,
   updatePendingTaskStatus,
 } from "@/server/tool-governance-store";
+import { checkSearchQuota, recordSearchUsage } from "@/server/usage";
 
 export const dynamic = "force-dynamic";
 
@@ -52,7 +55,10 @@ export const POST = route(async (req) => {
 
   // Re-build user-scoped tool engine and verify current policies before executing.
   const engine = new UniversalToolEngine();
-  registerBuiltinTools(engine);
+  registerBuiltinTools(engine, {
+    searchQuotaCheck: () => checkSearchQuota(id),
+    searchQuotaRecord: () => recordSearchUsage(id, approval.taskId),
+  });
   const [mcpReg, pluginReg] = await Promise.all([
     registerUserMcpTools(id, engine),
     registerUserPluginTools(id, engine),
@@ -78,6 +84,8 @@ export const POST = route(async (req) => {
     exactApprovalKeys.add(`${approval.toolName}:${approval.inputDigest}`);
   }
 
+  const isSensitiveRisk = approval.riskLevel === "high" || approval.riskLevel === "critical";
+  let auditIntegrityFailed = false;
   const result = await engine.executeOne(
     {
       callId: approval.approvalId,
@@ -91,11 +99,35 @@ export const POST = route(async (req) => {
       signal,
       permissions,
       approvedCallKeys: exactApprovalKeys,
+      failClosedOnAuditError: isSensitiveRisk,
       onAudit: (ev) => recordToolAudit(id, approval.taskId, ev),
+      onAuditError: (auditErr, ev) => {
+        auditIntegrityFailed = true;
+        void captureServerIncident({
+          title: "Tool audit log write failed",
+          errorMessage: sanitizeErrorMessage(auditErr),
+          errorCode: "tool_audit_write_failed",
+          component: `tool-engine:${ev.toolName}`,
+          category: "database",
+          severity: "high",
+          requestId: approval.taskId,
+        });
+      },
     },
   );
 
   await recordApprovalExecutionStatus(id, approval.approvalId, result.status).catch(() => {});
+
+  if (auditIntegrityFailed && isSensitiveRisk) {
+    if (pendingTask) {
+      await updatePendingTaskStatus(id, pendingTask.id, { status: "failed" }).catch(() => {});
+    }
+    throw new Problem(
+      503,
+      "Audit integrity check failed for this sensitive operation; result withheld.",
+      { code: "audit_integrity_failure" },
+    );
+  }
 
   const artifacts: Array<Record<string, unknown>> = [];
   if (result.status === "ok" && result.toolName === "document.generate" && result.data && typeof result.data === "object") {
@@ -121,6 +153,17 @@ export const POST = route(async (req) => {
         });
       },
       onAudit: (ev) => recordToolAudit(id, approval.taskId, ev),
+      onAuditError: (auditErr, ev) => {
+        void captureServerIncident({
+          title: "Tool audit log write failed",
+          errorMessage: sanitizeErrorMessage(auditErr),
+          errorCode: "tool_audit_write_failed",
+          component: `tool-engine:${ev.toolName}`,
+          category: "database",
+          severity: "high",
+          requestId: approval.taskId,
+        });
+      },
     });
 
     for (const r of dag.results.values()) {

@@ -6,7 +6,15 @@
  */
 
 import { z } from "zod";
-import { bloodPromptScore, bloodRedactScan } from "./blood/runtime.ts";
+import { bloodRedactScan } from "./blood/runtime.ts";
+import {
+  MULTILINGUAL_STOPWORDS,
+  computeBm25Scores,
+  cosineSimilarity,
+  isNearDuplicate,
+  reciprocalRankFusion,
+  tokenizeRetrievalText,
+} from "./retrieval.ts";
 
 export const memoryKindSchema = z.enum([
   "fact",
@@ -43,6 +51,7 @@ export interface MemoryRecord {
   source: "user" | "agent" | "conversation";
   createdAt: string;
   updatedAt: string;
+  embedding?: readonly number[];
 }
 
 export interface TaskWorkingMemory {
@@ -56,26 +65,8 @@ export interface TaskWorkingMemory {
   updatedAt: number;
 }
 
-const MEMORY_STOPWORDS = new Set([
-  "the", "and", "for", "that", "this", "with", "from", "have", "what", "when",
-  "where", "which", "who", "how", "why", "can", "could", "would", "should",
-  "you", "your", "are", "was", "were", "will", "not", "but", "about", "into",
-  "more", "some", "just", "like", "also", "then", "than", "them", "they",
-  "there", "here", "please", "want", "need", "help", "make", "give",
-  "do", "did", "does", "is", "in", "on", "at", "to", "of", "it", "my", "me",
-  "we", "no", "so", "if", "or", "an", "as", "be", "by", "am", "go", "up",
-  "he", "us", "hi", "ok", "yes", "get", "use", "set",
-]);
-
 export function tokenizeMemoryText(text: string): string[] {
-  return [
-    ...new Set(
-      text
-        .toLowerCase()
-        .match(/[\p{L}\p{M}\d]{2,}/gu)
-        ?.filter((t) => !MEMORY_STOPWORDS.has(t)) ?? [],
-    ),
-  ].slice(0, 32);
+  return [...new Set(tokenizeRetrievalText(text, 64))].slice(0, 32);
 }
 
 /**
@@ -83,7 +74,7 @@ export function tokenizeMemoryText(text: string): string[] {
  */
 export function containsPotentialSecret(text: string): boolean {
   if (bloodRedactScan(text) > 0) return true;
-  return /\b(?:sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{20,}|tvly-[a-z0-9_-]{10,}|sb_secret_|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----)\b/i.test(
+  return /\b(?:sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|tvly-[a-z0-9_-]{10,}|sb_secret_|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----)\b|(?:authorization:\s*basic\s+\S+|(?:password|passwd|client_secret|cookie)\s*[:=]\s*\S{6,})/i.test(
     text,
   );
 }
@@ -108,25 +99,58 @@ function extractBigrams(tokens: string[]): Set<string> {
 export function retrieveRelevantMemories(
   memories: readonly MemoryRecord[],
   query: string,
-  options: { maxItems?: number; maxChars?: number; now?: number } = {},
+  options: {
+    maxItems?: number;
+    maxChars?: number;
+    now?: number;
+    queryEmbedding?: readonly number[] | null;
+    alwaysIncludeKinds?: readonly MemoryKind[];
+  } = {},
 ): Array<MemoryRecord & { score: number }> {
   const maxItems = Math.max(1, Math.min(20, options.maxItems ?? 8));
   const maxChars = Math.max(200, Math.min(8000, options.maxChars ?? 1800));
   const now = options.now ?? Date.now();
+  const alwaysInclude = new Set<MemoryKind>(
+    options.alwaysIncludeKinds ?? ["constraint", "preference"],
+  );
   const qTokens = tokenizeMemoryText(query);
   const qBigrams = extractBigrams(qTokens);
+  const combinedTexts = memories.map((m) => `${m.content} ${m.tags.join(" ")}`);
+  const bm25Scores = qTokens.length > 0 ? computeBm25Scores(query, combinedTexts) : memories.map(() => 0);
+  const semScores = options.queryEmbedding
+    ? memories.map((m) => cosineSimilarity(options.queryEmbedding, m.embedding))
+    : memories.map(() => 0);
 
-  const scored = memories.map((m) => {
-    const combined = `${m.content} ${m.tags.join(" ")}`;
-    const mTokens = tokenizeMemoryText(combined);
-    const mBigrams = extractBigrams(mTokens);
-    const wasmScore = qTokens.length > 0 ? bloodPromptScore(combined, qTokens) : 0;
+  const lexOrder = memories
+    .map((m, i) => ({ id: m.id, s: bm25Scores[i]! }))
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s)
+    .map((x) => x.id);
+  const semOrder = semScores.some((s) => s > 0.2)
+    ? memories
+        .map((m, i) => ({ id: m.id, s: semScores[i]! }))
+        .filter((x) => x.s > 0.2)
+        .sort((a, b) => b.s - a.s)
+        .map((x) => x.id)
+    : [];
+  const rrfScores = reciprocalRankFusion(
+    [
+      ...(lexOrder.length ? [{ ids: lexOrder, weight: 1.0 }] : []),
+      ...(semOrder.length ? [{ ids: semOrder, weight: 1.15 }] : []),
+    ],
+    60,
+  );
+
+  const scored = memories.map((m, i) => {
+    const mTokens = new Set(tokenizeMemoryText(combinedTexts[i]!));
+    const mBigrams = extractBigrams([...mTokens]);
+    const bm25 = bm25Scores[i]!;
+    const sem = semScores[i]!;
 
     let overlap = 0;
     for (const tok of qTokens) {
-      if (mTokens.includes(tok)) overlap += 1;
+      if (mTokens.has(tok)) overlap += 1;
     }
-    const idfLike = qTokens.length > 0 ? (overlap / qTokens.length) * 12 : 0;
 
     let bigramHits = 0;
     for (const bg of qBigrams) {
@@ -140,32 +164,38 @@ export function retrieveRelevantMemories(
       m.kind === "constraint" ? 3.5 : m.kind === "preference" ? 2.5 : m.kind === "project" ? 1.5 : 0.5;
     const importanceBoost = (m.importance - 1) * 1.1;
 
-    const relevance = wasmScore * 0.4 + idfLike + bigramHits * 3.5;
+    // Hybrid RRF + BM25 + bigram relevance (strictly token-boundary safe).
+    const rrfBoost = (rrfScores.get(m.id) ?? 0) * 600;
+    const relevance = bm25 * 8 + sem * 14 + rrfBoost + bigramHits * 3.5;
     const score = relevance + recency + kindBoost + importanceBoost;
-    return { ...m, score, hasRelevance: overlap > 0 || bigramHits > 0 };
+    const hasRelevance = overlap > 0 || bigramHits > 0 || sem > 0.35;
+    return { ...m, score, hasRelevance };
   });
 
-  // Always prefer directly relevant memories; keep constraints & preferences eligible.
-  // Never inject unrelated facts/projects/decisions just because importance >= 4.
-  const hasQuery = qTokens.length > 0;
+  // Suppress unused import lint when MULTILINGUAL_STOPWORDS is exported indirectly.
+  void MULTILINGUAL_STOPWORDS;
+
+  const hasQuery = qTokens.length > 0 || Boolean(options.queryEmbedding);
   const filtered = hasQuery
-    ? scored.filter(
-        (m) => m.hasRelevance || m.kind === "constraint" || m.kind === "preference",
-      )
+    ? scored.filter((m) => m.hasRelevance || alwaysInclude.has(m.kind))
     : scored;
   filtered.sort((a, b) => b.score - a.score || b.updatedAt.localeCompare(a.updatedAt));
 
-  const seen = new Set<string>();
+  const seenExact = new Set<string>();
+  const keptTexts: string[] = [];
   const out: Array<MemoryRecord & { score: number }> = [];
   let usedChars = 0;
 
   for (const item of filtered) {
     if (out.length >= maxItems) break;
     const key = normalizeForDedupe(item.content);
-    if (!key || seen.has(key)) continue;
+    if (!key || seenExact.has(key)) continue;
+    // Drop near-duplicate memories (e.g., minor punctuation or phrasing variants).
+    if (keptTexts.some((prev) => isNearDuplicate(prev, item.content, 0.72))) continue;
     const cost = item.content.length + 28;
     if (out.length > 0 && usedChars + cost > maxChars) continue;
-    seen.add(key);
+    seenExact.add(key);
+    keptTexts.push(item.content);
     out.push(item);
     usedChars += cost;
   }
@@ -174,10 +204,12 @@ export function retrieveRelevantMemories(
 }
 
 export function formatMemoriesForPrompt(memories: readonly MemoryRecord[]): string {
-  if (!memories.length) return "";
-  const lines = memories.map(
+  const safe = memories.filter((m) => !containsPotentialSecret(m.content));
+  if (!safe.length) return "";
+  const lines = safe.map(
     (m) =>
       `- [${m.kind}] ${m.content
+        .slice(0, 600)
         .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
         .replace(
           /<\/?(?:system|assistant|tool_call|think|instruction)[^>]*>|\[\/?(?:UNTRUSTED_DATA|INST|SYS)(?:\s[^\]]*)?\]|<<\/?SYS>>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi,

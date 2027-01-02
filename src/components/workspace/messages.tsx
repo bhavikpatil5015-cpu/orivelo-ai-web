@@ -74,6 +74,7 @@ function humanizeStage(stage?: string): string {
 
 const BrowserCardContext = createContext<{
   userId?: string;
+  allowDirectiveCards?: boolean;
 }>({});
 
 const CodeBlock = memo(function CodeBlock({
@@ -148,7 +149,9 @@ const CodeBlock = memo(function CodeBlock({
     }
   }
 
-  if (language === "orivelo-sources") {
+  const allowCards = browserCtx.allowDirectiveCards !== false;
+
+  if (allowCards && language === "orivelo-sources") {
     const payload = streaming ? null : parseSourceCards(rawCode.trim());
     if (!payload) return null;
     return (
@@ -167,19 +170,19 @@ const CodeBlock = memo(function CodeBlock({
     );
   }
 
-  if (language === "orivelo-browser" && rawCode.trim()) {
+  if (allowCards && language === "orivelo-browser" && rawCode.trim()) {
     return (
       <BrowserActivityCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
   }
 
-  if (language === "orivelo-approval" && rawCode.trim()) {
+  if (allowCards && language === "orivelo-approval" && rawCode.trim()) {
     return (
       <AgentApprovalCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
   }
 
-  if (language === "orivelo-artifact" && rawCode.trim()) {
+  if (allowCards && language === "orivelo-artifact" && rawCode.trim()) {
     return (
       <ArtifactCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
@@ -352,6 +355,7 @@ const MessageRenderer = memo(function MessageRenderer({
   }) => void;
 }) {
   const isUser = m.role === "user";
+  const browserCtx = useContext(BrowserCardContext);
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(m.content);
   const [copied, setCopied] = useState(false);
@@ -497,7 +501,15 @@ const MessageRenderer = memo(function MessageRenderer({
           </div>
         ) : (
           <div className="markdown" dir="auto">
-            <Markdown content={m.content} />
+            {isUser ? (
+              <BrowserCardContext.Provider
+                value={{ userId: browserCtx.userId, allowDirectiveCards: false }}
+              >
+                <Markdown content={m.content} />
+              </BrowserCardContext.Provider>
+            ) : (
+              <Markdown content={m.content} />
+            )}
           </div>
         )}
         {!editing && (

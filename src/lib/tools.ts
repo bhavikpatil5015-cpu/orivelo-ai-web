@@ -125,6 +125,7 @@ export interface ToolExecutionResult {
   durationMs: number;
   attempts: number;
   cached?: boolean;
+  auditFailed?: boolean;
   pendingApproval?: ToolPendingApproval;
   evidence: ToolExecutionEvidence;
 }

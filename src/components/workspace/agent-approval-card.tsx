@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, ShieldAlert, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/cloud";
@@ -15,7 +15,7 @@ export function AgentApprovalCard({
   userId?: string;
 }) {
   const [busy, setBusy] = useState(false);
-  const [renderedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
   const [outcome, setOutcome] = useState<{
     status: "ok" | "denied" | "error";
     text: string;
@@ -34,6 +34,21 @@ export function AgentApprovalCard({
     approval = null;
   }
 
+  const hasApproval = Boolean(approval);
+  const expiresAtMs = approval ? Date.parse(approval.expiresAt) : NaN;
+  const expired = Number.isFinite(expiresAtMs) && expiresAtMs <= now;
+  const remainingSec = Number.isFinite(expiresAtMs)
+    ? Math.max(0, Math.ceil((expiresAtMs - now) / 1000))
+    : null;
+
+  useEffect(() => {
+    if (!hasApproval || outcome || !Number.isFinite(expiresAtMs) || expiresAtMs <= now) return;
+    const msLeft = expiresAtMs - now;
+    const delay = msLeft < 15_000 ? msLeft + 50 : 15_000;
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [hasApproval, expiresAtMs, now, outcome]);
+
   if (!approval) {
     return (
       <div className="card task-panel" style={{ fontSize: 12.5 }}>
@@ -41,10 +56,6 @@ export function AgentApprovalCard({
       </div>
     );
   }
-
-  const expired =
-    Number.isFinite(Date.parse(approval.expiresAt)) &&
-    Date.parse(approval.expiresAt) <= renderedAt;
 
   async function decide(decision: "approve" | "deny") {
     if (!approval || !userId || busy || outcome) return;
@@ -97,7 +108,14 @@ export function AgentApprovalCard({
           <ShieldAlert size={14} aria-hidden="true" />
           Approval required · <code>{approval.toolName}</code>
         </strong>
-        <span className="pill">{approval.riskLevel} risk</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {!outcome && !expired && remainingSec !== null && (
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              {remainingSec >= 60 ? `${Math.ceil(remainingSec / 60)}m left` : `${remainingSec}s left`}
+            </span>
+          )}
+          <span className="pill">{approval.riskLevel} risk</span>
+        </div>
       </div>
       <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
         {approval.reason}

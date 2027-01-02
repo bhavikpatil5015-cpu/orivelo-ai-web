@@ -15,6 +15,7 @@
  */
 
 import { bloodHasDependencyCycle } from "../lib/blood/runtime.ts";
+import { rankToolsByRelevance } from "../lib/retrieval.ts";
 import type {
   JsonSchemaObject,
   ToolCallRequest,
@@ -45,6 +46,8 @@ export interface ToolExecutionContext {
     inputDigest: string,
   ) => Promise<void> | void;
   onAudit?: (evidence: ToolExecutionEvidence) => Promise<void> | void;
+  onAuditError?: (error: unknown, evidence: ToolExecutionEvidence) => Promise<void> | void;
+  failClosedOnAuditError?: boolean;
   onProgress?: (event: { callId: string; toolName: string; status: ToolResultStatus | "started"; durationMs?: number; summary?: string }) => void;
 }
 
@@ -285,6 +288,31 @@ export class UniversalToolEngine {
   }
 
   /**
+   * Ranks available authorized tools by BM25 relevance against the user goal,
+   * preventing large MCP/plugin catalogs from starving relevant tools or built-ins.
+   */
+  selectRelevant(
+    query: string,
+    options: {
+      limit?: number;
+      preferredCapabilities?: ToolCapabilityTag[];
+      includeAsk?: boolean;
+      permissions?: Record<string, ToolPermissionPolicy>;
+    } = {},
+  ): ToolDescriptor[] {
+    const allowed = this.list({ onlyAvailable: true }).filter((d) => {
+      const perm = options.permissions?.[d.name] ?? d.defaultPermission;
+      if (perm === "deny") return false;
+      if (perm === "ask" && options.includeAsk === false) return false;
+      return true;
+    });
+    return rankToolsByRelevance(allowed, query, {
+      limit: options.limit ?? 16,
+      preferredCapabilities: options.preferredCapabilities,
+    });
+  }
+
+  /**
    * Detects missing or unavailable tool names requested in a plan.
    */
   detectUnavailable(toolNames: string[]): Array<{ name: string; reason: string }> {
@@ -364,19 +392,42 @@ export class UniversalToolEngine {
         durationMs,
         summary: evidence.summary,
       });
-      if (ctx.onAudit) await Promise.resolve(ctx.onAudit(evidence)).catch(() => {});
+      let auditFailed = false;
+      if (ctx.onAudit) {
+        try {
+          await Promise.resolve(ctx.onAudit(evidence));
+        } catch (auditErr) {
+          auditFailed = true;
+          console.error("[orivelo:tool-engine] audit write failed", {
+            toolName: evidence.toolName,
+            callId: evidence.callId,
+            status: evidence.status,
+            error: auditErr instanceof Error ? auditErr.message : "unknown_error",
+          });
+          if (ctx.onAuditError) {
+            await Promise.resolve(ctx.onAuditError(auditErr, evidence)).catch(() => {});
+          }
+        }
+      }
+      const effectiveStatus: ToolResultStatus =
+        auditFailed && ctx.failClosedOnAuditError && status === "ok" ? "error" : status;
+      const effectiveError =
+        auditFailed && ctx.failClosedOnAuditError && status === "ok"
+          ? "Audit ledger write failed; sensitive action result withheld (fail-closed)."
+          : opts.error;
       return {
         callId: request.callId,
         toolName: request.toolName,
-        status,
-        data: opts.data,
-        fencedText: opts.fencedText,
-        error: opts.error,
-        errorCode: opts.errorCode,
+        status: effectiveStatus,
+        data: auditFailed && ctx.failClosedOnAuditError && status === "ok" ? undefined : opts.data,
+        fencedText: auditFailed && ctx.failClosedOnAuditError && status === "ok" ? undefined : opts.fencedText,
+        error: effectiveError,
+        errorCode: auditFailed && ctx.failClosedOnAuditError && status === "ok" ? "audit_integrity_failure" : opts.errorCode,
         retryable: Boolean(opts.retryable),
         durationMs,
         attempts: opts.attempts ?? 1,
         cached: opts.cached,
+        ...(auditFailed ? { auditFailed: true } : {}),
         pendingApproval: opts.pendingApproval,
         evidence,
       };

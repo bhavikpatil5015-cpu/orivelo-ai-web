@@ -1,3 +1,5 @@
+import { verifyGrounding, type GroundingReport } from "@/lib/grounding";
+import { createToolAliasTable } from "@/lib/tool-aliases";
 import { bloodValidateText } from "@/lib/blood/runtime";
 import { formatMemoriesForPrompt } from "@/lib/memory";
 import { isAgentRetrievalQuery, planRetrieval } from "@/lib/adaptive-rag";
@@ -30,7 +32,12 @@ import {
   type Turn,
 } from "@/server/intelligence";
 import { job, orchestrate } from "@/server/agent";
-import { classifyAgentToolIntent, runAutonomousAgentLoop } from "@/server/agent-loop";
+import {
+  checkAgentSafetyGate,
+  classifyAgentToolIntent,
+  parseToolCallArguments,
+  runAutonomousAgentLoop,
+} from "@/server/agent-loop";
 import { registerBuiltinTools } from "@/server/builtin-tools";
 import { documentText } from "@/server/files";
 import { registerUserMcpTools } from "@/server/mcp-store";
@@ -187,29 +194,44 @@ export const POST = route(async (req) => {
     { catalog: catalogModels, signal: req.signal },
   );
   const routeDecision = routePlanInitial.decision;
+  const effectiveMode: "assistant" | "agent" = input.automatic
+    ? routeDecision.classification.pipeline
+    : input.kind;
   const paidModel = isVelonaSelection(input.model)
-    ? await selectVelonaModel(input.model!, routeDecision.classification, req.signal, input.kind === "agent")
+    ? await selectVelonaModel(input.model!, routeDecision.classification, req.signal, effectiveMode === "agent")
     : null;
   // Load user-specific dynamic memory, external tool registries, and attachment text in parallel.
   const retrievalPlan = planRetrieval(input.prompt, input.files.length > 0);
   const toolEngine = new UniversalToolEngine();
+  const toolRegistryWarnings: string[] = [];
   const [relevantMemories, mcpReg, pluginReg, preloadedDocs] = await Promise.all([
     runPrefs.shareContext !== false
       ? retrieveSemanticMemory(id, input.prompt, { maxItems: 6, maxChars: 1400, signal: req.signal }).catch(() => [])
       : Promise.resolve([]),
-    registerUserMcpTools(id, toolEngine).catch(() => ({
-      serverCount: 0,
-      toolCount: 0,
-      permissions: {},
-    })),
-    registerUserPluginTools(id, toolEngine).catch(() => ({
-      pluginCount: 0,
-      toolCount: 0,
-      permissions: {},
-    })),
+    registerUserMcpTools(id, toolEngine).catch((err) => {
+      toolRegistryWarnings.push("MCP tools could not be loaded for this turn.");
+      logDiagnosticEvent("warn", {
+        scope: "run",
+        event: "mcp_registry_load_failed",
+        errorCode: err instanceof Problem ? (err.code ?? "mcp_registry_error") : "mcp_registry_error",
+        errorCategory: err instanceof Error ? err.name : "UnknownError",
+      });
+      return { serverCount: 0, toolCount: 0, permissions: {} };
+    }),
+    registerUserPluginTools(id, toolEngine).catch((err) => {
+      toolRegistryWarnings.push("Plugin tools could not be loaded for this turn.");
+      logDiagnosticEvent("warn", {
+        scope: "run",
+        event: "plugin_registry_load_failed",
+        errorCode: err instanceof Problem ? (err.code ?? "plugin_registry_error") : "plugin_registry_error",
+        errorCategory: err instanceof Error ? err.name : "UnknownError",
+      });
+      return { pluginCount: 0, toolCount: 0, permissions: {} };
+    }),
     input.files.length > 0
-      ? Promise.all(input.files.map(file=>documentText(client,id,file)))
-          .then(docs=>retrieveDocumentContext(id,input.prompt,docs,10000,req.signal))
+      ? Promise.all(input.files.map((file) => documentText(client, id, file))).then((docs) =>
+          retrieveDocumentContext(id, input.prompt, docs, 10000, req.signal),
+        )
       : Promise.resolve([] as string[]),
   ]);
   const memoryBlock = relevantMemories.length
@@ -228,6 +250,10 @@ export const POST = route(async (req) => {
     ...mcpReg.permissions,
     ...pluginReg.permissions,
   };
+  const externalToolNames = toolEngine
+    .list({ onlyAvailable: true })
+    .filter((t) => t.source === "mcp" || t.source === "plugin")
+    .map((t) => t.name);
   const hasExternalTools = mcpReg.toolCount + pluginReg.toolCount > 0;
   const toolStatus: VerifiedToolStatus = {
     tavilyConfigured,
@@ -239,20 +265,24 @@ export const POST = route(async (req) => {
     staticAnalysisAvailable: true,
     documentGenerationAvailable: true,
   };
-  const toolIntent = classifyAgentToolIntent({
-    kind: input.kind,
-    prompt: input.prompt,
-    structured: input.structured,
-    hasExternalTools,
-    hasFiles: input.files.length > 0,
-  });
-  const useAgentToolLoop = Boolean(workersAiReady || paidModel) && toolIntent.shouldLoop;
+  // Compute pipeline/browser routing FIRST so `useAutonomousBrowserFlow` and
+  // `automatic` mode promotion are accurately passed into tool-intent gating.
   const pipeline = orchestrate(input, history, {
     classification: routeDecision.classification,
     toolStatus,
     preferredLanguage: runPrefs.language,
     userId: id,
   });
+  const toolIntent = classifyAgentToolIntent({
+    kind: pipeline.effectiveKind,
+    prompt: input.prompt,
+    structured: input.structured,
+    hasExternalTools,
+    externalToolNames,
+    hasFiles: input.files.length > 0,
+    useAutonomousBrowserFlow: pipeline.useAutonomousBrowserFlow,
+  });
+  const useAgentToolLoop = Boolean(workersAiReady || paidModel) && toolIntent.shouldLoop;
   if (!useAgentToolLoop) {
     checkResearchAccess(pipeline.web);
   }
@@ -324,6 +354,13 @@ export const POST = route(async (req) => {
               selectedModel: paidModel?.id ?? routeDiag.selectedModel,
             },
           });
+          if (toolRegistryWarnings.length > 0) {
+            send({
+              event: "tool_registry_warning",
+              stage: toolRegistryWarnings.join(" "),
+              warnings: toolRegistryWarnings,
+            });
+          }
           if (history.length > 0) {
             send({
               event: "context_retrieved",
@@ -338,7 +375,28 @@ export const POST = route(async (req) => {
           const docsWithMemory = memoryBlock ? [memoryBlock, ...docs] : [...docs];
           const generatedArtifactCards: string[] = [];
           let verifiedToolNames: string[] = [];
+          let verifiedToolOutputs: string[] = [];
+          let lastGroundingReport: GroundingReport | null = null;
           if (useAgentToolLoop) {
+            const safetyDecision = checkAgentSafetyGate(input.prompt);
+            if (!safetyDecision.allowed) {
+              logDiagnosticEvent("warn", {
+                scope: "run",
+                event: "safety_gate_blocked",
+                requestId: key,
+                errorCode: safetyDecision.ruleId,
+                errorCategory: "SafetyGate",
+              });
+              send({
+                event: "safety_gate_blocked",
+                ruleId: safetyDecision.ruleId,
+                stage: `Blocked by safety policy (${safetyDecision.ruleId})`,
+                delta: `${safetyDecision.notice} *(Policy ${safetyDecision.ruleId})*`,
+              });
+              await finish(id, key, "done");
+              send({ event: "task_completed", done: true });
+              return;
+            }
             const compactHistory = history.slice(-6).map((t) => ({
               role: t.role,
               content: t.content.slice(0, 600),
@@ -357,28 +415,39 @@ export const POST = route(async (req) => {
               engine: toolEngine,
               permissions: mergedPermissions,
               maxRounds: 2,
+              maxWrites: 2,
               adaptiveRetrieval: !paidModel && hasExternalTools && retrievalPlan.mode === "multi-hop" && isAgentRetrievalQuery(input.prompt),
               signal,
               onEvent: (ev) => send({ event: "agent_lifecycle", ...ev }),
-              planner: async ({ goal, round, availableTools, workingMemory, previousResults, replanReason }) => {
-                // Prioritize user-connected MCP/plugin tools before built-ins so
-                // the 16-tool cap never starves external integrations.
-                const matched = toolIntent.candidateCapabilities.length
-                  ? toolEngine.selectForCapabilities(toolIntent.candidateCapabilities, {
-                      permissions: mergedPermissions,
-                    })
-                  : availableTools;
-                const allowedNames = new Set(availableTools.map(t=>t.name));
-                const allowedMatched = matched.filter(t=>allowedNames.has(t.name));
-                const rawPool = allowedMatched.length ? allowedMatched : availableTools;
-                const candidatePool = [...rawPool].sort((a, b) => {
-                  const score = (s: string) => (s === "mcp" || s === "plugin" ? 0 : 1);
-                  return score(a.source) - score(b.source);
+              onAuditError: (auditErr, ev) => {
+                void captureServerIncident({
+                  title: "Tool audit log write failed",
+                  errorMessage: sanitizeErrorMessage(auditErr),
+                  errorCode: "tool_audit_write_failed",
+                  component: `tool-engine:${ev.toolName}`,
+                  category: "database",
+                  severity: "high",
+                  requestId: key,
                 });
-                const toolDefs: ToolDefinition[] = candidatePool.slice(0, 16).map((t) => ({
+              },
+              planner: async ({ goal, round, availableTools, workingMemory, previousResults, replanReason }) => {
+                // Respect Adaptive RAG's corrective read-only allowlist while ranking
+                // authorized tools by BM25 + capability relevance.
+                const allowedNames = new Set(availableTools.map((t) => t.name));
+                const rankedPool = toolEngine
+                  .selectRelevant(goal, {
+                    limit: 32,
+                    preferredCapabilities: toolIntent.candidateCapabilities,
+                    permissions: mergedPermissions,
+                  })
+                  .filter((t) => allowedNames.has(t.name));
+                const rawPool = rankedPool.length ? rankedPool : availableTools;
+                const candidatePool = rawPool.slice(0, 16);
+                const aliasTable = createToolAliasTable(candidatePool.map((t) => t.name));
+                const toolDefs: ToolDefinition[] = candidatePool.map((t) => ({
                   type: "function",
                   function: {
-                    name: t.name,
+                    name: aliasTable.toAlias(t.name)!,
                     description: t.description.slice(0, 300),
                     parameters: t.inputSchema,
                   },
@@ -404,6 +473,7 @@ export const POST = route(async (req) => {
                         status: r.status,
                         verified: r.evidence.verified,
                         summary: r.evidence.summary,
+                        ...(r.error ? { error: r.error.slice(0, 240) } : {}),
                       })),
                     }),
                   },
@@ -424,25 +494,64 @@ export const POST = route(async (req) => {
                     operationKey: `${key}:planner:${round}`,
                   },
                 );
-                const calls = (planResp.toolCalls ?? []).slice(0, 4).map((tc, idx) => {
-                  let parsedArgs: Record<string, unknown> = {};
-                  try {
-                    const obj = JSON.parse(tc.function.arguments || "{}");
-                    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-                      parsedArgs = obj as Record<string, unknown>;
-                    }
-                  } catch {
-                    parsedArgs = {};
+                // Persist planner LLM usage so account-wide Workers AI daily quotas stay accurate.
+                await recordUsageRecord({
+                  user_id: id,
+                  task_id: key,
+                  step: -(round + 1),
+                  input_tokens:
+                    typeof planResp.input === "number"
+                      ? planResp.input
+                      : typeof planResp.estimatedInput === "number"
+                        ? planResp.estimatedInput
+                        : null,
+                  output_tokens:
+                    typeof planResp.output === "number"
+                      ? planResp.output
+                      : typeof planResp.estimatedOutput === "number"
+                        ? planResp.estimatedOutput
+                        : null,
+                  provider: planResp.providerUsed ?? (paidModel ? "velona" : "cloudflare-workers-ai"),
+                  model_id: planResp.modelUsed ?? paidModel?.id ?? DEFAULT_WORKERS_AI_MODEL,
+                }).catch(() => {});
+                const calls: Array<{ callId: string; toolName: string; args: Record<string, unknown> }> = [];
+                const parseIssues: string[] = [];
+                for (const [idx, tc] of (planResp.toolCalls ?? []).slice(0, 4).entries()) {
+                  // Fail closed: reject unknown/unmapped provider aliases immediately.
+                  const canonicalName = aliasTable.fromAlias(tc.function.name);
+                  if (!canonicalName) {
+                    parseIssues.push(`${tc.function.name}: unknown tool alias`);
+                    logDiagnosticEvent("warn", {
+                      scope: "run",
+                      event: "tool_alias_unmapped",
+                      requestId: key,
+                      errorCode: "unknown_tool_alias",
+                      errorCategory: "ToolAliasError",
+                    });
+                    continue;
                   }
-                  return {
+                  const parsed = parseToolCallArguments(tc.function.arguments);
+                  if (!parsed.ok) {
+                    parseIssues.push(`${canonicalName}: ${parsed.error}`);
+                    logDiagnosticEvent("warn", {
+                      scope: "run",
+                      event: "tool_args_parse_failed",
+                      requestId: key,
+                      errorCode: "invalid_tool_args_json",
+                      errorCategory: "ToolArgumentParseError",
+                    });
+                    continue;
+                  }
+                  calls.push({
                     callId: tc.id || `call_${idx + 1}`,
-                    toolName: tc.function.name,
-                    args: parsedArgs,
-                  };
-                });
+                    toolName: canonicalName,
+                    args: parsed.args,
+                  });
+                }
                 return {
                   calls,
                   done: calls.length === 0,
+                  ...(parseIssues.length ? { rationale: `Rejected invalid tool call args: ${parseIssues.join("; ")}` } : {}),
                   plan: calls.map((c) => ({ id: c.callId, title: c.toolName, toolName: c.toolName })),
                 };
               },
@@ -450,6 +559,7 @@ export const POST = route(async (req) => {
             verifiedToolNames = loopOutcome.evidence
               .filter((e) => e.status === "ok" && e.verified)
               .map((e) => e.toolName);
+            verifiedToolOutputs = loopOutcome.toolOutputs ?? [];
             for (const r of loopOutcome.results) {
               if (
                 r.status === "ok" &&
@@ -464,14 +574,14 @@ export const POST = route(async (req) => {
               }
             }
             if (loopOutcome.status === "awaiting_approval" && loopOutcome.pendingApprovals.length > 0) {
-              const ap = loopOutcome.pendingApprovals[0]!;
+              const primaryAp = loopOutcome.pendingApprovals[0]!;
               await savePendingTask({
-                id: `${key}:ap:${ap.approvalId.slice(0, 8)}`,
+                id: `${key}:ap:${primaryAp.approvalId.slice(0, 8)}`,
                 userId: id,
                 conversationId: input.conversation,
                 promptId: input.promptId,
                 goal: input.prompt,
-                approvalId: ap.approvalId,
+                approvalId: primaryAp.approvalId,
                 plan: loopOutcome.plan,
                 remainingCalls: loopOutcome.remainingCalls,
                 completedResults: loopOutcome.results
@@ -483,14 +593,22 @@ export const POST = route(async (req) => {
                     summary: r.evidence.summary,
                   })),
                 status: "awaiting_approval",
-                expiresAt: ap.expiresAt,
-              }).catch(() => {});
+                expiresAt: primaryAp.expiresAt,
+              });
+              // Surface EVERY pending approval card so no secondary approval row is orphaned in DB.
+              const approvalCardsMarkdown = loopOutcome.pendingApprovals
+                .map((ap) => `\`\`\`orivelo-approval\n${JSON.stringify(ap)}\n\`\`\`\n`)
+                .join("\n");
               send({
                 event: "approval_required",
                 lifecycle: "awaiting_approval",
-                stage: `Waiting for approval (${ap.toolName})`,
-                pendingApproval: ap,
-                delta: `\`\`\`orivelo-approval\n${JSON.stringify(ap)}\n\`\`\`\n`,
+                stage:
+                  loopOutcome.pendingApprovals.length === 1
+                    ? `Waiting for approval (${primaryAp.toolName})`
+                    : `Waiting for ${loopOutcome.pendingApprovals.length} approvals`,
+                pendingApproval: primaryAp,
+                pendingApprovals: loopOutcome.pendingApprovals,
+                delta: approvalCardsMarkdown,
               });
               await finish(id, key, "done");
               send({ event: "task_completed", done: true });
@@ -521,7 +639,7 @@ export const POST = route(async (req) => {
             signal,
             send,
             Boolean(workersAiReady || paidModel),
-            async (label, messages, last, step, proposal, verifiedResearch) => {
+            async (label, messages, last, step, proposal, verifiedResearch, allowedUrls) => {
               send({ stage: label, step });
               const base = { user_id: id, task_id: key, step };
               const stageAssignment = routeDecision.workflowStages[step];
@@ -682,19 +800,34 @@ export const POST = route(async (req) => {
                   last ? proposal : undefined,
                   verifiedResearch ||
                     pipeline.useAutonomousBrowserFlow ||
-                    verifiedToolNames.length > 0
+                    verifiedToolNames.length > 0 ||
+                    (allowedUrls && allowedUrls.size > 0)
                     ? {
                         allowSearchMentions:
                           Boolean(verifiedResearch) || verifiedToolNames.includes("web.search"),
                         allowBrowserMentions:
                           pipeline.useAutonomousBrowserFlow || verifiedToolNames.includes("browser.task"),
                         verifiedTools: verifiedToolNames,
+                        allowedUrls,
                       }
                     : undefined,
                 );
               } catch (verifyErr) {
                 if (streamedLength > 0) send({ reset: true });
                 throw verifyErr;
+              }
+              if (last && verifiedToolNames.length > 0 && !input.structured) {
+                lastGroundingReport = verifyGrounding(validated, [
+                  ...verifiedToolOutputs,
+                  input.prompt,
+                ]);
+                logDiagnosticEvent("info", {
+                  scope: "run",
+                  event: "grounding_checked",
+                  requestId: key,
+                  sourcesCount: lastGroundingReport.verified,
+                  partial: lastGroundingReport.ungrounded.length > 0,
+                });
               }
               if (input.kind !== "assistant") {
                 checked(
@@ -739,7 +872,21 @@ export const POST = route(async (req) => {
             kind: input.kind,
             durationMs: Date.now() - runStartedAt,
           });
-          send({ event: "task_completed", done: true });
+          const groundingSummary = lastGroundingReport as GroundingReport | null;
+          send({
+            event: "task_completed",
+            done: true,
+            ...(groundingSummary
+              ? {
+                  grounding: {
+                    total: groundingSummary.total,
+                    verified: groundingSummary.verified,
+                    groundedPct: groundingSummary.groundedPct,
+                    ungroundedCount: groundingSummary.ungrounded.length,
+                  },
+                }
+              : {}),
+          });
         } catch (err) {
           const stopped = cancel.signal.aborted || req.signal.aborted;
           logDiagnosticEvent(stopped ? "warn" : "error", {
