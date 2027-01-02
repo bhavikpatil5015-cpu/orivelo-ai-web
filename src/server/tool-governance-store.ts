@@ -442,6 +442,33 @@ export async function getPendingTaskByApproval(
   return null;
 }
 
+/** Claim once, without resurrecting an expired or already-resuming task. */
+export async function claimPendingTaskForResume(userId: string, id: string): Promise<void> {
+  const now = new Date().toISOString();
+  if (shouldUseSupabase()) {
+    const { data, error } = await (await getDb())
+      .from("agent_pending_tasks")
+      .update({ status: "resuming", updated_at: now })
+      .eq("id", id)
+      .eq("user_id", userId)
+      .eq("status", "awaiting_approval")
+      .gt("expires_at", now)
+      .select("id")
+      .maybeSingle();
+    if (error) throw durableStorageError("pending tasks", error);
+    if (!data) throw new Problem(409, "Pending task no longer available for continuation.", { code: "approval_task_inactive" });
+    return;
+  }
+  requireTestMemoryFallback("pending tasks");
+  const task = MEM_PENDING_TASKS.get(id);
+  if (!task || task.userId !== userId || task.status !== "awaiting_approval" ||
+      Date.parse(task.expiresAt) <= Date.parse(now)) {
+    throw new Problem(409, "Pending task no longer available for continuation.", { code: "approval_task_inactive" });
+  }
+  task.status = "resuming";
+  task.updatedAt = now;
+}
+
 export async function updatePendingTaskStatus(
   userId: string,
   id: string,
