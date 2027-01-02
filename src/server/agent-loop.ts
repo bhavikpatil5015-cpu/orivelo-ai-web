@@ -434,43 +434,47 @@ export async function runAutonomousAgentLoop(
       plan: currentPlan,
     });
 
-    const dagOutcome = await opts.engine.executeDag(filteredCalls, {
-      userId: opts.userId,
-      taskId: opts.taskId,
-      conversationId: opts.conversationId,
-      signal: opts.signal,
-      permissions: opts.permissions,
-      approvedCallKeys: opts.approvedCallKeys,
-      onApprovalRequired: async (approval, rawArgs, inputDigest) => {
-        await createToolApproval(opts.userId, opts.taskId, approval, rawArgs, {
-          inputDigest,
-          conversationId: opts.conversationId,
-        });
+    const dagOutcome = await opts.engine.executeDag(
+      filteredCalls,
+      {
+        userId: opts.userId,
+        taskId: opts.taskId,
+        conversationId: opts.conversationId,
+        signal: opts.signal,
+        permissions: opts.permissions,
+        approvedCallKeys: opts.approvedCallKeys,
+        onApprovalRequired: async (approval, rawArgs, inputDigest) => {
+          await createToolApproval(opts.userId, opts.taskId, approval, rawArgs, {
+            inputDigest,
+            conversationId: opts.conversationId,
+          });
+        },
+        onAudit: async (evidence) => {
+          allEvidence.push(evidence);
+          await recordToolAudit(opts.userId, opts.taskId, evidence);
+        },
+        onAuditError: opts.onAuditError,
+        onProgress: (ev) => {
+          const toolDef = opts.engine.get(ev.toolName)?.descriptor;
+          emit({
+            lifecycle: ev.status === "approval_required" ? "awaiting_approval" : "executing",
+            stage:
+              ev.status === "started"
+                ? `Running ${toolDef?.title ?? ev.toolName}`
+                : `${toolDef?.title ?? ev.toolName}: ${ev.status}`,
+            toolCall: {
+              callId: ev.callId,
+              toolName: ev.toolName,
+              source: toolDef?.source ?? "builtin",
+              status: ev.status,
+              durationMs: ev.durationMs,
+              summary: ev.summary,
+            },
+          });
+        },
       },
-      onAudit: async (evidence) => {
-        allEvidence.push(evidence);
-        await recordToolAudit(opts.userId, opts.taskId, evidence);
-      },
-      onAuditError: opts.onAuditError,
-      onProgress: (ev) => {
-        const toolDef = opts.engine.get(ev.toolName)?.descriptor;
-        emit({
-          lifecycle: ev.status === "approval_required" ? "awaiting_approval" : "executing",
-          stage:
-            ev.status === "started"
-              ? `Running ${toolDef?.title ?? ev.toolName}`
-              : `${toolDef?.title ?? ev.toolName}: ${ev.status}`,
-          toolCall: {
-            callId: ev.callId,
-            toolName: ev.toolName,
-            source: toolDef?.source ?? "builtin",
-            status: ev.status,
-            durationMs: ev.durationMs,
-            summary: ev.summary,
-          },
-        });
-      },
-    });
+      writeBudgetCap !== undefined ? { maxWrites: Math.max(0, writeBudgetCap - writesExecuted) } : {},
+    );
 
     if (dagOutcome.hasCycle) {
       blockers = ["Execution plan contained a circular task dependency and was rejected."];

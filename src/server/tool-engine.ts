@@ -69,6 +69,8 @@ export interface BudgetLimits {
   maxCalls: number;
   maxOutputBytes: number;
   maxConcurrency: number;
+  /** Optional hard cap on write/high-risk/code-executing tool runs inside this execution. */
+  maxWrites?: number;
 }
 
 export const DEFAULT_TOOL_BUDGET: BudgetLimits = {
@@ -340,6 +342,7 @@ export class UniversalToolEngine {
     state?: {
       idempotencyCache: Map<string, ToolExecutionResult>;
       callsUsed: number;
+      writesUsed: number;
       outputBytesUsed: number;
       budget: BudgetLimits;
     },
@@ -523,6 +526,25 @@ export class UniversalToolEngine {
       });
     }
 
+    const isSensitiveWrite =
+      desc.capabilities.includes("write") ||
+      desc.riskLevel === "high" ||
+      desc.riskLevel === "critical" ||
+      Boolean(desc.executesCode);
+    if (state && isSensitiveWrite && typeof budget.maxWrites === "number") {
+      if (state.writesUsed >= budget.maxWrites) {
+        return finish("budget_exceeded", {
+          source: desc.source,
+          sourceId: desc.sourceId,
+          error: `Write-action budget reached (${budget.maxWrites}).`,
+          errorCode: "budget_writes",
+          summary: `Blocked by write-action budget (${budget.maxWrites}).`,
+        });
+      }
+      // Reserve synchronously before any await so concurrent batch slices cannot overshoot.
+      state.writesUsed += 1;
+    }
+
     if (state) state.callsUsed += 1;
     ctx.onProgress?.({
       callId: request.callId,
@@ -673,6 +695,7 @@ export class UniversalToolEngine {
     const sharedState = {
       idempotencyCache: new Map<string, ToolExecutionResult>(),
       callsUsed: 0,
+      writesUsed: 0,
       outputBytesUsed: 0,
       budget: resolvedBudget,
     };

@@ -138,33 +138,49 @@ export const POST = route(async (req) => {
   const continuationResults: Array<{ toolName: string; status: string; summary: string }> = [];
   let nextPendingApproval: Record<string, unknown> | undefined;
 
+  let continuationAuditFailed = false;
   if (pendingTask && pendingTask.status === "awaiting_approval" && pendingTask.remainingCalls.length > 0 && result.status === "ok" && !signal.aborted) {
-    const dag = await engine.executeDag(pendingTask.remainingCalls, {
-      userId: id,
-      taskId: approval.taskId,
-      conversationId: pendingTask.conversationId,
-      signal,
-      permissions,
-      onApprovalRequired: async (nextAp, rawArgs, nextDigest) => {
-        await createToolApproval(id, approval.taskId, nextAp, rawArgs, {
-          inputDigest: nextDigest,
-          conversationId: pendingTask.conversationId,
-          pendingTaskId: pendingTask.id,
-        });
+    const dag = await engine.executeDag(
+      pendingTask.remainingCalls,
+      {
+        userId: id,
+        taskId: approval.taskId,
+        conversationId: pendingTask.conversationId,
+        signal,
+        permissions,
+        failClosedOnAuditError: true,
+        onApprovalRequired: async (nextAp, rawArgs, nextDigest) => {
+          await createToolApproval(id, approval.taskId, nextAp, rawArgs, {
+            inputDigest: nextDigest,
+            conversationId: pendingTask.conversationId,
+            pendingTaskId: pendingTask.id,
+          });
+        },
+        onAudit: (ev) => recordToolAudit(id, approval.taskId, ev),
+        onAuditError: (auditErr, ev) => {
+          continuationAuditFailed = true;
+          void captureServerIncident({
+            title: "Tool audit log write failed",
+            errorMessage: sanitizeErrorMessage(auditErr),
+            errorCode: "tool_audit_write_failed",
+            component: `tool-engine:${ev.toolName}`,
+            category: "database",
+            severity: "high",
+            requestId: approval.taskId,
+          });
+        },
       },
-      onAudit: (ev) => recordToolAudit(id, approval.taskId, ev),
-      onAuditError: (auditErr, ev) => {
-        void captureServerIncident({
-          title: "Tool audit log write failed",
-          errorMessage: sanitizeErrorMessage(auditErr),
-          errorCode: "tool_audit_write_failed",
-          component: `tool-engine:${ev.toolName}`,
-          category: "database",
-          severity: "high",
-          requestId: approval.taskId,
-        });
-      },
-    });
+      { maxWrites: 1 },
+    );
+
+    if (continuationAuditFailed) {
+      await updatePendingTaskStatus(id, pendingTask.id, { status: "failed" }).catch(() => {});
+      throw new Problem(
+        503,
+        "Audit integrity check failed during approval continuation; result withheld.",
+        { code: "audit_integrity_failure" },
+      );
+    }
 
     for (const r of dag.results.values()) {
       continuationResults.push({

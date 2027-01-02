@@ -298,18 +298,19 @@ export const POST = route(async (req) => {
 
   const hasFreeRouteModel = Boolean(routeDecision.selectedModel);
 
-  // Auto-expire unanswered approvals from prior turns in this conversation.
-  void expirePendingApprovalsForConversation(id, input.conversation).catch((err) => {
-    logDiagnosticEvent("warn", {
-      scope: "run",
-      event: "stale_approval_expire_failed",
-      requestId: key,
-      errorCode: err instanceof Problem ? (err.code ?? "approval_expire_failed") : "approval_expire_failed",
-      errorCategory: err instanceof Error ? err.name : "UnknownError",
-    });
-  });
-
-  await reserve(id, key, input.kind);
+  // Auto-expire unanswered approvals from prior turns BEFORE reserving/running this turn.
+  await Promise.all([
+    expirePendingApprovalsForConversation(id, input.conversation).catch((err) => {
+      logDiagnosticEvent("warn", {
+        scope: "run",
+        event: "stale_approval_expire_failed",
+        requestId: key,
+        errorCode: err instanceof Problem ? (err.code ?? "approval_expire_failed") : "approval_expire_failed",
+        errorCategory: err instanceof Error ? err.name : "UnknownError",
+      });
+    }),
+    reserve(id, key, input.kind),
+  ]);
 
   const cancel = new AbortController();
   const signal = AbortSignal.any([

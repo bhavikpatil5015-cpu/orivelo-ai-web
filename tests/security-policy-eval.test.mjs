@@ -353,3 +353,90 @@ test("expirePendingApprovalsForConversation expires stale approvals for the same
   const otherConsumed = await consumeToolApproval("u-exp", apOther.approvalId, "approve");
   assert.equal(otherConsumed.status, "consumed");
 });
+
+test("executeDag enforces maxWrites atomically across concurrent write calls", async () => {
+  const engine = new UniversalToolEngine();
+  let executed = 0;
+  engine.register({
+    descriptor: {
+      name: "demo.write_item",
+      title: "Write Item",
+      description: "Write test tool",
+      source: "builtin",
+      capabilities: ["write"],
+      riskLevel: "low",
+      defaultPermission: "allow",
+      inputSchema: { type: "object", properties: { n: { type: "integer" } } },
+      idempotent: false,
+      timeoutMs: 2000,
+      maxRetries: 0,
+      available: true,
+    },
+    handler: async (args) => {
+      await new Promise((r) => setTimeout(r, 10));
+      executed += 1;
+      return { data: { n: args.n }, summary: `wrote ${args.n}` };
+    },
+  });
+
+  const out = await engine.executeDag(
+    [
+      { callId: "cw1", toolName: "demo.write_item", args: { n: 1 } },
+      { callId: "cw2", toolName: "demo.write_item", args: { n: 2 } },
+      { callId: "cw3", toolName: "demo.write_item", args: { n: 3 } },
+    ],
+    { userId: "u1", taskId: "t-dag", signal: new AbortController().signal },
+    { maxConcurrency: 3, maxWrites: 1 },
+  );
+  assert.equal(executed, 1);
+  const results = [...out.results.values()];
+  assert.equal(results.filter((r) => r.status === "ok").length, 1);
+  assert.equal(results.filter((r) => r.errorCode === "budget_writes").length, 2);
+});
+
+test("hybrid retrieval migration aligns with origin/main pgvector schema without duplicate user_memories.embedding", async () => {
+  const { PGlite } = await import("@electric-sql/pglite");
+  const { vector } = await import("@electric-sql/pglite-pgvector");
+  const { readdirSync } = await import("node:fs");
+  const db = new PGlite({ extensions: { vector } });
+  try {
+    await db.exec(`
+      create role anon; create role authenticated; create role service_role bypassrls;
+      create schema auth; create schema storage; create schema extensions;
+      create table auth.users(id uuid primary key);
+      create function auth.uid() returns uuid language sql as $$select current_setting('test.uid', true)::uuid$$;
+      grant usage on schema auth to authenticated;
+      create table storage.buckets(id text,name text,public boolean,file_size_limit int,allowed_mime_types text[]);
+      create table storage.objects(bucket_id text,name text);
+      alter table storage.objects enable row level security;
+      grant usage on schema storage to authenticated;
+      grant select on storage.objects to authenticated;
+    `);
+    const files = readdirSync("supabase/migrations").sort();
+    for (const file of files) {
+      await db.exec(readFileSync(`supabase/migrations/${file}`, "utf8"));
+    }
+    // Confirm NO duplicate embedding column was added to public.user_memories
+    const memCols = await db.query(
+      "select column_name from information_schema.columns where table_schema='public' and table_name='user_memories' and column_name='embedding'",
+    );
+    assert.equal(memCols.rows.length, 0, "user_memories must NOT have a duplicate embedding column");
+
+    // Confirm memory_embeddings (origin/main) and rag_chunks (additive) both exist
+    const tables = await db.query(
+      "select table_name from information_schema.tables where table_schema='public' and table_name in ('memory_embeddings','rag_chunks') order by table_name",
+    );
+    assert.deepEqual(tables.rows.map((r) => r.table_name), ["memory_embeddings", "rag_chunks"]);
+
+    // Confirm rag_chunks.embedding lives in schema `extensions` if pgvector loaded
+    const ragEmb = await db.query(
+      "select udt_schema, udt_name from information_schema.columns where table_schema='public' and table_name='rag_chunks' and column_name='embedding'",
+    );
+    if (ragEmb.rows.length > 0) {
+      assert.equal(ragEmb.rows[0].udt_schema, "extensions");
+      assert.equal(ragEmb.rows[0].udt_name, "vector");
+    }
+  } finally {
+    await db.close();
+  }
+});

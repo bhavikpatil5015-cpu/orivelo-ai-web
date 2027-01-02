@@ -75,15 +75,18 @@ create policy rag_chunks_select_own
   to authenticated
   using ((select auth.uid()) = user_id);
 
--- 3. Conditionally enable pgvector (when installed on host Postgres, e.g. Supabase)
+-- 3. Conditionally align rag_chunks embedding column with existing extensions.vector
+--    (created by 20270101090432_semantic_memory_embeddings.sql in schema `extensions`).
+--    NOTE: Do NOT add a duplicate `embedding` column to `public.user_memories` —
+--    memory embeddings already live in `public.memory_embeddings` (model-agnostic dimensions).
+--    Rollback: drop functions hybrid_search_memories_fts, hybrid_search_rag_chunks_fts;
+--    drop table public.rag_chunks; drop trigger/function on user_memories; drop column search_tsv.
 do $$
 begin
   if exists (select 1 from pg_available_extensions where name = 'vector') then
-    create extension if not exists vector;
-    alter table public.user_memories add column if not exists embedding vector(768);
-    alter table public.rag_chunks add column if not exists embedding vector(768);
-    execute 'create index if not exists idx_user_memories_embedding_hnsw on public.user_memories using hnsw (embedding vector_cosine_ops)';
-    execute 'create index if not exists idx_rag_chunks_embedding_hnsw on public.rag_chunks using hnsw (embedding vector_cosine_ops)';
+    create extension if not exists vector with schema extensions;
+    alter table public.rag_chunks add column if not exists embedding extensions.vector(768);
+    execute 'create index if not exists idx_rag_chunks_embedding_hnsw on public.rag_chunks using hnsw (embedding extensions.vector_cosine_ops)';
   end if;
 exception when others then
   -- Stay functional with FTS-only retrieval if host restricts extension creation.
