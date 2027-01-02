@@ -38,7 +38,14 @@ export const POST = route(async (req) => {
   }
   const input = await body(req, approvalSchema, 4096);
   const approval = await consumeToolApproval(id, input.approvalId, input.decision);
-  const pendingTask = await getPendingTaskByApproval(id, approval.approvalId).catch(() => null);
+  // A failed durable lookup is not equivalent to an absent continuation.
+  const pendingTask = await getPendingTaskByApproval(id, approval.approvalId);
+  if (input.decision === "approve" && pendingTask &&
+      (pendingTask.status !== "awaiting_approval" || Date.parse(pendingTask.expiresAt) <= Date.now())) {
+    throw new Problem(409, "This pending task is no longer awaiting approval.", {
+      code: "approval_task_inactive",
+    });
+  }
 
   if (input.decision === "deny") {
     if (pendingTask) {
