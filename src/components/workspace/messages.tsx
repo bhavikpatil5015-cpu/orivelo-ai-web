@@ -74,6 +74,7 @@ function humanizeStage(stage?: string): string {
 
 const BrowserCardContext = createContext<{
   userId?: string;
+  allowDirectiveCards?: boolean;
 }>({});
 
 const CodeBlock = memo(function CodeBlock({
@@ -148,38 +149,53 @@ const CodeBlock = memo(function CodeBlock({
     }
   }
 
-  if (language === "orivelo-sources") {
+  const allowCards = browserCtx.allowDirectiveCards !== false;
+
+  if (allowCards && language === "orivelo-sources") {
     const payload = streaming ? null : parseSourceCards(rawCode.trim());
     if (!payload) return null;
     return (
-      <section aria-label="Source excerpts" className="source-cards" style={{display:"grid",gap:8,marginTop:12}}>
-        <strong>Sources</strong>
-        {payload.sources.map((source,index)=>(
-          <div key={source.url} className="source-card" style={{border:"1px solid currentColor",borderRadius:12,padding:12,overflowWrap:"anywhere"}}>
-            <a href={source.url} target="_blank" rel="noopener noreferrer" style={{fontWeight:600}}>
-              {index+1}. {source.title}
-            </a>
-            <div style={{fontSize:12,opacity:0.75}}>{new URL(source.url).hostname}</div>
-            {source.excerpt && <p style={{margin:"8px 0 0",fontSize:13}}>{source.excerpt}</p>}
-          </div>
-        ))}
+      <section aria-label="Source excerpts" className="source-cards">
+        <strong className="source-cards-heading">Sources</strong>
+        {payload.sources.map((source, index) => {
+          let host = "";
+          try {
+            host = new URL(source.url).hostname;
+          } catch {
+            host = "";
+          }
+          return (
+            <article key={source.url} className="source-card">
+              <a
+                href={source.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="source-card-link"
+              >
+                {index + 1}. {source.title}
+              </a>
+              {host && <div className="source-card-host">{host}</div>}
+              {source.excerpt && <p className="source-card-excerpt">{source.excerpt}</p>}
+            </article>
+          );
+        })}
       </section>
     );
   }
 
-  if (language === "orivelo-browser" && rawCode.trim()) {
+  if (allowCards && language === "orivelo-browser" && rawCode.trim()) {
     return (
       <BrowserActivityCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
   }
 
-  if (language === "orivelo-approval" && rawCode.trim()) {
+  if (allowCards && language === "orivelo-approval" && rawCode.trim()) {
     return (
       <AgentApprovalCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
   }
 
-  if (language === "orivelo-artifact" && rawCode.trim()) {
+  if (allowCards && language === "orivelo-artifact" && rawCode.trim()) {
     return (
       <ArtifactCard rawJson={rawCode.trim()} userId={browserCtx.userId} />
     );
@@ -352,6 +368,7 @@ const MessageRenderer = memo(function MessageRenderer({
   }) => void;
 }) {
   const isUser = m.role === "user";
+  const browserCtx = useContext(BrowserCardContext);
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(m.content);
   const [copied, setCopied] = useState(false);
@@ -497,7 +514,15 @@ const MessageRenderer = memo(function MessageRenderer({
           </div>
         ) : (
           <div className="markdown" dir="auto">
-            <Markdown content={m.content} />
+            {isUser ? (
+              <BrowserCardContext.Provider
+                value={{ userId: browserCtx.userId, allowDirectiveCards: false }}
+              >
+                <Markdown content={m.content} />
+              </BrowserCardContext.Provider>
+            ) : (
+              <Markdown content={m.content} />
+            )}
           </div>
         )}
         {!editing && (
@@ -592,17 +617,45 @@ const StreamingMessage = memo(function StreamingMessage({
             </span>
           </div>
         )}
-        {meaningfulSteps.length > 0 && (
+        {(meaningfulSteps.length > 0 || progress?.route || progress?.trace) && (
           <details className="run-log">
             <summary className="run-log-summary">
               <ChevronRight size={12} className="run-log-chevron" aria-hidden="true" />
               <span>Activity</span>
+              {progress?.route?.category && (
+                <span className="run-trace-chip">{progress.route.category.replace(/_/g, " ")}</span>
+              )}
+              {typeof progress?.trace?.durationMs === "number" && (
+                <span className="run-trace-chip run-trace-mono">
+                  {(progress.trace.durationMs / 1000).toFixed(1)}s
+                </span>
+              )}
             </summary>
-            <ol>
-              {meaningfulSteps.map((stage, i) => (
-                <li key={i}>{humanizeStage(stage)}</li>
-              ))}
-            </ol>
+            {progress?.route && (
+              <div className="run-trace-meta">
+                <span>Route: {progress.route.pipeline}</span>
+                {progress.route.complexity && <span>Complexity: {progress.route.complexity}</span>}
+                {typeof progress.route.routingOverheadMs === "number" && (
+                  <span>Plan: {progress.route.routingOverheadMs}ms</span>
+                )}
+                {progress.route.selectedLabel && <span>Model: {progress.route.selectedLabel}</span>}
+                {progress.grounding && (
+                  <span>
+                    Grounding: {progress.grounding.groundedPct}%
+                    {progress.grounding.ungroundedCount > 0
+                      ? ` (${progress.grounding.ungroundedCount} unverified)`
+                      : ""}
+                  </span>
+                )}
+              </div>
+            )}
+            {meaningfulSteps.length > 0 && (
+              <ol>
+                {meaningfulSteps.map((stage, i) => (
+                  <li key={i}>{humanizeStage(stage)}</li>
+                ))}
+              </ol>
+            )}
           </details>
         )}
         {progress?.browser ? (
@@ -631,23 +684,30 @@ const StreamingMessage = memo(function StreamingMessage({
           )
         )}
         {progress?.plan && progress.plan.length > 0 && (
-          <div
-            className="run-log"
-            role="status"
-            style={{ display: "grid", gap: 4, fontSize: 12 }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div className="run-log agent-plan-panel" role="status" aria-label="Agent execution plan">
+            <div className="agent-plan-head">
               <strong>Agent plan</strong>
-              {progress.lifecycle && <span className="pill">{progress.lifecycle.replace(/_/g, " ")}</span>}
+              {progress.lifecycle && (
+                <span className="agent-plan-status" data-status={progress.lifecycle}>
+                  {progress.lifecycle.replace(/_/g, " ")}
+                </span>
+              )}
             </div>
-            {progress.plan.map((s) => (
-              <div key={s.id} className="muted">
-                [{s.status}] {s.title}
-                {typeof s.durationMs === "number" ? ` · ${s.durationMs}ms` : ""}
-              </div>
-            ))}
+            <ul className="agent-plan-list">
+              {progress.plan.map((s) => (
+                <li key={s.id} className="agent-plan-step">
+                  <span className="agent-plan-status" data-status={s.status}>
+                    {s.status.replace(/_/g, " ")}
+                  </span>
+                  <span className="agent-plan-title">{s.title}</span>
+                  {typeof s.durationMs === "number" && (
+                    <span className="agent-plan-duration">{s.durationMs}ms</span>
+                  )}
+                </li>
+              ))}
+            </ul>
             {progress.replanReason && (
-              <div className="muted">Replan reason: {progress.replanReason}</div>
+              <div className="agent-plan-replan">Replan: {progress.replanReason}</div>
             )}
           </div>
         )}

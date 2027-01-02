@@ -44,6 +44,9 @@ jobs:
       - name: Verify Blood Core WASM artifact integrity
         run: node scripts/build-blood.mjs --verify-only
 
+      - name: Verify Security Policy Register
+        run: node scripts/verify-security-policies.mjs
+
       - name: Typecheck
         run: pnpm typecheck
 

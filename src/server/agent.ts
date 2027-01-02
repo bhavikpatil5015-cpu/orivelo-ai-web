@@ -74,17 +74,18 @@ export function orchestrate(
     (browserRoute.mode === "extract" ||
       (browserRoute.mode === "browser" && browserEnabled));
   const web = useAutonomousBrowserFlow ? undefined : researchPlan(input);
-  if (input.automatic) {
-    input.kind = classification.pipeline;
-  }
+  const effectiveKind: "assistant" | "agent" = input.automatic
+    ? classification.pipeline
+    : input.kind;
   const structuredPlanning =
-    input.kind === "agent" &&
+    effectiveKind === "agent" &&
     (decision.route.intent === "agent" || classification.pipeline === "agent");
   const internalPlan = routeInternalCapabilities(input.prompt, {
     hasAttachments: input.files.length > 0,
   });
   return {
     web,
+    effectiveKind,
     browserRoute,
     useAutonomousBrowserFlow,
     classification,
@@ -109,6 +110,7 @@ export function orchestrate(
     ) {
       let webMarkdown: string | undefined;
       let webSources: string[] = [];
+      let allowedEvidenceUrls = new Set<string>();
       let browserEvidenceUsed = false;
 
       // Phase 6.1: 4-tier URL extraction & autonomous cloud browser execution
@@ -184,6 +186,7 @@ export function orchestrate(
           }
           if (!escalatedToBrowser && extractedResults.length > 0) {
             browserEvidenceUsed = true;
+            allowedEvidenceUrls = new Set(extractedResults.map((r) => r.url));
             webSources = [JSON.stringify(extractedResults)];
             webMarkdown = extractedResults
               .map(
@@ -265,6 +268,7 @@ export function orchestrate(
         if (input.structured || !boundedFreeTurn) return res;
         webMarkdown = res;
         sourceCards = sourceCardsBlock(cleanEvidence);
+        allowedEvidenceUrls = new Set(cleanEvidence.map((e) => e.url));
         // Pass clean plain-text evidence (no HTML entity escaping like &#46;)
         // to Qwen for accurate synthesis, while retaining escaped webMarkdown
         // strictly as the direct fallback if synthesis fails.
@@ -300,7 +304,7 @@ export function orchestrate(
           send({ stage: "Synthesizing cited answer" });
         }
         await execute(
-          input,
+          { ...input, kind: effectiveKind },
           history,
           webSources.length ? [...docs, ...webSources] : docs,
           preferences,
@@ -313,6 +317,7 @@ export function orchestrate(
           researchContext,
           Boolean(webMarkdown),
           options?.preferredLanguage,
+          allowedEvidenceUrls.size > 0 ? allowedEvidenceUrls : undefined,
         );
         if (sourceCards) return sourceCards;
       } catch (err) {
@@ -409,6 +414,7 @@ export async function execute(
     index: number,
     proposal?: ReturnType<typeof preparePlan>,
     verifiedResearch?: boolean,
+    allowedUrls?: ReadonlySet<string>,
   ) => Promise<string>,
   boundedFreeTurn = false,
   proposal?: ReturnType<typeof preparePlan>,
@@ -417,6 +423,7 @@ export async function execute(
   extraContext?: string,
   verifiedResearch = false,
   preferredLanguage?: string,
+  allowedUrls?: ReadonlySet<string>,
 ) {
   // Keep Agent mode fast and within free-tier Workers AI quotas by completing
   // sequential plan + task processing + verification in one bounded turn.
@@ -497,7 +504,7 @@ export async function execute(
       : [{ role: "system", content: system }, ...history, { role: "user", content: userContent(documents) }] as Turn[];
     for (let attempt = 0; ; attempt++) {
       try {
-        result = await run(label, messages, last, i, proposal, verifiedResearch);
+        result = await run(label, messages, last, i, proposal, verifiedResearch, allowedUrls);
         break;
       } catch (err) {
         if (

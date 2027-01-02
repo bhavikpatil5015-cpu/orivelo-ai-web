@@ -73,10 +73,14 @@ export async function readParsedAttachment(
   };
 }
 
+import { fenceUntrustedText } from "./ssrf.ts";
+import { selectRelevantDocumentChunks } from "../lib/retrieval.ts";
+
 export async function documentText(
   client: SupabaseClient,
   user: string,
   id: string,
+  options?: { query?: string; maxChars?: number },
 ): Promise<string> {
   const parsed = await readParsedAttachment(client, user, id);
   const metaParts: string[] = [`file=${parsed.name}`, `kind=${parsed.kind}`, `bytes=${parsed.bytes}`];
@@ -96,5 +100,18 @@ export async function documentText(
   if (typeof parsed.metadata.validJson === "boolean") {
     metaParts.push(`validJson=${parsed.metadata.validJson}`);
   }
-  return `[ATTACHMENT ${metaParts.join(" | ")}]\n${parsed.text}`;
+  const maxChars = options?.maxChars ?? 10_000;
+  let body = parsed.text;
+  if (options?.query?.trim() && parsed.text.length > maxChars) {
+    const selected = selectRelevantDocumentChunks(parsed.text, options.query, {
+      maxChars,
+      includeLeadChunk: true,
+    });
+    body = selected.text;
+    metaParts.push(`chunks=${selected.selectedChunks.length}/${selected.totalChunks}`);
+    if (selected.truncated) metaParts.push("rag_selected=true");
+  }
+  const safeName = parsed.name.replace(/["\r\n]/g, "").slice(0, 100);
+  const fenced = fenceUntrustedText(body, `attachment:${safeName}`, maxChars + 512);
+  return `[ATTACHMENT ${metaParts.join(" | ")}]\n${fenced}`;
 }

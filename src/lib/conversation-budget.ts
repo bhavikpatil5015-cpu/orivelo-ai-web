@@ -25,7 +25,7 @@ export interface ConversationBudgetResult {
 }
 
 const DECISION_PATTERN =
-  /(?:\/api\/[\w/-]+|https?:\/\/\S+|[\w./-]+\.(?:tsx?|jsx?|mjs|py|sql|css|html|json)|error\b|fix(?:ed)?\b|must\b|never\b|always\b|constraint|prefer|goal|require|decided|deadline|budget|target|schedule|compare|summary|plan|rls|migration|my name is|i am |i live|remember|मेरा नाम|मुझे|हमेशा|कभी नहीं|याद रख|माझं नाव|माझे|મારું નામ|યાદ રાખ|20\d{2}-\d{2}-\d{2})/i;
+  /(?:\/api\/[\w/-]+|https?:\/\/\S+|[\w./-]+\.(?:tsx?|jsx?|mjs|py|sql|css|html|json)|error\b|fix(?:ed)?\b|must\b|never\b|always\b|constraint|prefer|goal|require|decided|deadline|budget|target|schedule|compare|summary|plan|rls|migration|my name is|i am |i live|remember|mera naam|mujhe|hamesha|kabhi nahi|yaad rakh|zaroori|target hai|मेरा नाम|मुझे|हमेशा|कभी नहीं|याद रख|माझं नाव|माझे|મારું નામ|યાદ રાખ|recuerda|siempre|nunca|souviens|toujours|jamais|merk dir|immer|nie|记住|总是|不要|覚えて|常に|تذكر|دائما|20\d{2}-\d{2}-\d{2})/i;
 
 export function estimateTokens(text: string): number {
   return bloodEstimateTokens(text);

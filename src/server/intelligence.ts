@@ -1,4 +1,4 @@
-import { bloodPromptScore } from "../lib/blood/runtime.ts";
+import { computeBm25Scores, isNearDuplicate } from "../lib/retrieval.ts";
 import {
   safeSliceTail,
   summarizeDroppedTurns,
@@ -31,16 +31,6 @@ import { completeVelona, isVelonaSelection } from "./velona-provider.ts";
 import { ProviderUnavailable } from "./velona-adapter.ts";
 import { runWorkersAiCompletion, type AdaptiveBudgetTask } from "./workers-ai.ts";
 
-const CONTEXT_STOPWORDS = new Set([
-  "the", "and", "for", "that", "this", "with", "from", "have", "what", "when",
-  "where", "which", "who", "how", "why", "can", "could", "would", "should",
-  "you", "your", "are", "was", "were", "will", "not", "but", "about", "into",
-  "more", "some", "just", "like", "also", "then", "than", "them", "they",
-  "there", "here", "please", "tell", "give", "make", "hai", "hain", "kya",
-  "aur", "mein", "kar", "karo", "ke", "ka", "ki", "nahi", "ye", "yeh", "woh",
-  "bhi", "se", "par", "ko",
-]);
-
 function sliceTurnContent(role: "user" | "assistant", text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   if (role === "user" && maxChars >= 200) {
@@ -66,17 +56,18 @@ export function context(
     (t): t is { role: "user" | "assistant"; content: string } =>
       (t.role === "user" || t.role === "assistant") && Boolean(t.content.trim()),
   );
-  const terms = [
-    ...new Set(query.toLowerCase().match(/[\p{L}\p{M}\d]{3,}/gu)),
-  ]
-    .filter((w) => !CONTEXT_STOPWORDS.has(w))
-    .slice(0, 24);
+  const bm25Scores = query.trim()
+    ? computeBm25Scores(
+        query,
+        cleanTurns.map((t) => t.content),
+      )
+    : cleanTurns.map(() => 0);
   const seen = new Set<string>();
+  const keptByRole: Record<"user" | "assistant", string[]> = { user: [], assistant: [] };
   const candidates = cleanTurns
     .map(({ role, content }, i, all) => {
-      const score =
-        (i >= all.length - 6 ? 100 : 0) +
-        (terms.length > 0 ? bloodPromptScore(content, terms) : 0);
+      const recency = i >= all.length - 6 ? 100 : i >= all.length - 12 ? 8 : 0;
+      const score = recency + bm25Scores[i]! * 12;
       return { role, content, i, score };
     })
     .sort((a, b) => b.score - a.score || b.i - a.i);
@@ -97,6 +88,13 @@ export function context(
     if (selected.length > 0 && remaining < Math.min(24, t.content.length)) break;
     const key = `${t.role}:${t.content.trim().replace(/\s+/g, " ")}`;
     if (seen.has(key)) continue;
+    // Skip older near-duplicate turns of the same role to save context budget.
+    if (
+      t.i < cleanTurns.length - 2 &&
+      keptByRole[t.role].some((prev) => isNearDuplicate(prev, t.content, 0.72))
+    ) {
+      continue;
+    }
     seen.add(key);
     // Estimate max chars that fit remaining UTF-8 byte budget (conservative per-turn ratio).
     let charCap = Math.min(t.i >= cleanTurns.length - 6 ? 8000 : 4000, remaining);
@@ -111,6 +109,7 @@ export function context(
     const contentBytes = hasByteLimit ? utf8Encoder.encode(content).length : 0;
     if (hasByteLimit && selected.length > 0 && contentBytes > remainingBytes) continue;
     selected.push({ role: t.role, content, i: t.i });
+    keptByRole[t.role].push(content);
     remaining -= content.length;
     if (hasByteLimit) remainingBytes = Math.max(0, remainingBytes - contentBytes);
   }

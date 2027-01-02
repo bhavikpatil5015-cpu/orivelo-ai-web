@@ -28,11 +28,26 @@ export function chunks(text: string, size = 1800, overlap = 160): string[] {
   }
   return out;
 }
+const MATCH_TOKEN_RE = /[\p{L}\p{M}\p{N}]{2,}/gu;
+
+export function tokenizeForMatch(text: string): string[] {
+  return text.toLowerCase().match(MATCH_TOKEN_RE) ?? [];
+}
+
+export function lexicalScoreFromTokens(queryTokens: readonly string[], docTokenSet: ReadonlySet<string>): number {
+  if (!queryTokens.length) return 0;
+  let hits = 0;
+  for (let i = 0; i < queryTokens.length; i++) {
+    if (docTokenSet.has(queryTokens[i]!)) hits += 1;
+  }
+  return hits / queryTokens.length;
+}
+
 export function lexicalScore(query: string, text: string): number {
-  const tokens = [...new Set(query.toLowerCase().match(/[\p{L}\p{M}\p{N}]{2,}/gu) ?? [])].slice(0,64);
+  const tokens = [...new Set(tokenizeForMatch(query))].slice(0, 64);
   if (!tokens.length) return 0;
-  const value = new Set(text.toLowerCase().match(/[\p{L}\p{M}\p{N}]{2,}/gu) ?? []);
-  return tokens.filter(t=>value.has(t)).length/tokens.length;
+  const value = new Set(tokenizeForMatch(text));
+  return lexicalScoreFromTokens(tokens, value);
 }
 export function rankChunks(query: string, parts: readonly string[], similarities?: readonly number[]): number[] {
   return parts.map((part,i)=>({i,score: lexicalScore(query,part) + (Number.isFinite(similarities?.[i]) ? 2*Math.max(0,similarities![i]!) : 0)}))

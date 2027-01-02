@@ -501,7 +501,7 @@ async function fetchAccountWideWorkersAiQuota(
       error: { code?: string; message?: string } | null;
     } = await db
       .from("usage_records")
-      .select("task_id,step,input_tokens,output_tokens,provider", { count: "exact" })
+      .select("user_id,task_id,step,input_tokens,output_tokens,provider", { count: "exact" })
       .or(`provider.eq.${WORKERS_AI_PROVIDER_ID},provider.is.null`)
       .gte("created_at", sinceIso)
       .limit(5000);
@@ -512,7 +512,7 @@ async function fetchAccountWideWorkersAiQuota(
       source = "supabase-all-usage";
       query = await db
         .from("usage_records")
-        .select("task_id,step,input_tokens,output_tokens", { count: "exact" })
+        .select("user_id,task_id,step,input_tokens,output_tokens", { count: "exact" })
         .gte("created_at", sinceIso)
         .limit(5000);
     }
@@ -551,15 +551,17 @@ async function fetchAccountWideWorkersAiQuota(
     let legacyUnlabelledCount = 0;
     for (const row of rows) {
       const r = row as {
+        user_id?: string | null;
         task_id?: string | null;
         step?: number | null;
         provider?: string | null;
         input_tokens?: number | null;
         output_tokens?: number | null;
       };
-      // Guard against duplicate rows from joins/retries so usage is never double-counted.
+      // Guard against duplicate rows from joins/retries without collapsing
+      // distinct users who happen to supply the same task_id UUID.
       if (typeof r.task_id === "string" && typeof r.step === "number") {
-        const key = `${r.task_id}:${r.step}`;
+        const key = `${r.user_id ?? ""}:${r.task_id}:${r.step}`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
       }
@@ -1782,4 +1784,58 @@ export async function runWorkersAiCompletion(
     continuationsUsed,
     quotaSource: quotaState.source,
   };
+}
+
+/**
+ * Allowlisted free-tier embedding model served via the existing Cloudflare
+ * Workers AI `AI` binding (768-dim, matches `rag_chunks.embedding vector(768)`).
+ * Strictly isolated from chat model resolution (`resolveModel()` stays Qwen-only).
+ */
+export const WORKERS_AI_EMBEDDING_MODEL = "@cf/baai/bge-base-en-v1.5";
+
+/**
+ * Generates free-tier semantic embeddings via the existing `AI` binding.
+ * Fails gracefully by returning `null` when the binding is absent, quota is low,
+ * or the embedding call errors — callers seamlessly fall back to BM25/FTS retrieval.
+ */
+export async function runWorkersAiEmbedding(
+  texts: readonly string[],
+  options: {
+    binding?: WorkersAiBinding | null;
+    signal?: AbortSignal;
+    minRemainingNeurons?: number;
+  } = {},
+): Promise<number[][] | null> {
+  const clean = texts
+    .map((t) => t.trim().slice(0, 2000))
+    .filter((t) => t.length > 0)
+    .slice(0, 24);
+  if (clean.length === 0) return [];
+  const binding = await resolveWorkersAiBinding(options.binding);
+  if (!binding) return null;
+  if (options.signal?.aborted) return null;
+  try {
+    // Preserve free-tier daily neuron headroom for interactive chat generation.
+    const quota = await checkAccountWideWorkersAiQuota(Date.now(), true);
+    const minHeadroom = options.minRemainingNeurons ?? 400;
+    if (!quota.verified || quota.remainingNeurons < minHeadroom) return null;
+    const raw = (await binding.run(
+      WORKERS_AI_EMBEDDING_MODEL,
+      { text: clean },
+      options.signal ? { signal: options.signal } : undefined,
+    )) as { data?: unknown } | null;
+    if (!raw || !Array.isArray(raw.data) || raw.data.length !== clean.length) {
+      return null;
+    }
+    const vectors: number[][] = [];
+    for (const item of raw.data) {
+      if (!Array.isArray(item) || item.length === 0) return null;
+      const vec = item.map((v) => Number(v));
+      if (vec.some((v) => !Number.isFinite(v))) return null;
+      vectors.push(vec);
+    }
+    return vectors;
+  } catch {
+    return null;
+  }
 }

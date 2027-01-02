@@ -10,6 +10,9 @@ export type ToolSource = "builtin" | "mcp" | "plugin";
 export type ToolCapabilityTag =
   | "read"
   | "write"
+  | "delete"
+  | "execute"
+  | "payment"
   | "network"
   | "browser"
   | "analysis"
@@ -125,6 +128,7 @@ export interface ToolExecutionResult {
   durationMs: number;
   attempts: number;
   cached?: boolean;
+  auditFailed?: boolean;
   pendingApproval?: ToolPendingApproval;
   evidence: ToolExecutionEvidence;
 }

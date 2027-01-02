@@ -4769,3 +4769,162 @@ details.browser-card-details[open] .browser-card-chevron { transform: rotate(90d
   .adm-skeleton, .adm-spin { animation: none; }
   .adm-sidebar, .adm-barchart-fill { transition: none; }
 }
+
+/* ==========================================================================
+   Spool-inspired Run/Trace Panel, Agent Plan Steps & Grounded Source Cards
+   ========================================================================== */
+.source-cards {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.source-cards-heading {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+.source-card {
+  border: 1px solid var(--color-rule);
+  border-radius: var(--r-md);
+  background: var(--color-paper-2);
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+  transition: border-color var(--dur-micro) var(--ease-out);
+}
+.source-card:hover {
+  border-color: var(--color-rule-strong);
+}
+.source-card-link {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+  text-decoration: none;
+}
+.source-card-link:hover {
+  text-decoration: underline;
+}
+.source-card-host {
+  margin-top: 2px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--color-muted);
+}
+.source-card-excerpt {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-ink-2);
+}
+
+.run-trace-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-3);
+  color: var(--color-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  text-transform: capitalize;
+  margin-inline-start: 6px;
+}
+.run-trace-mono {
+  font-family: var(--font-mono);
+  text-transform: none;
+}
+.run-trace-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-2);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--color-muted);
+}
+
+.agent-plan-panel {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-rule);
+  border-radius: var(--r-md);
+  background: var(--color-paper-2);
+  font-size: 12px;
+}
+.agent-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.agent-plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.agent-plan-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.agent-plan-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-ink-2);
+}
+.agent-plan-duration {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-muted);
+  flex: none;
+}
+.agent-plan-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-3);
+  color: var(--color-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  text-transform: capitalize;
+  flex: none;
+}
+.agent-plan-status[data-status="completed"] {
+  border-color: var(--color-success);
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
+.agent-plan-status[data-status="awaiting_approval"],
+.agent-plan-status[data-status="replanning"] {
+  border-color: var(--color-warning);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+}
+.agent-plan-status[data-status="failed"],
+.agent-plan-status[data-status="blocked"] {
+  border-color: var(--color-danger);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+.agent-plan-replan {
+  font-size: 11.5px;
+  color: var(--color-warning);
+  border-top: 1px solid var(--color-rule);
+  padding-top: 6px;
+}
+

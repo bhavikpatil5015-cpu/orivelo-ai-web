@@ -6,6 +6,7 @@ import { validateBrowserUrl } from "@/server/browser-security";
 import { database } from "@/server/database";
 import { isMissingRelationError } from "@/server/persistence";
 import { providerCapabilities } from "@/server/providers";
+import { getRouteDiagnostics } from "@/server/route-engine";
 import { body, Problem, route } from "@/server/security";
 import { encryptSecret, maskSecret } from "@/server/vault";
 import { isWorkersAiAvailable, workersAiQuota } from "@/server/workers-ai";
@@ -118,6 +119,7 @@ export const GET = route(async (req) => {
       quota: quotaSnap,
     })),
     builtInModels: ORIVELO_MODELS,
+    routeDiagnostics: getRouteDiagnostics(),
     customProviders: !providersRes.error && Array.isArray(providersRes.data) ? providersRes.data : [],
     customModels: !modelsRes.error && Array.isArray(modelsRes.data) ? modelsRes.data : [],
     routeMetrics: !routeMetricsRes.error && Array.isArray(routeMetricsRes.data)

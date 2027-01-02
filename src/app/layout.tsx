@@ -45,6 +45,9 @@ function resolveMetadataBase(): URL {
 
 export const metadata: Metadata = {
   metadataBase: resolveMetadataBase(),
+  alternates: {
+    canonical: "/",
+  },
   title: {
     default: BRAND.title,
     template: `%s · ${BRAND.name}`,

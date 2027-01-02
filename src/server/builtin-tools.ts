@@ -10,7 +10,14 @@ import { analyzeCodeStatic } from "./coding-intelligence.ts";
 import { extractWebpage } from "./browser-extract.ts";
 import { runBrowserTask } from "./browser-agent.ts";
 import { createUserMemory, searchUserMemories } from "./memory-store.ts";
-import { search as tavilySearch } from "./research.ts";
+import {
+  cleanSearchQuery,
+  computeEvidenceVerification,
+  deduplicateEvidence,
+  refineSearchQuery,
+  search as tavilySearch,
+} from "./research.ts";
+import { Problem } from "./security.ts";
 import { saveGeneratedArtifact } from "./tool-governance-store.ts";
 import type { UniversalToolEngine } from "./tool-engine.ts";
 import { fenceUntrustedText } from "./ssrf.ts";
@@ -56,10 +63,26 @@ export function registerBuiltinTools(
     },
     handler: async (args, ctx) => {
       if (options.searchQuotaCheck) await options.searchQuotaCheck();
-      const hits = await tavilySearch(String(args.query), ctx.signal, () => {}, false, {
-        maxResults: typeof args.maxResults === "number" ? args.maxResults : 5,
-      });
+      const cleanedQuery = cleanSearchQuery(String(args.query));
+      const maxResults = typeof args.maxResults === "number" ? args.maxResults : 5;
+      let rawHits;
+      try {
+        rawHits = await tavilySearch(cleanedQuery, ctx.signal, () => {}, false, { maxResults });
+      } catch (err) {
+        if (!ctx.signal.aborted && err instanceof Problem && err.status === 422) {
+          const refined = refineSearchQuery(cleanedQuery);
+          if (refined && refined.toLowerCase() !== cleanedQuery.toLowerCase()) {
+            rawHits = await tavilySearch(refined, ctx.signal, () => {}, false, { maxResults });
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
       if (options.searchQuotaRecord) await options.searchQuotaRecord();
+      const hits = deduplicateEvidence(rawHits);
+      const verification = computeEvidenceVerification(hits);
       const compact = hits.map((h, i) => ({
         index: i + 1,
         title: h.title ?? h.url,
@@ -67,9 +90,9 @@ export function registerBuiltinTools(
         excerpt: h.text.slice(0, 600),
       }));
       return {
-        data: compact,
-        fencedText: fenceUntrustedText(JSON.stringify(compact, null, 2), "web.search", 4000),
-        summary: `Found ${compact.length} web result(s).`,
+        data: { results: compact, verification },
+        fencedText: fenceUntrustedText(JSON.stringify({ results: compact, verification }, null, 2), "web.search", 4000),
+        summary: `Found ${compact.length} web result(s) (${verification.corroborationLevel}).`,
         verified: compact.length > 0,
       };
     },
@@ -145,11 +168,22 @@ export function registerBuiltinTools(
       executesCode: false,
     },
     handler: async (args, ctx) => {
+      const goal = String(args.goal);
+      if (
+        /[@`\n]|(?:password|secret|token|api[ _-]?key|bearer|cookie|credential|private key|sk-|eyJ\w+\.|tvly-|sb_secret_)/i.test(
+          goal,
+        )
+      ) {
+        throw new Problem(
+          400,
+          "For your security, do not share credentials, API keys, or passwords in browser prompts.",
+        );
+      }
       const run = await runBrowserTask({
         taskId: ctx.taskId,
         userId: ctx.userId,
         conversationId: ctx.conversationId ?? ctx.taskId,
-        goal: String(args.goal),
+        goal,
         startUrls: typeof args.url === "string" ? [args.url] : [],
         maxStepsPerTurn: 3,
         softDeadlineMs: 28_000,
@@ -277,6 +311,7 @@ export function registerBuiltinTools(
       const fmt = String(args.format);
       let finalContent = String(args.content);
       let mimeType = "text/markdown; charset=utf-8";
+      let truncatedNotice = false;
       if (fmt === "json") {
         mimeType = "application/json; charset=utf-8";
         let parsed: unknown;
@@ -297,12 +332,23 @@ export function registerBuiltinTools(
             return null;
           }
         })();
-        if (Array.isArray(maybeJson) && maybeJson.length > 0 && typeof maybeJson[0] === "object") {
-          const headers = Object.keys(maybeJson[0] as Record<string, unknown>);
-          const rows = maybeJson.map((r) => headers.map((h) => (r as Record<string, unknown>)[h] as string | number | null));
+        if (
+          Array.isArray(maybeJson) &&
+          maybeJson.length > 0 &&
+          maybeJson.every((r) => r !== null && typeof r === "object" && !Array.isArray(r))
+        ) {
+          const headerSet = new Set<string>();
+          for (const row of maybeJson) {
+            for (const k of Object.keys(row as Record<string, unknown>)) headerSet.add(k);
+          }
+          const headers = [...headerSet];
+          const rows = maybeJson.map((r) =>
+            headers.map((h) => (r as Record<string, unknown>)[h] as string | number | null),
+          );
           finalContent = generateSafeCsv(headers, rows);
         } else {
           const parsedCsv = parseCsvRows(finalContent, 2000);
+          truncatedNotice = parsedCsv.truncated;
           if (parsedCsv.headers.length > 0) {
             finalContent = generateSafeCsv(parsedCsv.headers, parsedCsv.rows);
           }
@@ -324,8 +370,9 @@ export function registerBuiltinTools(
           sha256: artifact.sha256,
           expiresAt: artifact.expiresAt ?? null,
           authenticatedDownload: true,
+          ...(truncatedNotice ? { truncated: true, maxRows: 2000 } : {}),
         },
-        summary: `Generated downloadable ${fmt.toUpperCase()} artifact "${artifact.name}" (${artifact.bytes} bytes).`,
+        summary: `Generated downloadable ${fmt.toUpperCase()} artifact "${artifact.name}" (${artifact.bytes} bytes)${truncatedNotice ? " [truncated at 2,000 rows]" : ""}.`,
         verified: true,
       };
     },
