@@ -17,6 +17,7 @@ import {
 } from "../src/server/agent-loop.ts";
 import { UniversalToolEngine } from "../src/server/tool-engine.ts";
 import {
+  claimPendingTaskForResume,
   createToolApproval,
   expirePendingApprovalsForConversation,
   resetGovernanceStoreForTests,
@@ -439,4 +440,39 @@ test("hybrid retrieval migration aligns with origin/main pgvector schema without
   } finally {
     await db.close();
   }
+});
+
+test("approval continuation claim is single-use and rejects expired or foreign tasks", async () => {
+  resetGovernanceStoreForTests();
+  const future = new Date(Date.now() + 600_000).toISOString();
+  const base = {
+    userId: "claim-owner", conversationId: "claim-conv", goal: "Test claim",
+    plan: [], remainingCalls: [], completedResults: [], status: "awaiting_approval",
+  };
+  const task = await savePendingTask({ ...base, id: "claim-1", approvalId: crypto.randomUUID(), expiresAt: future });
+  await assert.rejects(claimPendingTaskForResume("another-user", task.id), /no longer available/i);
+  const outcomes = await Promise.allSettled([
+    claimPendingTaskForResume(base.userId, task.id),
+    claimPendingTaskForResume(base.userId, task.id),
+  ]);
+  assert.equal(outcomes.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal((await getPendingTaskByApproval(base.userId, task.approvalId))?.status, "resuming");
+  const stale = await savePendingTask({ ...base, id: "claim-2", approvalId: crypto.randomUUID(), expiresAt: future });
+  await expirePendingApprovalsForConversation(base.userId, base.conversationId);
+  await assert.rejects(claimPendingTaskForResume(base.userId, stale.id), /no longer available/i);
+  const elapsed = await savePendingTask({ ...base, id: "claim-3", approvalId: crypto.randomUUID(), expiresAt: new Date(Date.now() - 100).toISOString() });
+  await assert.rejects(claimPendingTaskForResume(base.userId, elapsed.id), /no longer available/i);
+});
+
+test("production routes do not swallow approval expiry or continuation lookup failures", () => {
+  const run = readFileSync("src/app/api/run/route.ts", "utf8");
+  const expiry = run.indexOf("await expirePendingApprovalsForConversation(id, input.conversation);");
+  const reserve = run.indexOf("await reserve(id, key, input.kind);", expiry);
+  assert.ok(expiry >= 0 && reserve > expiry);
+  assert.ok(run.slice(expiry, reserve).includes("throw err;"));
+  const approve = readFileSync("src/app/api/agent/approve/route.ts", "utf8");
+  assert.ok(approve.includes("await getPendingTaskByApproval(id, approval.approvalId);"));
+  const claim = approve.indexOf("await claimPendingTaskForResume(id, pendingTask.id);");
+  const invoke = approve.indexOf("await engine.executeOne(");
+  assert.ok(claim >= 0 && invoke > claim);
 });
